@@ -1,0 +1,1141 @@
+diff --git a/.env.example b/.env.example
+index f68aa7f..eb0b064 100644
+--- a/.env.example
++++ b/.env.example
+@@ -151,6 +151,34 @@ PROCESS_DB_MAX_OUTPUT_CHARS=16000
+ # Server-side cap on each SELECT (MySQL max_execution_time).
+ PROCESS_DB_QUERY_TIMEOUT_MS=10000
+ 
++# --------------------------
++# enu-biometric dedup verdict tools (uidprocessv1_1)
++# --------------------------
++# Read-only lookups of a packet's rows in candidate_match_analysis,
++# mdd_demo_duplicate and candidate_dispositon_tracker, by refid, served over
++# MCP to the rejection Investigator of enu-biometric packets only, as
++# bio_get_candidate_match_analysis, bio_get_demo_duplicate_verdicts and
++# bio_get_candidate_dispositions (src/tools/agent_tools/enu_biometric/).
++# uidprocessv1_1 is a database of its own: the `process_v1` key of the
++# read-only layer described above, with its own pool, breaker and switch,
++# independent of PROCESS_DB_ENABLED. If both schemas live on one server, give
++# the same host and account here. Prefer an account granted SELECT only on
++# these three tables. While false, these tools are not served.
++AGENT_DB_PROCESS_V1_ENABLED=false
++AGENT_DB_PROCESS_V1_HOST=
++# The port enu-biometric reaches uidprocessv1_1 on. 6446 is the MySQL Router
++# read-write port, as for PROCESS_DB_PORT.
++AGENT_DB_PROCESS_V1_PORT=6446
++AGENT_DB_PROCESS_V1_NAME=uidprocessv1_1
++AGENT_DB_PROCESS_V1_USERNAME=
++AGENT_DB_PROCESS_V1_PASSWORD=
++# Rows one lookup reads: an applicant's candidates, or one side's dispositions.
++AGENT_DB_PROCESS_V1_MAX_ROWS=50
++# Characters in one tool result; lists shrink to fit, the most relevant kept.
++AGENT_DB_PROCESS_V1_MAX_OUTPUT_CHARS=16000
++# Server-side cap on each SELECT (MySQL max_execution_time).
++AGENT_DB_PROCESS_V1_QUERY_TIMEOUT_MS=10000
++
+ # --------------------------
+ # Elasticsearch Configuration
+ # --------------------------
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 5fd4068..0e3a93d 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -1052,7 +1052,7 @@ agentic-resident-crm/
+ The system manages all operational feature flags, LLM credentials, MySQL database connections, and Kafka connectivity settings via a strictly typed `.env` file (loaded via `python-dotenv` in `src/utils/env.py`).
+ - **Template:** `.env.example` is the annotated reference: it carries every setting an operator is expected to tune, with the reasoning behind each default. It is a starting point, not an exhaustive dump of every variable the code reads -- a handful of internal tunables (retry budgets, renderer selection, pipeline line bounds) exist only in code with working defaults.
+ - **Database Modes:** Set `USE_MOCK_DB=true` to parse rules locally from a CSV, or `USE_MOCK_DB=false` to dynamically query the live MySQL `rules` table via SQLAlchemy/PyMySQL.
+-- **Agent tools and the process database:** Every agent is a deep agent, and every agent reaches its tools only through MCP servers (section 3.5.1). `AGENT_MCP_SERVERS` lists them; unset, it is the bundled server, which the API runs as a supervised child whenever `AGENT_MCP_SERVE` (default `auto`: when some bundled toolset is on) says so, on `AGENT_MCP_HOST`/`AGENT_MCP_PORT` (127.0.0.1:8765). Moving to an organisation-hosted server is a change to `AGENT_MCP_SERVERS` (with `${NAME}` references for tokens) and `AGENT_MCP_SERVE=false`, not to any agent. The rejection lane's tools are scoped by the packet's service as well as by role (section 3.2.3, "Tools per service"); `AGENT_TOOLS_COMMON` names undeclared tools from other servers to treat as tools for every service. The process DB toolset reads enu-biometric's own `uidprocessv2_2` -- a second MySQL datasource with its own engine and its own `process_db_breaker`, used by the tool server process -- and is off unless `PROCESS_DB_ENABLED=true`. It is the `process` key of the tools' shared read-only database layer (`agent_tools/_database.py`); any other database a toolset reads is its own key, with `AGENT_DB_<KEY>_*` settings, pool and breaker. `validate_config()` fails the boot if a database is on without its `..._HOST`/`USERNAME`/`PASSWORD`, if a tool module fails to import, if an `AGENT_MCP_*` setting is malformed, or if an `AGENT_TOOLS_<ROLE>` variable names an unknown role; the tool names a selection lists are checked against the servers' listings when the first agent is built, and the tools' service scopes against the registry by `main_api.validate_service_registry()`. Per-run limits are `AGENT_MAX_TOOL_CALLS` and `AGENT_MAX_MODEL_CALLS`.
++- **Agent tools and the process database:** Every agent is a deep agent, and every agent reaches its tools only through MCP servers (section 3.5.1). `AGENT_MCP_SERVERS` lists them; unset, it is the bundled server, which the API runs as a supervised child whenever `AGENT_MCP_SERVE` (default `auto`: when some bundled toolset is on) says so, on `AGENT_MCP_HOST`/`AGENT_MCP_PORT` (127.0.0.1:8765). Moving to an organisation-hosted server is a change to `AGENT_MCP_SERVERS` (with `${NAME}` references for tokens) and `AGENT_MCP_SERVE=false`, not to any agent. The rejection lane's tools are scoped by the packet's service as well as by role (section 3.2.3, "Tools per service"); `AGENT_TOOLS_COMMON` names undeclared tools from other servers to treat as tools for every service. The process DB toolset reads enu-biometric's own `uidprocessv2_2` -- a second MySQL datasource with its own engine and its own `process_db_breaker`, used by the tool server process -- and is off unless `PROCESS_DB_ENABLED=true`. It is the `process` key of the tools' shared read-only database layer (`agent_tools/_database.py`); any other database a toolset reads is its own key, with `AGENT_DB_<KEY>_*` settings, pool and breaker. The dedup verdict toolset reads enu-biometric's `uidprocessv1_1` as such a key, `process_v1`, and is off unless `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says. `validate_config()` fails the boot if a database is on without its `..._HOST`/`USERNAME`/`PASSWORD`, if a tool module fails to import, if an `AGENT_MCP_*` setting is malformed, or if an `AGENT_TOOLS_<ROLE>` variable names an unknown role; the tool names a selection lists are checked against the servers' listings when the first agent is built, and the tools' service scopes against the registry by `main_api.validate_service_registry()`. Per-run limits are `AGENT_MAX_TOOL_CALLS` and `AGENT_MAX_MODEL_CALLS`.
+ - **Prompt source:** `PROMPT_SOURCE=files` (the default) reads every agent prompt from its file; `PROMPT_SOURCE=langfuse` reads them from Langfuse Prompt Management only -- the version labelled `LANGFUSE_PROMPT_LABEL`, refreshed every `LANGFUSE_PROMPT_CACHE_TTL_SECONDS` -- and the API refuses to boot without them (section 3.14).
+ - **Security:** The actual `.env` file is excluded via `.gitignore` to prevent credential leakage.
+ - **Credentials the process holds:** the LLM provider key, MySQL, Elasticsearch, a Kubernetes kubeconfig (or an in-cluster ServiceAccount), `OIS_API_KEY` for the replay endpoint, and -- when the replay precheck is configured -- `BITBUCKET_TOKEN`. The last is **read-only and scoped to the repositories named in `DLT_REPO_MAP`**: `src/dlt/bitbucket.py` has no code path that writes, and leaving `BITBUCKET_BASE_URL` empty disables every source lookup outright.
+@@ -1966,6 +1966,16 @@ The general-purpose subagent behind `task` is configured by the factory: it gets
+ 
+ The stage summary applies the table's rules rather than returning rows: per writer (`created_by`, so canary rows stay apart), substage and attempt (`stage_resubmission_count`) it reports IN PROGRESS/COMPLETED times and the duration between them; a latest attempt that is IN PROGRESS with no COMPLETED row is listed in `open_substages`, an earlier one is `superseded_by_replay`, and `<NAME>_RESUBMISSION` request copies -- IN PROGRESS by design -- are listed apart and never counted as open. `bio_get_parking_status` derives `parked_now` by the service's rule (the APPLICANT map still has InProcess entries and the tracker has no `BIO_CANDIDATE_DEPARTING` COMPLETED row), matching `record_category` case-insensitively. The helper-record tools return the documented fields rather than the blob, tolerate the wrapper and key-casing variations the documentation leaves open, and report a record of unexpected shape as such instead of as empty. Guarantees, all in the shared database layer (`agent_tools/_database.py`, the `process` key): every connection runs `SET SESSION TRANSACTION READ ONLY` (and is refused if that fails -- the service's configured account can write) and `max_execution_time` (`PROCESS_DB_QUERY_TIMEOUT_MS`); every statement is fixed SQL filtered on the indexed `refid`, with JSON paths checked against a strict grammar before they reach the server; rows are capped at `PROCESS_DB_MAX_ROWS` and output at `PROCESS_DB_MAX_OUTPUT_CHARS` by dropping whole list entries so the JSON stays valid; values from the JSON blobs pass through the log pipeline's PII redaction with refIds (UUIDs) shielded and `uid` masked outright; and a disabled, refused or failed lookup returns a message saying nothing was read, never something that reads like an empty table -- which for the `*_DATA_NOT_FOUND` codes would itself be evidence.
+ 
++**Dedup verdict toolset (`process_v1_db`, `agent_tools/enu_biometric/`).** enu-biometric's dedup verdicts live in a second schema, `uidprocessv1_1`, which this toolset reads as a database key of its own, `process_v1`: `AGENT_DB_PROCESS_V1_*` settings (default name `uidprocessv1_1`, port 6446), its own pool and its own `agent_db_process_v1_breaker`. It is served when `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says, to the same audience as the process DB toolset -- the `investigator` role of enu-biometric packets -- with the same guarantees from the shared layer. Three tools, keyed by the applicant's refId (the dispositions also by a candidate's):
++
++| Question | Tool | Table |
++|---|---|---|
++| Each candidate's biometric verdict -- true duplicate, false positive, anomalous, cannot determine -- and which candidates the reject-interceptor flow selects | `bio_get_candidate_match_analysis` | `candidate_match_analysis` |
++| Does the applicant's face match each candidate's (the "demo duplicate" verdict), and was a face capture wrong | `bio_get_demo_duplicate_verdicts` | `mdd_demo_duplicate` |
++| Which candidates, and the applicant, were suspended, cancelled or unsuspended after CRE PB1/PB2, and whether a CSD event was published | `bio_get_candidate_dispositions` | `candidate_dispositon_tracker` |
++
++The tools apply the tables' rules rather than return rows. The match verdict, which the service spreads over `true_duplicate` (positiveIdent), `false_positive` (negativeIdent), `is_anomalous` and the `remarks` string, is read as one `verdict` (from remarks, else the flags), and `selected_for_reject_interceptor` applies that flow's filter (remarks True Duplicate or Anomalous Match, or either flag). `reason_key` is decoded into its face-capture combination, `disposition_status` into SUSPEND (8), CANCEL (9) or UNSUSPEND (12), and `created_by` into the mode: a canary-mode case (`BIOMETRIC_CANARY_MODE`) records candidate dispositions but not the applicant's, and publishes no CSD event. A verdict row is written once and never updated, and a second write for the same candidate is dropped, so it holds the first verdict reached. Every statement filters on an indexed refId column: `reference_code` (the unique key's leading column, with `candidate_ref_code` for one candidate), `res_ref_code`, or `res_ref_id` and `can_ref_id`, each by a statement of its own so that both indexes are used. `match_result` and `match_quality_details`, free text of undocumented shape, are only sized in the list, and returned -- parsed when they hold JSON, cut at 4000 characters -- for one candidate at a time. `probe_flag`, 0 on every row, is not returned; columns whose meaning is undocumented (`expected_ref_code`, `is_all_demo_match`, `STATUS`, `appId`) are returned as stored, uninterpreted; EIDs come back as stored, as in the helper records.
++
+ **Request tracker toolset (`request_tracker`, `agent_tools/common/`).** The first tool for every service (`services=("*",)`, so no prefix): `get_request_tracker_status` reads RSMS's `request_tracker` table, the pipeline-wide progress row every ENU stage service updates when it picks a packet up (`InProcess`) and when it finishes with it (`Completed`, with a reason code when it rejected the packet). It is offered to the `investigator` role of every pack, `_default` included, and to no DLT role, for the same reason as the process DB tools. The table lives in `uidprocessv2_2`, so the module declares the same `process` key -- one pool, one `process_db_breaker`, one `PROCESS_DB_ENABLED` switch -- with the same settings, which `declare` checks. One fixed `SELECT` by `refid` or, failing that, `sid` (both uniquely indexed). `sid` and `refid` are each unique, so the table holds one row per packet, overwritten at every stage report: it says where the packet is now, not where it has been. The tool applies the table's rules rather than returning the row: the status is matched however a writer spells it (`InProcess`, `IN_PROCESS`), Completed with a code in `stage_reject_reason_code` or `stage_reason_code` is a rejection at that stage (which column RSMS uses is not documented), `RejectInterceptor` means an earlier stage rejected it, the stage's position in enu-esb's routing order is given with the stages before it, and the time since `stage_status_date` is measured on the database server's clock. Most of the row is the resident's (name, mobile, email, PIN, GPS, HOF and introducer UIDs, payment and appointment details); none of it is selected, and the UID comes back only as `uid_assigned`.
+ 
+ ### 3.5.2 Database access: read-only, and the query is the code's
+@@ -1986,11 +1996,11 @@ flowchart LR
+ 
+ - The agent's only choice is **whether** to call a lookup tool and which
+   packet identifier to pass. It cannot pass SQL: each tool takes plain values
+-  (`refid`, `sid`, a record type, JSON paths), and those are bound as query
+-  parameters, never spliced into the statement.
++  (`refid`, `sid`, a candidate's refId, a record type, JSON paths), and those
++  are bound as query parameters, never spliced into the statement.
+ - The SQL is fixed in the tool module (`src/tools/agent_tools/`), reviewed
+-  like any other code, and always filters on an indexed key (`refid` or
+-  `sid`). The rejection lane's rule lookup is the same: `lookup_rule_by_reason_code`
++  like any other code, and always filters on an indexed key (a refId column
++  or `sid`). The rejection lane's rule lookup is the same: `lookup_rule_by_reason_code`
+   is called by the Investigator node itself, not by the agent, with one fixed
+   `SELECT * FROM rules WHERE reject_reason_code = :reason_code`, and with
+   `USE_MOCK_DB=true` (the default) it reads a CSV export and touches no
+@@ -2017,6 +2027,11 @@ account issued happens to be able to write, the session still cannot.
+ | Connections | `PROCESS_DB_POOL_SIZE` + `PROCESS_DB_MAX_OVERFLOW` | 5 + 5 |
+ | Back-off after failures | `process_db_breaker` | opens after 3 failures, 60 s |
+ 
++`uidprocessv1_1` has the same limits under its own settings
++(`AGENT_DB_PROCESS_V1_QUERY_TIMEOUT_MS`, `..._MAX_ROWS`,
++`..._MAX_OUTPUT_CHARS`, `..._POOL_SIZE`, `..._MAX_OVERFLOW`) and its own
++breaker, `agent_db_process_v1_breaker`.
++
+ **Only consulted when the logs are not enough.** The logs are the primary
+ evidence: every packet's analysis starts from the reduced log trace (section
+ 3.6), and most packets are explained by the logs and the reason-code rule
+@@ -2029,7 +2044,9 @@ not run per packet as a matter of course, and a runbook-served packet
+ (section 3.9) makes no lookup at all.
+ 
+ **Narrow scope.**
+-- Off unless `PROCESS_DB_ENABLED=true`.
++- Off unless `PROCESS_DB_ENABLED=true` (`uidprocessv2_2`) or
++  `AGENT_DB_PROCESS_V1_ENABLED=true` (`uidprocessv1_1`); each switch serves
++  only the tools of its own database.
+ - Offered to the `investigator` role only. The Reviewer receives the
+   Investigator's results as evidence rather than querying again, and the DLT
+   lane has no database tools.
+diff --git a/src/tools/agent_tools/enu_biometric/__init__.py b/src/tools/agent_tools/enu_biometric/__init__.py
+index 40f0682..b79f60e 100644
+--- a/src/tools/agent_tools/enu_biometric/__init__.py
++++ b/src/tools/agent_tools/enu_biometric/__init__.py
+@@ -13,4 +13,12 @@ its hyphen turned into an underscore, which a Python package name needs.
+ - `helper_cache.py`: bio_helper_cache_store -- ABIS candidates, candidate
+   facts, parking verdicts, the Update Checker result, and any field by
+   JSON_EXTRACT.
++- `_process_v1_db.py`: the `process_v1_db` toolset and the dedup verdict
++  database (uidprocessv1_1) it reads, through its own key of the same layer.
++- `candidate_match_analysis.py`: candidate_match_analysis -- each
++  candidate's biometric match verdict.
++- `mdd_demo_duplicate.py`: mdd_demo_duplicate -- each candidate's face
++  ("demo duplicate") verdict.
++- `candidate_disposition_tracker.py`: candidate_dispositon_tracker -- the
++  suspend, cancel and unsuspend actions taken, and whether CSD was told.
+ """
+diff --git a/src/tools/agent_tools/enu_biometric/_process_v1_db.py b/src/tools/agent_tools/enu_biometric/_process_v1_db.py
+new file mode 100644
+index 0000000..3c34907
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/_process_v1_db.py
+@@ -0,0 +1,91 @@
++"""
++enu-biometric's dedup verdict tables (uidprocessv1_1) and the toolset that reads them.
++
++A helper, not a tool module -- the leading underscore keeps discovery from
++scanning it. `candidate_match_analysis.py`, `mdd_demo_duplicate.py` and
++`candidate_disposition_tracker.py` import it. uidprocessv1_1 is not the
++process database (uidprocessv2_2, `_process_db.py`): it is its own key of the
++shared read-only layer (`agent_tools/_database.py`), `process_v1`, with its
++own settings (AGENT_DB_PROCESS_V1_*), its own engine and its own circuit
++breaker (agent_db_process_v1_breaker), so an outage of either database cannot
++trip the other's breaker. Every statement filters on an indexed refId column.
++
++The toolset is scoped to enu-biometric alone (MULTI_SERVICE_PLAN.md D7), so
++its tools carry that service's prefix, `bio_` (D8). Off unless
++AGENT_DB_PROCESS_V1_ENABLED=true, whatever PROCESS_DB_ENABLED says; while off,
++the toolset is not offered to any agent at all.
++"""
++from src.tools.agent_tools import Toolset
++from src.tools.agent_tools._database import (  # noqa: F401 -- re-exported for the tool modules
++    bounded_json,
++    declare,
++    name_arg,
++    parse_json,
++    plain,
++    redact,
++    refid_arg,
++)
++
++#: The database these tools read. Its settings are AGENT_DB_PROCESS_V1_*.
++PROCESS_V1 = declare("process_v1", label="process v1 DB", default_port=6446,
++                     default_name="uidprocessv1_1")
++
++ENV_ENABLED = PROCESS_V1.setting("ENABLED")
++
++GUIDANCE = """\
++These tools read enu-biometric's dedup verdict tables in uidprocessv1_1,
++read-only, by the applicant packet's refId (`packetMetaData.refId` in the
++payload). They pick up after the ABIS candidates: what the service concluded
++about each candidate, and what was done about it. Pick the tool by the
++question:
++
++- Was each candidate a true duplicate, a false positive, an anomalous match
++  or undetermined, and which candidates the reject-interceptor flow selects:
++  bio_get_candidate_match_analysis.
++- Does the applicant's face match each candidate's, and was a face capture
++  wrong: bio_get_demo_duplicate_verdicts.
++- Which candidates, and the applicant, were suspended, cancelled or
++  unsuspended after the rule engine decided, and whether a CSD event was
++  published: bio_get_candidate_dispositions. It also takes a candidate's
++  refId, to see what other applicants' cases did to that packet.
++
++A verdict row is written once and never updated, and a second write for the
++same candidate is dropped, so it holds the first verdict reached for that
++candidate. None of these tables holds the final approve/reject verdict; the
++reason code and the rule do. The tables are live, so rows written after the
++failure can be present: compare their timestamps with the time of the
++failure."""
++
++
++def is_enabled() -> bool:
++    return PROCESS_V1.is_enabled()
++
++
++PROCESS_V1_DB = Toolset(
++    name="process_v1_db",
++    # The per-packet investigation only, as with the process DB tools: the
++    # Reviewer is given these results as evidence rather than querying again,
++    # and the DLT lane's narrative is per error code, which packet rows must
++    # not leak into.
++    agents=("investigator",),
++    guidance=GUIDANCE,
++    enabled=is_enabled,
++    # Every statement is a SELECT on a READ ONLY session.
++    read_only=True,
++    # enu-biometric's own tables: meaningless for any other service's packet.
++    services=("enu-biometric",),
++)
++
++
++def max_rows() -> int:
++    return PROCESS_V1.max_rows()
++
++
++def query(sql: str, params: dict) -> list:
++    """Run one SELECT on uidprocessv1_1; see `Database.query`."""
++    return PROCESS_V1.query(sql, params)
++
++
++def run_lookup(build, *, list_key=None, keep_from_end: bool = False) -> str:
++    """Run one lookup on uidprocessv1_1; see `Database.run_lookup`."""
++    return PROCESS_V1.run_lookup(build, list_key=list_key, keep_from_end=keep_from_end)
+diff --git a/src/tools/agent_tools/enu_biometric/candidate_disposition_tracker.py b/src/tools/agent_tools/enu_biometric/candidate_disposition_tracker.py
+new file mode 100644
+index 0000000..8653cbe
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/candidate_disposition_tracker.py
+@@ -0,0 +1,149 @@
++"""
++candidate_dispositon_tracker: what was done to each candidate, and to the
++applicant, once the rule engine decided.
++
++The table's name is spelt that way. One row per candidate (or the applicant)
++per disposition action, written after CRE PB1 or PB2 returns its action
++lists. disposition_status, a disposition_master key, is the action: 8
++suspend, 9 cancel, 12 unsuspend. A candidate picked for several actions has
++a row for each; a candidate whose UID is the applicant's is never written.
++The write checks for the same row first and skips the insert when there is
++one.
++
++In canary mode (created_by BIOMETRIC_CANARY_MODE) candidate rows are written
++but applicant rows are not, and no CSD event is published at all; in normal
++mode (BIO_DEDUP_NEW_SEDA_SDK_BATCH) both are written and a CSD event is also
++published to Kafka. A refId is looked up as the applicant (res_ref_id) and as
++a candidate (can_ref_id), each indexed, so each is read by a statement of its
++own. STATUS and appId are returned as status and app_id.
++"""
++from src.tools.agent_tools import agent_tool
++from src.tools.agent_tools.enu_biometric._process_v1_db import (
++    PROCESS_V1_DB,
++    max_rows,
++    plain,
++    query,
++    redact,
++    refid_arg,
++    run_lookup,
++)
++
++#: disposition_status, a disposition_master key: the action taken.
++ACTIONS = {8: "SUSPEND", 9: "CANCEL", 12: "UNSUSPEND"}
++
++#: created_by: the mode the row was written in.
++MODES = {"BIO_DEDUP_NEW_SEDA_SDK_BATCH": "normal", "BIOMETRIC_CANARY_MODE": "canary"}
++
++APPLICANT = "applicant"
++CANDIDATE = "candidate"
++
++_COLUMNS = ("tracker_key, res_ref_id, res_eid, can_ref_id, can_eid, disposition_status, "
++            "STATUS AS status, retry_count, reason_code, approved_by, appId AS app_id, "
++            "created_by, updated_by, creation_date, last_updated_date")
++
++#: Optional columns left out of a row when null.
++_OMIT_WHEN_NULL = ("reason_code", "approved_by", "app_id", "updated_by")
++
++
++@agent_tool(PROCESS_V1_DB)
++def bio_get_candidate_dispositions(refid: str) -> str:
++    """Which disposition -- suspend, cancel or unsuspend -- was taken on each candidate and on the applicant after the rule engine decided, and whether it was published to CSD (candidate_dispositon_tracker).
++
++    One row per candidate (or applicant) per action, written after CRE PB1 or
++    PB2 returns its action lists; `action` decodes disposition_status: 8
++    SUSPEND, 9 CANCEL, 12 UNSUSPEND. A candidate selected by several actions
++    (e.g. both suspend and cancel) has a row for each. A candidate whose UID
++    equals the applicant's is never written as a candidate row (the applicant
++    is handled on its own row), so no row is expected for it.
++
++    `mode` comes from created_by. normal (BIO_DEDUP_NEW_SEDA_SDK_BATCH): the
++    candidate and applicant rows are written and a CSD event is also published
++    to Kafka. canary (BIOMETRIC_CANARY_MODE): candidate rows are written, the
++    applicant's suspension or cancellation is not, and no CSD event is
++    published at all. So a row means the disposition was recorded -- in canary
++    mode, not that an event was sent -- and in canary mode a missing applicant
++    row does not mean no applicant action was decided. status (the overall
++    status of the cancellation) and retry_count (retries of the cancellation
++    request) are returned as stored, and reason_code, approved_by, app_id and
++    updated_by when set.
++
++    `rows` lists the rows whose res_ref_id is this refId (refid_is applicant:
++    what this applicant's case decided), then those whose can_ref_id is
++    (refid_is candidate: what other applicants' cases did to this packet),
++    each oldest first; `as_applicant` and `as_candidate` count them by action
++    and mode.
++
++    refid: the applicant's or a candidate's refId.
++    """
++    return run_lookup(lambda: _dispositions(refid), list_key="rows")
++
++
++def _dispositions(refid) -> dict:
++    refid = refid_arg(refid)
++    as_applicant, applicant_cut = _read("res_ref_id", refid)
++    as_candidate, candidate_cut = _read("can_ref_id", refid)
++    # A row naming this refId on both sides is listed once, as the applicant's.
++    listed = {row.get("tracker_key") for row in as_applicant}
++    as_candidate = [row for row in as_candidate if row.get("tracker_key") not in listed]
++
++    rows = ([_row(row, APPLICANT) for row in as_applicant]
++            + [_row(row, CANDIDATE) for row in as_candidate])
++    return redact({
++        "refid": refid,
++        "found": bool(rows),
++        "as_applicant": _summary(rows, APPLICANT, applicant_cut),
++        "as_candidate": _summary(rows, CANDIDATE, candidate_cut),
++        "rows": rows,
++    }, [refid])
++
++
++def _read(column: str, refid: str) -> tuple:
++    """The newest rows whose `column` is `refid`, oldest first, and whether
++    there were more. `column` is one of two fixed names, never an argument."""
++    limit = max_rows()
++    rows = query(
++        f"SELECT {_COLUMNS} FROM candidate_dispositon_tracker WHERE {column} = :refid "
++        "ORDER BY creation_date DESC, tracker_key DESC LIMIT :limit",
++        {"refid": refid, "limit": limit + 1})
++    return list(reversed(rows[:limit])), len(rows) > limit
++
++
++def _row(row: dict, refid_is: str) -> dict:
++    status = plain(row.get("disposition_status"))
++    shaped = {
++        "refid_is": refid_is,
++        "action": ACTIONS.get(status, "UNKNOWN"),
++        "disposition_status": status,
++        "res_ref_id": row.get("res_ref_id"),
++        "res_eid": row.get("res_eid"),
++        "can_ref_id": row.get("can_ref_id"),
++        "can_eid": row.get("can_eid"),
++        "mode": MODES.get(str(row.get("created_by") or "").strip().upper()),
++        "status": plain(row.get("status")),
++        "retry_count": plain(row.get("retry_count")),
++    }
++    for column in ("reason_code", "approved_by", "app_id", "created_by", "updated_by",
++                   "creation_date", "last_updated_date", "tracker_key"):
++        value = plain(row.get(column))
++        if value is None and column in _OMIT_WHEN_NULL:
++            continue
++        shaped[column] = value
++    return shaped
++
++
++def _summary(rows: list, refid_is: str, truncated: bool) -> dict:
++    """One side's rows counted by action and by mode."""
++    actions: dict = {}
++    modes: dict = {}
++    count = 0
++    for row in rows:
++        if row["refid_is"] != refid_is:
++            continue
++        count += 1
++        actions[row["action"]] = actions.get(row["action"], 0) + 1
++        mode = row["mode"] or "unrecognised_writer"
++        modes[mode] = modes.get(mode, 0) + 1
++    summary: dict = {"row_count": count, "actions": actions, "modes": modes}
++    if truncated:
++        summary["truncated"] = True
++    return summary
+diff --git a/src/tools/agent_tools/enu_biometric/candidate_match_analysis.py b/src/tools/agent_tools/enu_biometric/candidate_match_analysis.py
+new file mode 100644
+index 0000000..823cdea
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/candidate_match_analysis.py
+@@ -0,0 +1,195 @@
++"""
++candidate_match_analysis: the biometric match verdict on each candidate.
++
++One row per (applicant, candidate) -- the unique key is (reference_code,
++candidate_ref_code) -- written after the SDK consistency check, the SDK cross
++match or the Update Checker, or rebuilt from the MFC portal operator's
++dispositions. The verdict is spread over four columns: true_duplicate (the
++service's positiveIdent), false_positive (negativeIdent), is_anomalous and
++the remarks string. The insert swallows the duplicate-key error as "already
++present" and rows are never updated, so a row holds the first verdict
++written for its candidate.
++
++reference_code is the only refId column that leads an index, so every
++statement filters on it (with candidate_ref_code for one candidate: the
++unique key whole). probe_flag is 0 on every row the service writes, so it is
++not returned. match_result and match_quality_details are free text of
++undocumented shape that can be long: the list gives their sizes, and only a
++lookup of one candidate reads them.
++"""
++from src.tools.agent_tools import agent_tool
++from src.tools.agent_tools.enu_biometric._process_v1_db import (
++    PROCESS_V1_DB,
++    bounded_json,
++    max_rows,
++    name_arg,
++    parse_json,
++    plain,
++    query,
++    redact,
++    refid_arg,
++    run_lookup,
++)
++
++TRUE_DUPLICATE = "TRUE_DUPLICATE"
++ANOMALOUS = "ANOMALOUS"
++CANNOT_DETERMINE = "CANNOT_DETERMINE"
++FALSE_POSITIVE = "FALSE_POSITIVE"
++UNRECOGNISED = "UNRECOGNISED"
++
++#: The remarks the service writes, folded to lower case, and their verdicts.
++REMARKS = {"true duplicate": TRUE_DUPLICATE, "anomalous match": ANOMALOUS,
++           "cannot determine": CANNOT_DETERMINE, "false positive": FALSE_POSITIVE}
++
++#: The order candidates are listed in: what the reject-interceptor flow acts
++#: on first, so a list cut to fit the output loses false positives first.
++VERDICT_ORDER = (TRUE_DUPLICATE, ANOMALOUS, CANNOT_DETERMINE, FALSE_POSITIVE, UNRECOGNISED)
++
++#: The width of candidate_ref_code. A longer argument cannot match.
++CANDIDATE_REF_MAX = 50
++
++#: Characters of match_result and of match_quality_details returned.
++MAX_DETAIL_CHARS = 4000
++
++_COLUMNS = ("candidate_ref_code, expected_ref_code, remarks, true_duplicate, "
++            "false_positive, is_anomalous, candidate_inconsistent, mdd_creation_date, "
++            "created_by, creation_date")
++
++
++@agent_tool(PROCESS_V1_DB)
++def bio_get_candidate_match_analysis(refid: str, candidate_ref_id: str = "") -> str:
++    """The biometric match verdict on each candidate: true duplicate, false positive, anomalous or cannot determine (candidate_match_analysis).
++
++    One row per candidate, written after the SDK consistency check, the cross
++    match or the Update Checker (or rebuilt from the MFC portal operator's
++    dispositions). The verdict is spread over four fields, all returned:
++    true_duplicate (the service's positiveIdent; 1 = true duplicate, MATCH),
++    false_positive (negativeIdent; 1 = false positive, NO_MATCH), is_anomalous
++    (ANOMALOUS_MATCH) and remarks ("True Duplicate", "False Positive",
++    "Anomalous Match" or "Cannot Determine"); `verdict` reads them as one,
++    from remarks, else from the flags. candidate_inconsistent = 1: the
++    candidate's own biometrics failed the consistency check, and both MATCH
++    and ANOMALOUS_MATCH are then treated as anomalous. CSD dispatch reads
++    these fields to choose the candidates to suspend, cancel or unsuspend, and
++    the rule engine's helper record (ApplicantCandidateHelperRecord) carries
++    isCandidateTD, isInconsistent and isWrongCapture forward from them.
++
++    `selected_for_reject_interceptor` applies the reject-interceptor flow's
++    filter (remarks True Duplicate or Anomalous Match, or true_duplicate = 1,
++    or is_anomalous = 1); that flow sends the selected candidates' master
++    EIDs to the reject interceptor. It says whom the flow selects, not that it
++    ran. A duplicate insert is dropped and rows are never updated, so a row
++    holds the first verdict written for its candidate. Candidates are listed
++    true duplicates first, then anomalous, cannot determine, false positives.
++    match_result and match_quality_details can be long: the list gives their
++    sizes, and a lookup of one candidate returns them.
++
++    refid: the applicant's refId (rows are keyed by the applicant's refId;
++    each row carries the candidate's refId). candidate_ref_id: optional; one
++    candidate's refId, to return it alone with its match_result and
++    match_quality_details.
++    """
++    return run_lookup(lambda: _analysis(refid, candidate_ref_id), list_key="candidates")
++
++
++def _analysis(refid, candidate_ref_id) -> dict:
++    refid = refid_arg(refid)
++    wanted = name_arg("candidate_ref_id", candidate_ref_id, limit=CANDIDATE_REF_MAX)
++    if wanted is not None:
++        return _one_candidate(refid, wanted)
++
++    limit = max_rows()
++    rows = query(
++        f"SELECT {_COLUMNS}, LENGTH(match_result) AS match_result_bytes, "
++        "LENGTH(match_quality_details) AS match_quality_details_bytes "
++        "FROM candidate_match_analysis WHERE reference_code = :refid "
++        "ORDER BY match_candidate_key LIMIT :limit",
++        {"refid": refid, "limit": limit + 1})
++    truncated = len(rows) > limit
++
++    candidates = []
++    for row in rows[:limit]:
++        entry = _candidate(row)
++        for column in ("match_result_bytes", "match_quality_details_bytes"):
++            entry[column] = plain(row.get(column))
++        candidates.append(entry)
++    # Stable, so each verdict's candidates stay in the order they were written.
++    candidates.sort(key=lambda entry: VERDICT_ORDER.index(entry["verdict"]))
++
++    counts: dict = {}
++    for entry in candidates:
++        counts[entry["verdict"]] = counts.get(entry["verdict"], 0) + 1
++    result: dict = {
++        "refid": refid,
++        "found": bool(candidates),
++        "candidate_count": len(candidates),
++        "verdict_counts": counts,
++        "selected_for_reject_interceptor": [
++            entry["candidate_ref_code"] for entry in candidates
++            if entry["selected_for_reject_interceptor"]],
++        "candidates": candidates,
++    }
++    if truncated:
++        result["truncated"] = True
++    return redact(result, [refid])
++
++
++def _one_candidate(refid: str, wanted: str) -> dict:
++    rows = query(
++        f"SELECT {_COLUMNS}, match_result, match_quality_details "
++        "FROM candidate_match_analysis "
++        "WHERE reference_code = :refid AND candidate_ref_code = :candidate LIMIT 1",
++        {"refid": refid, "candidate": wanted})
++    result: dict = {"refid": refid, "candidate_ref_id": wanted, "found": bool(rows),
++                    "candidates": []}
++    if rows:
++        entry = _candidate(rows[0])
++        for column in ("match_result", "match_quality_details"):
++            entry[column] = _detail(rows[0].get(column))
++        result["candidates"] = [entry]
++    return redact(result, [refid])
++
++
++def _candidate(row: dict) -> dict:
++    remarks = plain(row.get("remarks"))
++    stated = REMARKS.get(" ".join(str(remarks or "").lower().split()))
++    return {
++        "candidate_ref_code": row.get("candidate_ref_code"),
++        "verdict": _verdict(stated, row),
++        "remarks": remarks,
++        "true_duplicate": plain(row.get("true_duplicate")),
++        "false_positive": plain(row.get("false_positive")),
++        "is_anomalous": plain(row.get("is_anomalous")),
++        "candidate_inconsistent": plain(row.get("candidate_inconsistent")),
++        # The reject-interceptor flow's filter, by remarks or by flag.
++        "selected_for_reject_interceptor": (stated in (TRUE_DUPLICATE, ANOMALOUS)
++                                            or _set(row.get("true_duplicate"))
++                                            or _set(row.get("is_anomalous"))),
++        "expected_ref_code": row.get("expected_ref_code"),
++        "mdd_creation_date": plain(row.get("mdd_creation_date")),
++        "created_by": row.get("created_by"),
++        "creation_date": plain(row.get("creation_date")),
++    }
++
++
++def _verdict(stated, row: dict) -> str:
++    """The verdict the remarks state, else the first flag that is set."""
++    if stated:
++        return stated
++    for column, verdict in (("true_duplicate", TRUE_DUPLICATE), ("is_anomalous", ANOMALOUS),
++                            ("false_positive", FALSE_POSITIVE)):
++        if _set(row.get(column)):
++            return verdict
++    return UNRECOGNISED
++
++
++def _set(flag) -> bool:
++    return plain(flag) in (1, "1")
++
++
++def _detail(value):
++    """A free-text column: parsed when it holds JSON, as stored when it does
++    not, and cut past MAX_DETAIL_CHARS."""
++    value = plain(value)
++    parsed = parse_json(value)
++    return bounded_json(value if parsed is None else parsed, MAX_DETAIL_CHARS)
+diff --git a/src/tools/agent_tools/enu_biometric/mdd_demo_duplicate.py b/src/tools/agent_tools/enu_biometric/mdd_demo_duplicate.py
+new file mode 100644
+index 0000000..ff30916
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/mdd_demo_duplicate.py
+@@ -0,0 +1,102 @@
++"""
++mdd_demo_duplicate: whether the applicant's face matches each candidate's.
++
++The "demo duplicate" verdict. One row per (applicant, candidate) -- the
++unique key is (res_ref_code, candiate_ref_code) -- written after the SDK
++cross match, or after the MFC portal operator's manual disposition. The
++write checks for the candidate's row first and skips the insert when there
++is one, and rows are never updated, so a row holds the first verdict
++written. Both EIDs are resolved from the refId-index master as the row is
++written, and left null when that fails. The table spells the candidate's
++refId column `candiate_ref_code`; it is returned as candidate_ref_code.
++"""
++from src.tools.agent_tools import agent_tool
++from src.tools.agent_tools.enu_biometric._process_v1_db import (
++    PROCESS_V1_DB,
++    max_rows,
++    plain,
++    query,
++    redact,
++    refid_arg,
++    run_lookup,
++)
++
++#: reason_key: the applicant's and the candidate's face consistency.
++FACE_CAPTURE_REASONS = {
++    0: "applicant and candidate face captures both consistent",
++    1: "applicant wrong face capture",
++    2: "candidate wrong face capture",
++    3: "applicant and candidate both wrong face capture",
++}
++
++#: How `duplicate` is counted.
++DUPLICATE_LABELS = {1: "duplicate", 0: "not_duplicate", None: "not_set"}
++
++
++@agent_tool(PROCESS_V1_DB)
++def bio_get_demo_duplicate_verdicts(refid: str) -> str:
++    """Whether the applicant's face biometrically matches each candidate's (the "demo duplicate" verdict), and why the face check came out that way (mdd_demo_duplicate).
++
++    One row per candidate, written after the SDK cross match (or after the MFC
++    portal operator's manual disposition). duplicate = 1 means every face
++    attempt matched: by face, the applicant and the candidate are the same
++    person; 0 means they are not; for a portal response it is the operator's
++    face-disposition isMatch. CSD dispatch reads it: duplicate = 0 means the
++    candidate is not a demo match, which sends it down different
++    action-selection branches when the rule engine's response is handled.
++    reason_key encodes the applicant's and the candidate's face consistency,
++    decoded in `reason`: 0 both consistent, 1 applicant wrong face capture,
++    2 candidate wrong face capture, 3 both. Each row carries the candidate's
++    refId and both EIDs -- candidate_enr_code and the applicant's
++    res_enr_code, resolved from the refId-index master when the row was
++    written and null when that failed -- and is_all_demo_match as stored. The
++    insert is skipped when the candidate already has a row and rows are never
++    updated, so a row holds the first verdict written.
++
++    refid: the applicant's refId (rows are keyed by the applicant's refId;
++    each row carries the candidate's refId and both EIDs).
++    """
++    return run_lookup(lambda: _verdicts(refid), list_key="candidates")
++
++
++def _verdicts(refid) -> dict:
++    refid = refid_arg(refid)
++    limit = max_rows()
++    rows = query(
++        "SELECT res_enr_code, candiate_ref_code AS candidate_ref_code, candidate_enr_code, "
++        "duplicate, reason_key, is_all_demo_match, created_by, creation_date "
++        "FROM mdd_demo_duplicate WHERE res_ref_code = :refid "
++        "ORDER BY demo_duplicate_key LIMIT :limit",
++        {"refid": refid, "limit": limit + 1})
++    truncated = len(rows) > limit
++    candidates = [_candidate(row) for row in rows[:limit]]
++
++    counts: dict = {}
++    for entry in candidates:
++        label = DUPLICATE_LABELS.get(entry["duplicate"], "unrecognised")
++        counts[label] = counts.get(label, 0) + 1
++    result: dict = {
++        "refid": refid,
++        "found": bool(candidates),
++        "candidate_count": len(candidates),
++        "duplicate_counts": counts,
++        "candidates": candidates,
++    }
++    if truncated:
++        result["truncated"] = True
++    return redact(result, [refid])
++
++
++def _candidate(row: dict) -> dict:
++    reason_key = plain(row.get("reason_key"))
++    return {
++        "candidate_ref_code": row.get("candidate_ref_code"),
++        "duplicate": plain(row.get("duplicate")),
++        "reason_key": reason_key,
++        "reason": FACE_CAPTURE_REASONS.get(reason_key),
++        "candidate_enr_code": row.get("candidate_enr_code"),
++        "res_enr_code": row.get("res_enr_code"),
++        "is_all_demo_match": plain(row.get("is_all_demo_match")),
++        "created_by": row.get("created_by"),
++        "creation_date": plain(row.get("creation_date")),
++    }
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 378e6dc..5342f8d 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -125,14 +125,16 @@ ISOLATED_ENV_VARS = (
+     # guard for the whole session or make every live claim look abandoned.
+     "PACKET_CLAIM_ENABLED",
+     "PACKET_CLAIM_TTL_SECONDS",
+-    # Agent tools: the process DB toolset's switch (the `process` database of
+-    # agent_tools/_database.py; another key's AGENT_DB_<KEY>_ENABLED names a
+-    # database no shipped tool reads), the MCP tool servers the
++    # Agent tools: the switches of the databases the shipped toolsets read
++    # (agent_tools/_database.py: the `process` key's and the `process_v1`
++    # key's; any other key's AGENT_DB_<KEY>_ENABLED names a database no
++    # shipped tool reads), the MCP tool servers the
+     # agents use (and whether the API runs its own), and the per-role
+     # selections. Each decides which tools a built agent is offered, and so
+     # what its system prompt says; AGENT_MCP_SERVE also decides whether a
+     # tool server process is started at all.
+     "PROCESS_DB_ENABLED",
++    "AGENT_DB_PROCESS_V1_ENABLED",
+     "AGENT_MCP_SERVE",
+     "AGENT_MCP_SERVERS",
+     "AGENT_MCP_HOST",
+diff --git a/tests/test_process_v1_db_tools.py b/tests/test_process_v1_db_tools.py
+new file mode 100644
+index 0000000..9d5023a
+--- /dev/null
++++ b/tests/test_process_v1_db_tools.py
+@@ -0,0 +1,425 @@
++"""
++The enu-biometric dedup verdict tools (src/tools/agent_tools/enu_biometric/:
++candidate_match_analysis.py, mdd_demo_duplicate.py,
++candidate_disposition_tracker.py and their _process_v1_db.py), which read
++uidprocessv1_1 through its own key of the shared read-only database layer.
++
++Run against SQLite in memory with every column of the three tables' DDL, so a
++statement naming a column that does not exist fails. The layer's own
++guarantees are tested in test_process_db_tools.py.
++"""
++import json
++from unittest.mock import MagicMock
++
++import pytest
++from sqlalchemy import create_engine, text
++from sqlalchemy.pool import StaticPool
++
++from src.tools import agent_tools, mcp_client, mcp_config
++from src.tools.agent_tools.enu_biometric import _process_db, _process_v1_db
++from src.tools.agent_tools.enu_biometric import candidate_match_analysis as analysis_tool
++from src.utils.resilience import process_db_breaker
++
++REFID = "3f2b9c1e-0d4a-4a8e-9b1f-6c7d8e9f0a1b"
++CANDIDATE = "c0ffee00-1111-2222-3333-444455556666"
++SECOND = "5eed0000-aaaa-bbbb-cccc-ddddeeeeffff"
++THIRD = "0ddba11e-1234-4321-abcd-0123456789ab"
++FOURTH = "facade00-9999-8888-7777-666655554444"
++OTHER = "aaaaaaaa-0000-0000-0000-000000000000"
++APPLICANT_EID = "1234567890123420260901100000"
++CANDIDATE_EID = "2222333344445520250101120000"
++
++BIO = "enu-biometric"
++DATABASE = _process_v1_db.PROCESS_V1
++NORMAL = "BIO_DEDUP_NEW_SEDA_SDK_BATCH"
++CANARY = "BIOMETRIC_CANARY_MODE"
++
++TOOLS = {"bio_get_candidate_match_analysis", "bio_get_demo_duplicate_verdicts",
++         "bio_get_candidate_dispositions"}
++
++DDL = (
++    """CREATE TABLE candidate_match_analysis (
++        match_candidate_key INTEGER PRIMARY KEY, reference_code TEXT NOT NULL,
++        probe_flag INTEGER NOT NULL DEFAULT 1, expected_ref_code TEXT,
++        candidate_ref_code TEXT, remarks TEXT, true_duplicate INTEGER,
++        false_positive INTEGER, is_anomalous INTEGER,
++        candidate_inconsistent INTEGER, match_result TEXT,
++        match_quality_details TEXT, mdd_creation_date TEXT NOT NULL,
++        created_by TEXT NOT NULL, creation_date TEXT NOT NULL,
++        last_updated_by TEXT NOT NULL, last_updated_date TEXT NOT NULL,
++        UNIQUE (reference_code, candidate_ref_code))""",
++    """CREATE TABLE mdd_demo_duplicate (
++        demo_duplicate_key INTEGER PRIMARY KEY, res_enr_code TEXT,
++        res_ref_code TEXT, candidate_enr_code TEXT, candiate_ref_code TEXT,
++        duplicate INTEGER, creation_date TEXT, created_by TEXT,
++        reason_key INTEGER, is_all_demo_match INTEGER,
++        UNIQUE (res_ref_code, candiate_ref_code))""",
++    """CREATE TABLE candidate_dispositon_tracker (
++        tracker_key INTEGER PRIMARY KEY, res_eid TEXT, res_ref_id TEXT,
++        can_eid TEXT, can_ref_id TEXT, disposition_status INTEGER,
++        creation_date TEXT, last_updated_date TEXT,
++        retry_count INTEGER DEFAULT 0, STATUS INTEGER DEFAULT 0,
++        reason_code TEXT, approved_by TEXT, appId TEXT, created_by TEXT,
++        updated_by TEXT)""",
++)
++
++
++@pytest.fixture
++def db(monkeypatch):
++    engine = create_engine("sqlite://", poolclass=StaticPool,
++                           connect_args={"check_same_thread": False})
++    with engine.begin() as conn:
++        for statement in DDL:
++            conn.execute(text(statement))
++    monkeypatch.setattr(DATABASE, "get_engine", lambda: engine)
++    monkeypatch.setenv(_process_v1_db.ENV_ENABLED, "true")
++    for name in ("MAX_ROWS", "MAX_OUTPUT_CHARS"):
++        monkeypatch.delenv(DATABASE.setting(name), raising=False)
++    DATABASE.breaker.close()
++    yield engine
++    DATABASE.breaker.close()
++
++
++def call(name, **arguments):
++    """Invoke a registered tool as an agent would; parse JSON results."""
++    output = agent_tools.get_tool(name).invoke(arguments)
++    try:
++        return json.loads(output)
++    except ValueError:
++        return output
++
++
++def analysis(conn, candidate, remarks, *, refid=REFID, td=0, fp=0, anomalous=0,
++             inconsistent=0, result=None, quality=None):
++    conn.execute(text("""
++        INSERT INTO candidate_match_analysis (reference_code, probe_flag,
++            expected_ref_code, candidate_ref_code, remarks, true_duplicate,
++            false_positive, is_anomalous, candidate_inconsistent, match_result,
++            match_quality_details, mdd_creation_date, created_by, creation_date,
++            last_updated_by, last_updated_date)
++        VALUES (:refid, 0, NULL, :candidate, :remarks, :td, :fp, :anomalous,
++            :inconsistent, :result, :quality, '2026-09-01 09:30:00', :writer,
++            '2026-09-01 10:00:00', :writer, '2026-09-01 10:00:00')"""),
++        {"refid": refid, "candidate": candidate, "remarks": remarks, "td": td, "fp": fp,
++         "anomalous": anomalous, "inconsistent": inconsistent, "result": result,
++         "quality": quality, "writer": NORMAL})
++
++
++def demo(conn, candidate, duplicate, reason_key, *, refid=REFID, candidate_eid=CANDIDATE_EID):
++    conn.execute(text("""
++        INSERT INTO mdd_demo_duplicate (res_enr_code, res_ref_code,
++            candidate_enr_code, candiate_ref_code, duplicate, creation_date,
++            created_by, reason_key, is_all_demo_match)
++        VALUES (:applicant_eid, :refid, :candidate_eid, :candidate, :duplicate,
++            '2026-09-01 10:01:00', :writer, :reason_key, 1)"""),
++        {"applicant_eid": APPLICANT_EID, "refid": refid, "candidate_eid": candidate_eid,
++         "candidate": candidate, "duplicate": duplicate, "reason_key": reason_key,
++         "writer": NORMAL})
++
++
++def disposition(conn, applicant, candidate, status, at, *, writer=NORMAL, reason_code=None):
++    conn.execute(text("""
++        INSERT INTO candidate_dispositon_tracker (res_eid, res_ref_id, can_eid,
++            can_ref_id, disposition_status, creation_date, last_updated_date,
++            retry_count, STATUS, reason_code, approved_by, appId, created_by,
++            updated_by)
++        VALUES (:applicant_eid, :applicant, :candidate_eid, :candidate, :status,
++            :at, :at, 0, 0, :reason_code, NULL, NULL, :writer, NULL)"""),
++        {"applicant_eid": APPLICANT_EID, "applicant": applicant,
++         "candidate_eid": CANDIDATE_EID, "candidate": candidate, "status": status,
++         "at": at, "reason_code": reason_code, "writer": writer})
++
++
++# ======================================================================
++# The database and the toolset
++# ======================================================================
++
++def test_uidprocessv1_1_is_a_database_of_its_own():
++    assert DATABASE is not _process_db.PROCESS
++    assert (DATABASE.default_name, DATABASE.default_port) == ("uidprocessv1_1", 6446)
++    assert DATABASE.setting("HOST") == "AGENT_DB_PROCESS_V1_HOST"
++    assert DATABASE.breaker is not process_db_breaker
++    assert DATABASE.breaker_name == "agent_db_process_v1_breaker"
++
++
++def test_the_tools_are_for_the_biometric_investigator_only():
++    entries = {entry.tool.name: entry for entry in agent_tools.entries()}
++    assert TOOLS <= set(entries)
++    for name in TOOLS:
++        toolset = entries[name].toolset
++        assert toolset is _process_v1_db.PROCESS_V1_DB
++        assert toolset.agents == ("investigator",)
++        assert toolset.services == (BIO,)
++        assert toolset.read_only is True
++
++
++def test_the_tools_are_served_on_their_own_switch(monkeypatch):
++    def served():
++        return {entry.tool.name for entry in agent_tools.enabled_entries()}
++
++    monkeypatch.setenv("PROCESS_DB_ENABLED", "true")
++    monkeypatch.setenv(_process_v1_db.ENV_ENABLED, "false")
++    assert not served() & TOOLS
++
++    monkeypatch.setenv("PROCESS_DB_ENABLED", "false")
++    monkeypatch.setenv(_process_v1_db.ENV_ENABLED, "true")
++    assert served() == TOOLS
++    # On its own, it is reason enough for the API to run the bundled server.
++    monkeypatch.setenv("AGENT_MCP_SERVE", "auto")
++    monkeypatch.delenv("AGENT_MCP_SERVERS", raising=False)
++    assert mcp_config.serve_locally() is True
++
++
++def test_the_biometric_investigator_gets_them_over_mcp(db, tool_server):
++    tool_server()
++
++    tools = {tool.name: tool for tool in mcp_client.tools_for("investigator", BIO)}
++    assert set(tools) == TOOLS
++    assert mcp_client.tools_for("investigator", "_default") == []
++    assert mcp_client.tools_for("reviewer", BIO) == []
++    section = mcp_client.prompt_section("investigator", BIO)
++    assert "#### process_v1_db" in section and "uidprocessv1_1" in section
++    result = json.loads(tools["bio_get_demo_duplicate_verdicts"].invoke({"refid": REFID}))
++    assert result["found"] is False
++
++
++# ======================================================================
++# candidate_match_analysis
++# ======================================================================
++
++def test_match_analysis_lists_true_duplicates_first_and_whom_the_reject_interceptor_selects(db):
++    with db.begin() as conn:
++        analysis(conn, FOURTH, "False Positive", fp=1)
++        analysis(conn, CANDIDATE, "True Duplicate", td=1, result='[{"modality":"FACE"}]')
++        analysis(conn, THIRD, "Cannot Determine")
++        analysis(conn, SECOND, "Anomalous Match", anomalous=1, inconsistent=1)
++        analysis(conn, CANDIDATE, "True Duplicate", td=1, refid=OTHER)
++
++    result = call("bio_get_candidate_match_analysis", refid=REFID)
++
++    assert [(c["candidate_ref_code"], c["verdict"]) for c in result["candidates"]] == [
++        (CANDIDATE, "TRUE_DUPLICATE"), (SECOND, "ANOMALOUS"),
++        (THIRD, "CANNOT_DETERMINE"), (FOURTH, "FALSE_POSITIVE")]
++    assert result["verdict_counts"] == {"TRUE_DUPLICATE": 1, "ANOMALOUS": 1,
++                                        "CANNOT_DETERMINE": 1, "FALSE_POSITIVE": 1}
++    assert result["selected_for_reject_interceptor"] == [CANDIDATE, SECOND]
++    first, second = result["candidates"][:2]
++    assert second["candidate_inconsistent"] == 1
++    # The long columns are sized, not read, until one candidate is asked for.
++    assert first["match_result_bytes"] == len('[{"modality":"FACE"}]')
++    assert first["match_quality_details_bytes"] is None
++    assert "match_result" not in first
++    assert "probe_flag" not in json.dumps(result)
++
++
++def test_the_flags_decide_when_the_remarks_do_not_and_either_one_selects(db):
++    with db.begin() as conn:
++        analysis(conn, CANDIDATE, None, td=1)
++        analysis(conn, SECOND, "False Positive", anomalous=1)
++        analysis(conn, THIRD, "  true   DUPLICATE ")
++        analysis(conn, FOURTH, "something new")
++
++    result = call("bio_get_candidate_match_analysis", refid=REFID)
++    by_ref = {c["candidate_ref_code"]: c for c in result["candidates"]}
++
++    assert by_ref[CANDIDATE]["verdict"] == "TRUE_DUPLICATE"
++    # The remarks state the verdict; the flag alone still selects it.
++    assert by_ref[SECOND]["verdict"] == "FALSE_POSITIVE"
++    assert by_ref[SECOND]["selected_for_reject_interceptor"] is True
++    assert by_ref[THIRD]["verdict"] == "TRUE_DUPLICATE"
++    assert by_ref[FOURTH]["verdict"] == "UNRECOGNISED"
++    assert by_ref[FOURTH]["selected_for_reject_interceptor"] is False
++
++
++def test_one_candidate_comes_with_its_match_details(db):
++    with db.begin() as conn:
++        analysis(conn, CANDIDATE, "True Duplicate", td=1,
++                 result=json.dumps([{"modality": "FACE", "matched": True,
++                                     "uid": "234567890123"}]),
++                 quality="face quality 71, iris quality 64")
++        analysis(conn, SECOND, "False Positive", fp=1)
++
++    result = call("bio_get_candidate_match_analysis", refid=REFID, candidate_ref_id=CANDIDATE)
++
++    assert result["found"] is True
++    (only,) = result["candidates"]
++    assert only["candidate_ref_code"] == CANDIDATE
++    assert only["match_result"] == [{"modality": "FACE", "matched": True,
++                                     "uid": "[REDACTED:UID]"}]
++    assert only["match_quality_details"] == "face quality 71, iris quality 64"
++    assert "234567890123" not in json.dumps(result)
++
++    missing = call("bio_get_candidate_match_analysis", refid=REFID, candidate_ref_id=OTHER)
++    assert missing["found"] is False and missing["candidates"] == []
++
++
++def test_long_match_details_are_cut(db):
++    with db.begin() as conn:
++        analysis(conn, CANDIDATE, "True Duplicate", td=1, result="x" * 10_000)
++
++    only = call("bio_get_candidate_match_analysis", refid=REFID,
++                candidate_ref_id=CANDIDATE)["candidates"][0]
++
++    assert only["match_result"].startswith('"' + "x" * 100)
++    assert only["match_result"].endswith("[10002 characters in total]")
++    assert len(only["match_result"]) < analysis_tool.MAX_DETAIL_CHARS + 50
++
++
++def test_a_long_list_is_cut_to_fit_keeping_the_counts(db, monkeypatch):
++    monkeypatch.setenv(DATABASE.setting("MAX_OUTPUT_CHARS"), "1500")
++    with db.begin() as conn:
++        for index in range(12):
++            analysis(conn, f"{index:08d}-0000-0000-0000-000000000000", "False Positive", fp=1)
++        analysis(conn, CANDIDATE, "True Duplicate", td=1)
++
++    raw = agent_tools.get_tool("bio_get_candidate_match_analysis").invoke({"refid": REFID})
++    result = json.loads(raw)
++
++    assert len(raw) <= 1500
++    assert result["candidates_left_out_to_fit"] > 0
++    assert result["candidates"][0]["candidate_ref_code"] == CANDIDATE
++    assert result["verdict_counts"] == {"TRUE_DUPLICATE": 1, "FALSE_POSITIVE": 12}
++
++
++def test_an_applicant_with_no_analysis(db):
++    assert call("bio_get_candidate_match_analysis", refid=REFID) == {
++        "refid": REFID, "found": False, "candidate_count": 0, "verdict_counts": {},
++        "selected_for_reject_interceptor": [], "candidates": []}
++
++
++# ======================================================================
++# mdd_demo_duplicate
++# ======================================================================
++
++def test_demo_duplicate_verdicts_decode_the_face_check(db):
++    with db.begin() as conn:
++        demo(conn, CANDIDATE, 1, 0)
++        demo(conn, SECOND, 0, 2, candidate_eid=None)
++        demo(conn, THIRD, None, 3)
++        demo(conn, CANDIDATE, 0, 1, refid=OTHER)
++
++    result = call("bio_get_demo_duplicate_verdicts", refid=REFID)
++
++    assert result["duplicate_counts"] == {"duplicate": 1, "not_duplicate": 1, "not_set": 1}
++    first, second, third = result["candidates"]
++    assert first == {
++        "candidate_ref_code": CANDIDATE, "duplicate": 1, "reason_key": 0,
++        "reason": "applicant and candidate face captures both consistent",
++        "candidate_enr_code": CANDIDATE_EID, "res_enr_code": APPLICANT_EID,
++        "is_all_demo_match": 1, "created_by": NORMAL,
++        "creation_date": "2026-09-01 10:01:00"}
++    assert (second["candidate_ref_code"], second["reason"]) == (
++        SECOND, "candidate wrong face capture")
++    assert second["candidate_enr_code"] is None
++    assert third["reason"] == "applicant and candidate both wrong face capture"
++
++
++def test_an_applicant_with_no_demo_duplicate_rows(db):
++    assert call("bio_get_demo_duplicate_verdicts", refid=REFID) == {
++        "refid": REFID, "found": False, "candidate_count": 0, "duplicate_counts": {},
++        "candidates": []}
++
++
++# ======================================================================
++# candidate_dispositon_tracker
++# ======================================================================
++
++def test_the_dispositions_an_applicants_case_decided(db):
++    with db.begin() as conn:
++        disposition(conn, REFID, CANDIDATE, 8, "2026-09-01 10:05:00")
++        disposition(conn, REFID, CANDIDATE, 9, "2026-09-01 10:05:01",
++                    reason_code="RESIDENT_MAN_DEDUP_REJECT_TD")
++        disposition(conn, REFID, SECOND, 12, "2026-09-01 10:05:02", writer=CANARY)
++        disposition(conn, REFID, THIRD, 99, "2026-09-01 10:05:03", writer="someone_else")
++        disposition(conn, OTHER, FOURTH, 8, "2026-09-01 10:05:04")
++
++    result = call("bio_get_candidate_dispositions", refid=REFID)
++
++    assert [(r["action"], r["can_ref_id"], r["mode"]) for r in result["rows"]] == [
++        ("SUSPEND", CANDIDATE, "normal"), ("CANCEL", CANDIDATE, "normal"),
++        ("UNSUSPEND", SECOND, "canary"), ("UNKNOWN", THIRD, None)]
++    assert {r["refid_is"] for r in result["rows"]} == {"applicant"}
++    assert result["as_applicant"] == {
++        "row_count": 4,
++        "actions": {"SUSPEND": 1, "CANCEL": 1, "UNSUSPEND": 1, "UNKNOWN": 1},
++        "modes": {"normal": 2, "canary": 1, "unrecognised_writer": 1}}
++    assert result["as_candidate"] == {"row_count": 0, "actions": {}, "modes": {}}
++    suspend, cancel = result["rows"][:2]
++    assert (suspend["res_eid"], suspend["can_eid"]) == (APPLICANT_EID, CANDIDATE_EID)
++    assert (suspend["status"], suspend["retry_count"]) == (0, 0)
++    assert "reason_code" not in suspend and "approved_by" not in suspend
++    assert cancel["reason_code"] == "RESIDENT_MAN_DEDUP_REJECT_TD"
++
++
++def test_what_other_applicants_cases_did_to_a_candidate(db):
++    with db.begin() as conn:
++        disposition(conn, OTHER, REFID, 8, "2026-09-01 10:05:00")
++        # Naming the refId on both sides: listed once, as the applicant's.
++        disposition(conn, REFID, REFID, 9, "2026-09-01 10:06:00")
++
++    result = call("bio_get_candidate_dispositions", refid=REFID)
++
++    assert [(r["refid_is"], r["res_ref_id"], r["action"]) for r in result["rows"]] == [
++        ("applicant", REFID, "CANCEL"), ("candidate", OTHER, "SUSPEND")]
++    assert result["as_candidate"] == {"row_count": 1, "actions": {"SUSPEND": 1},
++                                      "modes": {"normal": 1}}
++
++
++def test_each_side_keeps_its_newest_rows_when_capped(db, monkeypatch):
++    monkeypatch.setenv(DATABASE.setting("MAX_ROWS"), "2")
++    with db.begin() as conn:
++        for second in range(4):
++            disposition(conn, REFID, CANDIDATE, 8, f"2026-09-01 10:05:0{second}")
++        disposition(conn, OTHER, REFID, 9, "2026-09-01 10:00:00")
++
++    result = call("bio_get_candidate_dispositions", refid=REFID)
++
++    assert [r["creation_date"] for r in result["rows"] if r["refid_is"] == "applicant"] == [
++        "2026-09-01 10:05:02", "2026-09-01 10:05:03"]
++    assert result["as_applicant"]["truncated"] is True
++    assert "truncated" not in result["as_candidate"]
++
++
++def test_a_packet_with_no_dispositions(db):
++    result = call("bio_get_candidate_dispositions", refid=REFID)
++    assert result["found"] is False and result["rows"] == []
++
++
++# ======================================================================
++# Failures never read like an empty result
++# ======================================================================
++
++@pytest.mark.parametrize("name", sorted(TOOLS))
++def test_switched_off_is_an_evidence_gap(db, monkeypatch, name):
++    monkeypatch.setenv(_process_v1_db.ENV_ENABLED, "false")
++    result = call(name, refid=REFID)
++    assert isinstance(result, str)
++    assert "AGENT_DB_PROCESS_V1_ENABLED" in result and "evidence gap" in result
++
++
++@pytest.mark.parametrize("name", sorted(TOOLS))
++@pytest.mark.parametrize("refid", ["", "   ", "x" * 37])
++def test_an_unusable_refid_is_refused_before_any_query(db, name, refid):
++    result = call(name, refid=refid)
++    assert isinstance(result, str) and result.startswith("Invalid argument")
++
++
++def test_an_overlong_candidate_ref_id_is_refused(db):
++    result = call("bio_get_candidate_match_analysis", refid=REFID, candidate_ref_id="c" * 51)
++    assert isinstance(result, str) and result.startswith("Invalid argument")
++
++
++def test_a_failing_database_is_an_evidence_gap_of_its_own(monkeypatch):
++    broken = MagicMock()
++    broken.connect.side_effect = RuntimeError("down")
++    monkeypatch.setattr(DATABASE, "get_engine", lambda: broken)
++    monkeypatch.setenv(_process_v1_db.ENV_ENABLED, "true")
++    DATABASE.breaker.close()
++    process_db_breaker.close()
++    try:
++        result = call("bio_get_candidate_dispositions", refid=REFID)
++    finally:
++        DATABASE.breaker.close()
++    assert result.startswith("The process v1 DB lookup failed (RuntimeError)")
++    assert "evidence gap" in result
++    assert process_db_breaker.current_state == "closed"
