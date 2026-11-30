@@ -1,0 +1,1662 @@
+diff --git a/.env.example b/.env.example
+index dc36551..f68aa7f 100644
+--- a/.env.example
++++ b/.env.example
+@@ -598,6 +598,20 @@ S3_ETAG_STYLE=auto
+ # logs an ERROR if If-Match overwrites are refused. true skips the probe.
+ S3_SKIP_CAS_PROBE=false
+ 
++# Store a log artifact zstd-compressed, as <name>.zst (application/zstd), in
++# both lanes and on both storage backends.
++# COMPRESS_LOG_SNAPSHOT: the Kubernetes snapshot, raw_logs_k8s.jsonl -- most
++# of a packet's bytes, about 19x smaller compressed. The casebook does not name it.
++# COMPRESS_FETCHED_LOGS: the reduced trace, fetched_logs.txt -- about 6x
++# smaller. The casebook's evidence.log_path then names fetched_logs.txt.zst,
++# so turn it on only once every reader of that file decodes zstd.
++# Reads accept either name whatever these say, so turning one off again is
++# safe. Turn one on only after every Deployment runs a build with that reader:
++# an older build misses a compressed artifact and fetches the logs again, or
++# analyses without them.
++COMPRESS_LOG_SNAPSHOT=false
++COMPRESS_FETCHED_LOGS=false
++
+ # What happens to a casebook that does not match its published contract
+ # (casebook_structures/casebook.schema.json, src/models/unified_casebook.py)
+ # when it is about to be saved. enforce: it is not saved, the request fails and the
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index fb2815b..5fd4068 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -1896,7 +1896,7 @@ Instead of relying on an unpredictable LLM to orchestrate the subagents, the sys
+ 4. **Reviewer Node**: A distinct deep agent, built once at graph-construction time (not per review) and bound to the `complex` LLM tier (the cheaper `simple` tier was declined; section 3.2), that acts as a strict QC validator holding one tool (`add_learning_rule`). The tool no longer closes over the current `event_id`/investigation text per call -- it reads them from a pair of `contextvars.ContextVar`s that `reviewer_node` sets before each invocation, since each packet already runs on its own dedicated thread. `REJECTION_REVIEWER_EVIDENCE` defaults to **true**, so on the direct path it is now given the same evidence the Investigator had -- including what the Investigator's tools returned, as an `Evidence retrieved with tools` section, without which every finding resting on a tool result could only be rejected -- the rule, the enrolment type, the projected payload, the logs, and the stored document -- through `build_review_prompt`, rather than the investigation text alone. It could not otherwise check the citation it most often rejects for, while `ReviewerAgent.md` asked it to do exactly that; setting the variable to false restores the older prompt character for character. It returns `reviewer_path` alongside its verdict.
+ 5. **Conditional Router & Loop Guard**: A pure Python control edge that checks the Reviewer's output via `is_reviewer_approved()`: the first non-empty line, stripped of markdown, must *be* the verdict `APPROVED` -- optionally ending its sentence (`APPROVED.`, `APPROVED! ...`) -- not merely contain it or start with it. A substring match approved "NOT APPROVED"/"DISAPPROVED"; a prefix match approved "APPROVED: NO -- not grounded", "APPROVED? No." and "Approved with corrections: ..."; each is a rejection, as `ReviewerAgent.md` says anything but the one word is. A leading `<think>` block (a model served without a reasoning parser) is skipped. The routing rule is `review_decision()`, shared with the trace's account of each review: approved goes to Synthesis; otherwise, once `retry_count >= MAX_INVESTIGATION_RETRIES` it routes to the `escalate` node (preventing infinite LLM loops), else it loops back to the Investigator Node. A fresh (non-resumed) invocation always starts `retry_count` at 0, on a thread emptied of any earlier run (`invoke_fresh`, section 1.3.4), so a redelivered packet can never resume a stale checkpoint with the retry budget already exhausted, nor a packet run again inherit an old verdict.
+ 6. **Synthesis Node**: The final agent that takes the approved, heavily vetted technical diagnosis and writes its conclusion as the Synthesis contract's JSON: `rejection_description`, `synthesis`, `action`, `resident_action` and `confidence`. That conclusion is all the casebook takes from an agent; `routes.py` fills every other field in code, from the payload, the evidence and the graph's state (section 3.8). It holds the `queue_for_replay` tool, except for a pilot service's packet, whose Synthesis is built without it (section 3.2.3, Phase 7). In shadow mode, it also compares its output to the runbook's pre-built resolution and logs a warning on any `action` divergence. When `REJECTION_SYNTHESIS_DOC_GUIDANCE=true` **and** the stored document both hit and carries `resolution_guidance`, the prompt gains a `### Resolution guidance from the reason code documentation` section holding those `- action: X | resident_action: Y | when: Z` lines; the validator has already checked the values against `ACTIONS` and `RESIDENT_ACTIONS`, so the model is never offered an action the contract would then reject. It has its own switch, **off by default**, so its effect on the chosen action can be measured apart from everything else the documentation changes. The repair prompt is untouched.
+-7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence: `evidence.log_path`, `evidence.log_gaps_banner` and `evidence.log_coverage`. `log_path` records the **relative** name of the artifact that already holds the trace, so the evidence travels with the casebook and resolves identically on local disk and on S3. That name comes from the graph's `logs_artifact` state field: `fetch_logs_node` sets it to `"fetched_logs.txt"` and `filter_logs_node` overwrites it with `"filtered_logs.txt"` once that artifact is successfully written (on a failed write the pointer stays on `fetched_logs.txt`, which exists and holds a superset, rather than naming a key nothing wrote). A checkpoint resumed from state serialised before the field existed falls back to `"fetched_logs.txt"`. There is no size threshold and no truncation: whatever was fetched is persisted whole. When no logs were obtained (or `ENABLE_LOG_FETCHING=false`), `log_path` is the literal string `"No logs found"` and `log_gaps_banner` is `null`.
++7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence: `evidence.log_path`, `evidence.log_gaps_banner` and `evidence.log_coverage`. `log_path` records the **relative** name of the artifact that already holds the trace, so the evidence travels with the casebook and resolves identically on local disk and on S3. That name comes from the graph's `logs_artifact` state field: `fetch_logs_node` sets it to the name it read the trace from, `"fetched_logs.txt"` or `"fetched_logs.txt.zst"` (section 3.8), and `filter_logs_node` overwrites it with `"filtered_logs.txt"` once that artifact is successfully written (on a failed write the pointer stays on the fetched trace, which exists and holds a superset, rather than naming a key nothing wrote). A checkpoint resumed from state serialised before the field existed falls back to `"fetched_logs.txt"`, the only name that build wrote. There is no size threshold and no truncation: whatever was fetched is persisted whole. When no logs were obtained (or `ENABLE_LOG_FETCHING=false`), `log_path` is the literal string `"No logs found"` and `log_gaps_banner` is `null`.
+ 
+    > **Nothing is written here.** This step used to `save_artifact(event_id, "supported_logs.txt", ...)` from the final graph state. That state is only ever the content of `fetched_logs.txt`, or of `filtered_logs.txt` when the LogFilter replaced it, so the write produced a byte-for-byte duplicate of an object already in the store -- and nothing ever read the duplicate back. `reduce_logs` had the same shape: it wrote `reduced_logs.txt` and then returned the identical string, which both production callers persist themselves as `fetched_logs.txt` (`fetch_and_persist_logs` in the rejection lane, `dlt_routes` in the DLT lane). Both writes are gone. A rejected packet's S3 prefix therefore holds `fetched_logs.txt` as the single canonical reduced trace, and `filtered_logs.txt` only when `ENABLE_LOG_FILTER_AGENT=true` -- five log objects down to two (section 3.8), beside the Kubernetes source's own snapshot. `reduced_logs.txt` is deliberately still listed in `prune_casesheets.LOG_ARTEFACTS` so cases written before this change are still cleaned up. The field was always a locator rather than the text, so no reader changes. The `gaps` field carries the evidence-gap banner lifted out of the raw trace (matched on `BANNER_HEADER`/`BANNER_FOOTER` from `k8s/gaps.py`) so operators retain the incompleteness warning without inline clutter.
+ 
+@@ -2091,6 +2091,10 @@ Outputs are stored in `local_casesheets/casebook_<event_id>/`. This directory co
+ > `reduced_logs.txt` and `supported_logs.txt` are no longer written. Each was a byte-for-byte duplicate of `fetched_logs.txt` that nothing read back: `reduce_logs` saved the reduced text and then *returned* the same string, which its callers persist as `fetched_logs.txt`, and the terminal casebook step saved the final graph state, which is that same text (or `filtered_logs.txt`'s, when the LogFilter replaced it). The casebook's log path (`evidence.log_path`; 1.3's `rejection_logs.path`) was always a locator rather than the text, so it now simply names the artifact that already exists -- see section 3.3 step 7. `reduced_logs.txt` remains in `prune_casesheets.LOG_ARTEFACTS` so cases written before the change are still cleaned up.
+ - `*.lock` / `*.tmp`: `filelock` and atomic-write scratch files.
+ 
++> **Compressed log artifacts.** `COMPRESS_LOG_SNAPSHOT=true` stores the snapshot as `raw_logs_k8s.jsonl.zst`, and `COMPRESS_FETCHED_LOGS=true` stores the reduced trace as `fetched_logs.txt.zst`, in both lanes and on both backends (`src/storage/log_artifacts.py`). Both default to false. The storage layer compresses any artifact whose name ends in `.zst`: one zstd frame with its content size and a content checksum, typed `application/zstd`, with no `Content-Encoding`. It decompresses any body that starts with the zstd magic, whatever its name (`src/storage/artifact_codec.py`). A damaged or cut-short frame reads as unreadable, never as other text. The codec is the standard library's `compression.zstd` when the interpreter has it, and the pinned `zstandard` package otherwise. With a flag on and neither importable, the artifact is stored uncompressed under its plain name, with one warning.
++>
++> A setting decides only the name a write uses. Every read and existence check tries that name first and then the other, so a packet stays readable after a flag changes either way, and the fetch and analysis stages may run with different values. `evidence.log_path` names the object actually read, `fetched_logs.txt.zst` included, so a reader outside this service that opens that file must decode zstd before `COMPRESS_FETCHED_LOGS` is turned on. `log_snapshot_meta.json`, `filtered_logs.txt` and every other artifact stay plain. Turn a flag on only once every Deployment runs a build with this reader: an older build misses a compressed artifact and fetches the logs again, or analyses without them. Turning a flag off is always safe.
++
+ **Local working directories are ephemeral.** Once a case reaches a terminal
+ status and `save_terminal()` persists the casebook to the storage backend, the
+ local `casebook_{id}/` directory is removed by `cleanup_casebook_dir()`
+@@ -2112,7 +2116,7 @@ implementation:
+ |---|---|---|
+ | `casebook_<eventId>/` | the rejection lane | casebooks, status, log artifacts, `service_resolution.json`, `tool_evidence.json` |
+ | `packet_claims/` | `utils/packet_claims.py` | one create-only claim per rejected packet (section 1.3.4) |
+-| `dlt_cases/` | `/get-dlt-logs`, `/analyze-dlt` | DLT casebooks, `headers.json`, `trace.txt`, `parsed_trace.json`, `payload_summary.txt`, `fetched_logs.txt`, `deployed.json` |
++| `dlt_cases/` | `/get-dlt-logs`, `/analyze-dlt` | DLT casebooks, `headers.json`, `trace.txt`, `parsed_trace.json`, `payload_summary.txt`, `fetched_logs.txt` (`.zst` under `COMPRESS_FETCHED_LOGS`), `deployed.json` |
+ | `dlt_claims/` | `dlt/claims.py` | one create-only claim per DLT record (section 4.4.2) |
+ | `dlt_groups/` | `dlt/groups.py` | one record per fingerprint: counts, members, recommendation, latest code-check verdict |
+ | `dlt_parked_replays/` | `dlt/parked.py` | packets waiting for their fix to deploy (section 4.4.1) |
+@@ -2255,7 +2259,7 @@ fetch -> filter by identifier -> extract context -> REDACT -> persist
+ Patterns matched (longest-first to prevent partial matches): 16-digit VIDs, 12-digit Aadhaar numbers, spaced Aadhaar (`NNNN NNNN NNNN`), 10-digit mobile numbers, email addresses. Before them, the value of every personal-data JSON key (`REDACT_JSON_KEYS`: names, date of birth, gender, address) is replaced, in plain or escaped JSON (section 3.2.3, "Logs and privacy per service"). Operational identifiers (`eventId`, `refId`) are allowlisted so they remain matchable. Placeholders are retained rather than deleted, so the LLM can see that a value existed. `redaction_audit.py` counts what a service's sample logs still hold after redaction.
+ 
+ #### Evidence Snapshot (`src/log_pipeline/snapshot.py`)
+-Kubelet retention is short (roughly 10MB x 5 files per container), but investigations routinely happen much later -- consumer lag, DLQ replays, checkpoint resumes, and the Investigator retry loop all re-enter the fetch path. The first successful Kubernetes fetch is persisted as structured JSONL (`raw_logs_k8s.jsonl`) alongside a metadata file (`log_snapshot_meta.json`). Every later fetch reuses the snapshot. This makes retries deterministic and free, and preserves evidence that the kubelet has since discarded.
++Kubelet retention is short (roughly 10MB x 5 files per container), but investigations routinely happen much later -- consumer lag, DLQ replays, checkpoint resumes, and the Investigator retry loop all re-enter the fetch path. The first successful Kubernetes fetch is persisted as structured JSONL (`raw_logs_k8s.jsonl`, or zstd-compressed as `raw_logs_k8s.jsonl.zst` under `COMPRESS_LOG_SNAPSHOT`, section 3.8) alongside a metadata file (`log_snapshot_meta.json`). Every later fetch reuses the snapshot, under either name. This makes retries deterministic and free, and preserves evidence that the kubelet has since discarded.
+ 
+ #### HTTP Client & Retries
+ - `client.py`: Thin wrapper over `urllib3` / `kubernetes.client` for the Kubernetes API.
+diff --git a/README.md b/README.md
+index 13d3a40..659850f 100644
+--- a/README.md
++++ b/README.md
+@@ -879,7 +879,7 @@ Instead of relying on an unpredictable LLM to orchestrate the subagents, the sys
+ 4. **Reviewer Node**: A distinct React agent, built once at graph-construction time (not per review) and bound to the `simple` LLM tier, that acts as a strict QC validator holding one tool (`add_learning_rule`). The tool no longer closes over the current `event_id`/investigation text per call -- it reads them from a pair of `contextvars.ContextVar`s that `reviewer_node` sets before each invocation, since each packet already runs on its own dedicated thread.
+ 5. **Conditional Router & Loop Guard**: A pure Python control edge that checks the Reviewer's output via `is_reviewer_approved()`: the (markdown/whitespace-stripped) feedback must *start with* the literal token `APPROVED`, not merely contain it -- this closes the "NOT APPROVED"/"DISAPPROVED" false-positive that a substring match would produce. Otherwise it increments `retry_count`; once `retry_count >= MAX_INVESTIGATION_RETRIES` it routes to the `escalate` node (preventing infinite LLM loops), else it loops back to the Investigator Node. A fresh (non-resumed) invocation always starts `retry_count` at 0, so a redelivered packet can never resume a stale checkpoint with the retry budget already exhausted.
+ 6. **Synthesis Node**: The final agent that takes the approved, heavily vetted technical diagnosis and translates it into a human-readable JSON `Casebook`. It holds the `queue_for_replay` tool. In shadow mode, it also compares its output to the runbook's pre-built resolution and logs a warning on any `action` divergence.
+-7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence. `evidence.log_path` names the artifact that already holds the trace -- `fetched_logs.txt`, or `filtered_logs.txt` when the LogFilter ran -- by its relative name, so it resolves the same on local disk and on S3; `evidence.log_gaps_banner` carries any evidence-gap banner from the trace, and `evidence.log_coverage` its LOG COVERAGE line. ARCHITECTURE.md section 3.3 step 7 has the detail.
++7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence. `evidence.log_path` names the artifact that already holds the trace -- `fetched_logs.txt` (`fetched_logs.txt.zst` when it was stored compressed under `COMPRESS_FETCHED_LOGS`), or `filtered_logs.txt` when the LogFilter ran -- by its relative name, so it resolves the same on local disk and on S3; `evidence.log_gaps_banner` carries any evidence-gap banner from the trace, and `evidence.log_coverage` its LOG COVERAGE line. ARCHITECTURE.md section 3.3 step 7 has the detail.
+ 
+ ### 3.4 Resilience & Hardening (Phase 1 & 2)
+ The architecture incorporates several resilience mechanisms to prevent runaway costs, silent failures, file corruption, and pipeline deadlocks:
+@@ -946,7 +946,7 @@ implementation:
+ | Root | Written by | Holds |
+ |---|---|---|
+ | `casebook_<eventId>/` | the rejection lane | casebooks, status, raw/reduced logs |
+-| `dlt_cases/` | `/get-dlt-logs`, `/analyze-dlt` | DLT casebooks, `headers.json`, `trace.txt`, `parsed_trace.json`, `payload_summary.txt`, `fetched_logs.txt`, `deployed.json` |
++| `dlt_cases/` | `/get-dlt-logs`, `/analyze-dlt` | DLT casebooks, `headers.json`, `trace.txt`, `parsed_trace.json`, `payload_summary.txt`, `fetched_logs.txt` (`.zst` under `COMPRESS_FETCHED_LOGS`), `deployed.json` |
+ | `dlt_groups/` | `dlt/groups.py` | one record per fingerprint: counts, members, recommendation, latest code-check verdict |
+ | `dlt_parked_replays/` | `dlt/parked.py` | packets waiting for their fix to deploy (section 4.4.1) |
+ | `pending_replays/` | `queue_for_replay` | replays awaiting human approval |
+@@ -1028,7 +1028,7 @@ fetch -> filter by identifier -> extract context -> REDACT -> persist
+ Patterns matched (longest-first to prevent partial matches): 16-digit VIDs, 12-digit Aadhaar numbers, spaced Aadhaar (`NNNN NNNN NNNN`), 10-digit mobile numbers, email addresses. Operational identifiers (`eventId`, `refId`) are allowlisted so they remain matchable. Placeholders are retained rather than deleted, so the LLM can see that a value existed.
+ 
+ #### Evidence Snapshot (`src/log_pipeline/snapshot.py`)
+-Kubelet retention is short (roughly 10MB x 5 files per container), but investigations routinely happen much later -- consumer lag, DLQ replays, checkpoint resumes, and the Investigator retry loop all re-enter the fetch path. The first successful Kubernetes fetch is persisted as structured JSONL (`raw_logs_k8s.jsonl`) alongside a metadata file (`log_snapshot_meta.json`). Every later fetch reuses the snapshot. This makes retries deterministic and free, and preserves evidence that the kubelet has since discarded.
++Kubelet retention is short (roughly 10MB x 5 files per container), but investigations routinely happen much later -- consumer lag, DLQ replays, checkpoint resumes, and the Investigator retry loop all re-enter the fetch path. The first successful Kubernetes fetch is persisted as structured JSONL (`raw_logs_k8s.jsonl`, or zstd-compressed as `raw_logs_k8s.jsonl.zst` under `COMPRESS_LOG_SNAPSHOT`) alongside a metadata file (`log_snapshot_meta.json`). Every later fetch reuses the snapshot, under either name. This makes retries deterministic and free, and preserves evidence that the kubelet has since discarded.
+ 
+ #### HTTP Client & Retries
+ - `client.py`: Thin wrapper over `urllib3` / `kubernetes.client` for the Kubernetes API.
+diff --git a/requirements.txt b/requirements.txt
+index a9ce3e0..8916fab 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -36,6 +36,10 @@ openpyxl==3.1.2
+ SQLAlchemy==2.0.51
+ PyMySQL==1.2.0
+ boto3==1.43.18
++# zstd for the compressed log artifacts (src/storage/artifact_codec.py) when
++# the interpreter was built without compression.zstd. Already installed with
++# langsmith; pinned so compression does not depend on langsmith keeping it.
++zstandard==0.25.0
+ elasticsearch==9.4.1
+ kubernetes==36.0.3
+ 
+diff --git a/src/api/dlt_routes.py b/src/api/dlt_routes.py
+index 7c06475..ddbf8fc 100644
+--- a/src/api/dlt_routes.py
++++ b/src/api/dlt_routes.py
+@@ -71,6 +71,7 @@ from src.models.dlt_payload_schemas import summarise_payload
+ from src.models.dlt_schemas import DltMessage
+ from src.models.dlt_synthesis import DltFinding, apply_dlt_confidence_policy
+ from src.models.unified_casebook import DLT, not_recorded, save_casebook
++from src.storage import log_artifacts
+ from src.storage.base import (
+     CASEBOOK_SCHEMA_VERSION,
+     LOGS_FETCHED_STATUS,
+@@ -165,7 +166,9 @@ HEADERS_ARTIFACT = "headers.json"
+ TRACE_ARTIFACT = "trace.txt"
+ PARSED_TRACE_ARTIFACT = "parsed_trace.json"
+ PAYLOAD_SUMMARY_ARTIFACT = "payload_summary.txt"
+-FETCHED_LOGS_ARTIFACT = "fetched_logs.txt"
++#: Its plain name: written and read through `log_artifacts`, which stores it
++#: as `fetched_logs.txt.zst` under COMPRESS_FETCHED_LOGS.
++FETCHED_LOGS_ARTIFACT = log_artifacts.FETCHED_LOGS
+ DEPLOYED_ARTIFACT = "deployed.json"
+ 
+ 
+@@ -396,7 +399,9 @@ def _fetch_dlt_logs(message: DltMessage, intake: dict) -> dict:
+     # How this case's log fetch went (metrics.PACKET_LOG_FETCHES); None when
+     # an earlier delivery's logs are reused.
+     log_fetch = {"status": None}
+-    if storage.artifact_exists(key, FETCHED_LOGS_ARTIFACT):
++    # Under either name, so a flag changed since the first delivery does not
++    # fetch the logs a second time.
++    if log_artifacts.fetched_logs_exist(storage, key):
+         log.info("Logs already fetched; reusing the persisted artifact")
+     elif not message.ref_id:
+         # Header-only is a valid outcome, not a failure. The stacktrace is
+@@ -404,14 +409,14 @@ def _fetch_dlt_logs(message: DltMessage, intake: dict) -> dict:
+         gaps.append("NO_CORRELATION_ID")
+         log_fetch["status"] = "no_ref_id"
+         log.warning("No refId on the payload; skipping the log fetch")
+-        storage.save_artifact(key, FETCHED_LOGS_ARTIFACT,
+-                              "No refId available; logs were not fetched.")
++        log_artifacts.save_fetched_logs(storage, key,
++                                        "No refId available; logs were not fetched.")
+     elif window is None:
+         gaps.append("NO_TIMESTAMP")
+         log_fetch["status"] = "no_timestamp"
+         log.warning("No usable timestamp in the headers; skipping the log fetch")
+-        storage.save_artifact(key, FETCHED_LOGS_ARTIFACT,
+-                              "No usable timestamp; logs were not fetched.")
++        log_artifacts.save_fetched_logs(storage, key,
++                                        "No usable timestamp; logs were not fetched.")
+     elif window.too_old:
+         # A fetch certain to return nothing still costs a full Kubernetes
+         # fan-out across every pod in the namespace.
+@@ -419,8 +424,8 @@ def _fetch_dlt_logs(message: DltMessage, intake: dict) -> dict:
+         log_fetch["status"] = "too_old"
+         log.warning("Log window is older than DLT_MAX_LOG_AGE_SECONDS; skipping the fetch",
+                      window=window.describe())
+-        storage.save_artifact(key, FETCHED_LOGS_ARTIFACT,
+-                              f"Log window too old to fetch: {window.describe()}")
++        log_artifacts.save_fetched_logs(storage, key,
++                                        f"Log window too old to fetch: {window.describe()}")
+     else:
+         log.info("Fetching logs for the DLT case", window=window.describe())
+         metrics.record_dlt_window_age(window.age_seconds)
+@@ -437,7 +442,7 @@ def _fetch_dlt_logs(message: DltMessage, intake: dict) -> dict:
+                 # its own pack; the environment's lists otherwise.
+                 **({"service": log_service} if log_service else {}),
+             )
+-            storage.save_artifact(key, FETCHED_LOGS_ARTIFACT, formatted)
++            log_artifacts.save_fetched_logs(storage, key, formatted)
+         except Exception as e:
+             # The stacktrace is already persisted, so a log-fetch failure
+             # degrades the case rather than losing it.
+@@ -445,8 +450,8 @@ def _fetch_dlt_logs(message: DltMessage, intake: dict) -> dict:
+             log_fetch["status"] = "error"
+             log.error("Log fetch failed; continuing header-only",
+                        error=f"{type(e).__name__}: {e}")
+-            storage.save_artifact(key, FETCHED_LOGS_ARTIFACT,
+-                                  f"Log fetch failed: {type(e).__name__}: {e}")
++            log_artifacts.save_fetched_logs(storage, key,
++                                            f"Log fetch failed: {type(e).__name__}: {e}")
+     if log_fetch["status"]:
+         metrics.record_packet_log_fetch(DLT, log_service, log_fetch["status"])
+ 
+@@ -760,7 +765,8 @@ async def analyze_dlt(message: DltMessage):
+     failure = fingerprinted(failure, resolution)
+     fingerprint = failure["fingerprint"]
+ 
+-    logs = await _off_loop(storage.load_artifact, key, FETCHED_LOGS_ARTIFACT) or ""
++    logs, _name = await _off_loop(log_artifacts.load_fetched_logs, storage, key)
++    logs = logs or ""
+     # Re-derived from the payload on the queue message rather than read back
+     # from the artifact, for the same reason `build_failure` re-parses the
+     # trace: the derivation is pure, so recomputing it cannot drift, while a
+diff --git a/src/api/routes.py b/src/api/routes.py
+index 6a55609..1216e71 100644
+--- a/src/api/routes.py
++++ b/src/api/routes.py
+@@ -38,6 +38,7 @@ from src.core import run_control
+ from src.core.run_control import RunCancelled
+ from src.log_pipeline import scope as log_scope
+ from src.utils import packet_claims, service_registry, timestamps, tracing
++from src.storage import log_artifacts
+ from src.storage.factory import get_casebook_storage
+ from src.utils.dlq_publisher import publish_to_dlq
+ from src.utils.analysis_queue_publisher import publish_to_analysis_queue
+@@ -832,7 +833,9 @@ def _fetch_logs(signal: MessagePayload, intake: dict) -> dict:
+     if fresh:
+         service_registry.persist(storage, event_id, service_resolution)
+ 
+-    if storage.artifact_exists(event_id, "fetched_logs.txt"):
++    # Under either name, so a flag changed since the first delivery does not
++    # fetch the logs a second time.
++    if log_artifacts.fetched_logs_exist(storage, event_id):
+         log.info("Logs already fetched; reusing the persisted artifact")
+     else:
+         # Only the packet's own service's logs are searched, and nothing for
+@@ -1234,8 +1237,9 @@ async def _investigate_packet(signal: MessagePayload, outcome: dict):
+         # is not a copy. The graph names that artifact in `logs_artifact`.
+         #
+         # The default covers a resumed checkpoint written before this field
+-        # existed, whose state carries `logs` but no `logs_artifact`.
+-        log_evidence = {"log_path": result.get("logs_artifact") or "fetched_logs.txt",
++        # existed, whose state carries `logs` but no `logs_artifact`; that
++        # build only ever wrote the plain name.
++        log_evidence = {"log_path": result.get("logs_artifact") or log_artifacts.FETCHED_LOGS,
+                         "log_coverage": extracted_coverage,
+                         "log_gaps_banner": extracted_gaps}
+ 
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index bf59149..586b751 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -22,6 +22,7 @@ from src.tools.tool_registry import (
+     lookup_rule_text,
+     get_error_description,
+ )
++from src.storage import log_artifacts
+ from src.storage.factory import get_casebook_storage
+ from src.models.synthesis import (
+     ACTIONS,
+@@ -964,10 +965,13 @@ def _build_agent():
+         # working exactly as before -- the graph's node set, edges, and
+         # thread_id=event_id checkpoint keying are unchanged either way.
+         service_update = _service_update(state, event_id)
+-        cached = get_casebook_storage().load_artifact(event_id, "fetched_logs.txt")
++        # Plain or compressed, whichever /get-logs wrote; the casebook names
++        # the one actually read.
++        cached, artifact = log_artifacts.load_fetched_logs(get_casebook_storage(), event_id)
+         if cached is not None:
+-            log.info("Using logs persisted by the fast consumer", state="LOG_FETCHER")
+-            return {"logs": cached, "logs_artifact": "fetched_logs.txt",
++            log.info("Using logs persisted by the fast consumer", state="LOG_FETCHER",
++                     artifact=artifact)
++            return {"logs": cached, "logs_artifact": artifact,
+                     **service_update}
+ 
+         # The same service /get-logs would have searched: the packet's own,
+@@ -980,10 +984,9 @@ def _build_agent():
+                  log_service=log_service)
+         logs = fetch_and_persist_logs(event_id, payload, service=log_service)
+         log.info("Logs retrieved")
+-        # Both branches name the same artifact: `fetch_and_persist_logs` writes
+-        # `fetched_logs.txt` on the live path, which is the object the cache
+-        # branch above just read.
+-        return {"logs": logs, "logs_artifact": "fetched_logs.txt",
++        # The name `fetch_and_persist_logs` just wrote under, which is the
++        # object a later run's cache branch above reads.
++        return {"logs": logs, "logs_artifact": log_artifacts.fetched_logs_name(),
+                 **service_update}
+ 
+     def runbook_lookup_node(state: GraphState):
+@@ -1293,11 +1296,12 @@ def _build_agent():
+         res = _counted("log_filter", invoke_filter, _service_of(state))
+         filtered_logs = res["messages"][-1].content
+ 
+-        # On a failed save the pointer stays on `fetched_logs.txt`: that object
+-        # exists and holds a superset of this text, which is a worse but
+-        # readable answer. Naming `filtered_logs.txt` here regardless would
+-        # leave the casebook pointing at a key that was never written.
+-        artifact = "fetched_logs.txt"
++        # On a failed save the pointer stays on the fetched logs' own artifact,
++        # plain or compressed: that object exists and holds a superset of this
++        # text, which is a worse but readable answer. Naming
++        # `filtered_logs.txt` here regardless would leave the casebook pointing
++        # at a key that was never written.
++        artifact = state.get("logs_artifact") or log_artifacts.FETCHED_LOGS
+         try:
+             get_casebook_storage().save_artifact(event_id, "filtered_logs.txt", filtered_logs)
+             artifact = "filtered_logs.txt"
+diff --git a/src/log_pipeline/snapshot.py b/src/log_pipeline/snapshot.py
+index ade3633..0cb82e7 100644
+--- a/src/log_pipeline/snapshot.py
++++ b/src/log_pipeline/snapshot.py
+@@ -25,6 +25,7 @@ from pathlib import Path
+ from typing import Optional
+ 
+ from src.log_pipeline.types import EvidenceGap, GapType
++from src.storage import log_artifacts
+ from src.storage.factory import get_casebook_storage
+ from src.utils.env import get_bool_env
+ from src.utils.logging_config import get_logger
+@@ -32,6 +33,8 @@ from src.utils.paths import LOCAL_CASESHEETS_DIR
+ 
+ logger = get_logger(__name__)
+ 
++#: Stored as `raw_logs_k8s.jsonl.zst` instead under COMPRESS_LOG_SNAPSHOT;
++#: reads try both names (`log_artifacts`). The meta file is never compressed.
+ RECORDS_FILENAME = "raw_logs_k8s.jsonl"
+ META_FILENAME = "log_snapshot_meta.json"
+ 
+@@ -60,7 +63,8 @@ def exists(event_id: str) -> bool:
+     reintroduce exactly the split G3 describes: a snapshot saved to S3 would
+     report as absent.
+     """
+-    return get_casebook_storage().artifact_exists(event_id, RECORDS_FILENAME)
++    return log_artifacts.exists(get_casebook_storage(), event_id, RECORDS_FILENAME,
++                                log_artifacts.SNAPSHOT_FLAG)
+ 
+ 
+ def save(event_id: str, records: list, gaps: Optional[list] = None,
+@@ -88,7 +92,8 @@ def save(event_id: str, records: list, gaps: Optional[list] = None,
+         body = "".join(
+             json.dumps(record, ensure_ascii=False) + "\n" for record in records
+         )
+-        storage.save_artifact(event_id, RECORDS_FILENAME, body)
++        stored = log_artifacts.save(storage, event_id, RECORDS_FILENAME,
++                                    log_artifacts.SNAPSHOT_FLAG, body)
+ 
+         meta: dict = {
+             "event_id": event_id,
+@@ -105,7 +110,7 @@ def save(event_id: str, records: list, gaps: Optional[list] = None,
+         storage.save(event_id, meta, filename=META_FILENAME)
+ 
+         logger.info("Log snapshot saved", event_id=event_id,
+-                    record_count=len(records), source=source)
++                    record_count=len(records), source=source, artifact=stored)
+         return True
+     except Exception as e:
+         # A snapshot is an optimisation, never a correctness requirement:
+@@ -126,7 +131,8 @@ def load(event_id: str) -> Optional[tuple]:
+     try:
+         storage = get_casebook_storage()
+ 
+-        body = storage.load_artifact(event_id, RECORDS_FILENAME)
++        body, _name = log_artifacts.load(storage, event_id, RECORDS_FILENAME,
++                                         log_artifacts.SNAPSHOT_FLAG)
+         if body is None:
+             return None
+ 
+diff --git a/src/storage/artifact_codec.py b/src/storage/artifact_codec.py
+new file mode 100644
+index 0000000..789077a
+--- /dev/null
++++ b/src/storage/artifact_codec.py
+@@ -0,0 +1,106 @@
++"""
++zstd compression for the artifacts stored beside a casebook.
++
++Which artifacts are compressed is decided by name, and `log_artifacts` picks
++the names: one whose name ends in `.zst` is stored as a single zstd frame, and
++a stored body that starts with the zstd frame magic is decompressed on the way
++back, whatever its name. Text never starts with that magic -- its second byte,
++0xB5, cannot follow an ASCII byte in UTF-8 -- so a plain object is never
++mistaken for a compressed one.
++
++Every frame carries zstd's content checksum. Without it a damaged object
++decompresses without complaint into the wrong text; with it the read fails,
++and the backends report the artifact as unreadable, as they already do one
++that will not decode as UTF-8.
++
++The codec is the standard library's `compression.zstd` when the interpreter
++was built with it, which is optional, and the `zstandard` package otherwise.
++Each reads the other's frames.
++"""
++try:
++    from compression import zstd as _stdlib
++except ImportError:
++    _stdlib = None
++
++try:
++    import zstandard as _zstandard
++except ImportError:
++    _zstandard = None
++
++#: The name suffix that marks a compressed artifact, and its media type.
++SUFFIX = ".zst"
++CONTENT_TYPE = "application/zstd"
++
++#: Measured on real Kubernetes snapshots: 19x smaller in about a millisecond
++#: each. Level 19 gained another 5% for ~90 ms.
++LEVEL = 9
++
++#: The first four bytes of every zstd frame (RFC 8878, section 3.1.1).
++MAGIC = b"\x28\xb5\x2f\xfd"
++
++
++class CodecUnavailable(RuntimeError):
++    """Neither `compression.zstd` nor `zstandard` could be imported."""
++
++
++def available() -> bool:
++    return _stdlib is not None or _zstandard is not None
++
++
++def is_compressed_name(filename: str) -> bool:
++    return filename.endswith(SUFFIX)
++
++
++def is_compressed(body: bytes) -> bool:
++    return body[:len(MAGIC)] == MAGIC
++
++
++def compress(data: bytes) -> bytes:
++    """One zstd frame holding `data`, with its size and checksum."""
++    if _stdlib is not None:
++        # The standard library takes a level or options, never both.
++        return _stdlib.compress(data, options={
++            _stdlib.CompressionParameter.compression_level: LEVEL,
++            _stdlib.CompressionParameter.checksum_flag: 1,
++        })
++    if _zstandard is not None:
++        return _zstandard.ZstdCompressor(level=LEVEL, write_checksum=True).compress(data)
++    raise CodecUnavailable("No zstd codec: neither compression.zstd nor zstandard imports.")
++
++
++def decompress(data: bytes) -> bytes:
++    """The content of the one frame `data` holds.
++
++    Raises on a damaged frame, on one cut short, and on anything after it.
++    """
++    if _stdlib is not None:
++        decompressor = _stdlib.ZstdDecompressor()
++    elif _zstandard is not None:
++        # Streamed, as the standard library does: zstandard's one-shot call
++        # allocates whatever size the frame header claims, and a damaged
++        # header can claim gigabytes.
++        decompressor = _zstandard.ZstdDecompressor().decompressobj()
++    else:
++        raise CodecUnavailable("No zstd codec: neither compression.zstd nor zstandard imports.")
++
++    content = decompressor.decompress(data)
++    # A streaming decompressor returns what a cut-short frame held so far
++    # without complaint; only `eof` says whether the frame was complete.
++    if not decompressor.eof:
++        raise ValueError("The zstd frame is cut short.")
++    if decompressor.unused_data:
++        raise ValueError(f"{len(decompressor.unused_data)} bytes follow the zstd frame.")
++    return content
++
++
++def encode(filename: str, text: str) -> bytes:
++    """The bytes to store for `text` under `filename`."""
++    data = text.encode("utf-8")
++    return compress(data) if is_compressed_name(filename) else data
++
++
++def decode(body: bytes) -> str:
++    """The text a stored body holds, compressed or not."""
++    if is_compressed(body):
++        body = decompress(body)
++    return body.decode("utf-8")
+diff --git a/src/storage/base.py b/src/storage/base.py
+index 3a16dbd..1b34ad3 100644
+--- a/src/storage/base.py
++++ b/src/storage/base.py
+@@ -121,11 +121,19 @@ class CasebookStorage(Protocol):
+     # across retries, DLQ replays, and checkpoint resumes.
+ 
+     def save_artifact(self, event_id: str, filename: str, content: str) -> str:
+-        """Persist a text artifact beside the casebook. Returns its locator."""
++        """Persist a text artifact beside the casebook. Returns its locator.
++
++        A name ending in `.zst` is stored zstd-compressed (`artifact_codec`);
++        `log_artifacts` decides which names are.
++        """
+         ...
+ 
+     def load_artifact(self, event_id: str, filename: str) -> Optional[str]:
+-        """Read a text artifact back, or None when it is absent/unreadable."""
++        """Read a text artifact back, or None when it is absent/unreadable.
++
++        A compressed body is decompressed whatever its name, and one that
++        will not decompress is unreadable.
++        """
+         ...
+ 
+     def artifact_exists(self, event_id: str, filename: str) -> bool:
+diff --git a/src/storage/local.py b/src/storage/local.py
+index a73bf5f..45205b1 100644
+--- a/src/storage/local.py
++++ b/src/storage/local.py
+@@ -4,14 +4,18 @@ from pathlib import Path
+ from typing import Optional
+ from filelock import FileLock
+ from src.utils.atomic import replace_with_retry
++from src.storage import artifact_codec
+ from src.storage.base import (
+     CASEBOOK_SCHEMA_VERSION,
+     CasebookStorage,
+     TERMINAL_STATUSES,
+ )
++from src.utils.logging_config import get_logger
+ from src.utils.paths import LOCAL_CASESHEETS_DIR
+ from src.utils.timestamps import utc_now
+ 
++logger = get_logger(__name__)
++
+ class LocalFilesystemCasebookStorage(CasebookStorage):
+     def __init__(self, base_dir: str = None):
+         if base_dir:
+@@ -131,15 +135,24 @@ class LocalFilesystemCasebookStorage(CasebookStorage):
+ 
+     def save_artifact(self, event_id: str, filename: str, content: str) -> str:
+         """Atomic write, same discipline as save(): a crash mid-write must not
+-        leave a half-written trace for a later run to trust."""
++        leave a half-written trace for a later run to trust.
++
++        A `.zst` name is written zstd-compressed (`artifact_codec`); any
++        other is written as text, exactly as before."""
+         target_dir = self._get_dir(event_id)
+         final_path = target_dir / filename
+         tmp_path = target_dir / f"{filename}.tmp"
+         lock_path = target_dir / f"{filename}.lock"
++        compressed = (artifact_codec.encode(filename, content)
++                      if artifact_codec.is_compressed_name(filename) else None)
+ 
+         with FileLock(str(lock_path), timeout=10):
+-            with open(tmp_path, "w", encoding="utf-8") as f:
+-                f.write(content)
++            if compressed is not None:
++                with open(tmp_path, "wb") as f:
++                    f.write(compressed)
++            else:
++                with open(tmp_path, "w", encoding="utf-8") as f:
++                    f.write(content)
+             replace_with_retry(tmp_path, final_path)
+ 
+         return str(final_path)
+@@ -151,8 +164,16 @@ class LocalFilesystemCasebookStorage(CasebookStorage):
+         lock_path = self._resolve_dir(event_id) / f"{filename}.lock"
+         with FileLock(str(lock_path), timeout=10):
+             try:
++                # Decompressed when the file is compressed, whatever its name.
++                # Text is read as before, newline translation included.
++                with open(final_path, "rb") as f:
++                    head = f.read(len(artifact_codec.MAGIC))
++                if artifact_codec.is_compressed(head):
++                    return artifact_codec.decode(final_path.read_bytes())
+                 return final_path.read_text(encoding="utf-8")
+-            except Exception:
++            except Exception as e:
++                logger.warning("Unreadable artifact; ignoring it", event_id=event_id,
++                               filename=filename, error=f"{type(e).__name__}: {e}")
+                 return None
+ 
+     def artifact_exists(self, event_id: str, filename: str) -> bool:
+diff --git a/src/storage/log_artifacts.py b/src/storage/log_artifacts.py
+new file mode 100644
+index 0000000..75008eb
+--- /dev/null
++++ b/src/storage/log_artifacts.py
+@@ -0,0 +1,107 @@
++"""
++Which name a log artifact is stored under: as it is, or compressed as `<name>.zst`.
++
++Two artifacts can be stored compressed (`artifact_codec`), each by its own
++setting, in both lanes:
++
++  COMPRESS_LOG_SNAPSHOT  the Kubernetes snapshot, `raw_logs_k8s.jsonl`
++  COMPRESS_FETCHED_LOGS  the reduced trace, `fetched_logs.txt`
++
++A setting decides the name a write uses. A read tries that name first and
++then the other, so whatever either setting wrote stays readable after it
++changes: a packet fetched before a flag was turned on, or analysed by a pod
++whose setting differs from the pod that fetched it, still finds its logs.
++Turning a flag off again is therefore safe. Running a build older than this
++reader is not: it knows only the plain names, so it misses a compressed
++artifact and fetches the logs again, or analyses without them.
++
++`fetched_logs.txt` is also the file the casebook's `evidence.log_path` names,
++so a reader outside this service may open it. Compressing it changes both that
++name and the object's format.
++
++The helpers take the storage rather than resolving it, so each caller keeps
++reading and writing the store it already uses.
++"""
++from typing import Optional, Tuple
++
++from src.storage import artifact_codec
++from src.utils.env import get_bool_env
++from src.utils.logging_config import get_logger
++
++logger = get_logger(__name__)
++
++#: The reduced trace both lanes persist, under its plain name.
++FETCHED_LOGS = "fetched_logs.txt"
++
++SNAPSHOT_FLAG = "COMPRESS_LOG_SNAPSHOT"
++FETCHED_LOGS_FLAG = "COMPRESS_FETCHED_LOGS"
++
++#: Settings already reported as on with no codec to honour them, so the
++#: warning is logged once per process rather than once per packet.
++_warned: set = set()
++
++
++def compressed(name: str) -> str:
++    return name + artifact_codec.SUFFIX
++
++
++def write_name(name: str, flag: str) -> str:
++    """The name a write of `name` uses under `flag`'s current value.
++
++    The plain name when the flag is on but no codec imports: storing the
++    logs uncompressed beats losing them.
++    """
++    if not get_bool_env(flag, False):
++        return name
++    if artifact_codec.available():
++        return compressed(name)
++    if flag not in _warned:
++        _warned.add(flag)
++        logger.warning("Compression is on but no zstd codec imports; storing "
++                       "this artifact uncompressed", setting=flag, artifact=name)
++    return name
++
++
++def read_names(name: str, flag: str) -> Tuple[str, str]:
++    """Both names `name` may be stored under, the one a write uses now first."""
++    first = write_name(name, flag)
++    return (first, name) if first != name else (name, compressed(name))
++
++
++def save(storage, key: str, name: str, flag: str, text: str) -> str:
++    """Store `text` under the name `flag` picks, and return that name."""
++    stored = write_name(name, flag)
++    storage.save_artifact(key, stored, text)
++    return stored
++
++
++def load(storage, key: str, name: str, flag: str) -> Tuple[Optional[str], Optional[str]]:
++    """(text, the name it was read from), or (None, None) when neither name
++    holds a readable copy."""
++    for candidate in read_names(name, flag):
++        text = storage.load_artifact(key, candidate)
++        if text is not None:
++            return text, candidate
++    return None, None
++
++
++def exists(storage, key: str, name: str, flag: str) -> bool:
++    return any(storage.artifact_exists(key, candidate)
++               for candidate in read_names(name, flag))
++
++
++def fetched_logs_name() -> str:
++    """The name the reduced trace is written under now."""
++    return write_name(FETCHED_LOGS, FETCHED_LOGS_FLAG)
++
++
++def save_fetched_logs(storage, key: str, text: str) -> str:
++    return save(storage, key, FETCHED_LOGS, FETCHED_LOGS_FLAG, text)
++
++
++def load_fetched_logs(storage, key: str) -> Tuple[Optional[str], Optional[str]]:
++    return load(storage, key, FETCHED_LOGS, FETCHED_LOGS_FLAG)
++
++
++def fetched_logs_exist(storage, key: str) -> bool:
++    return exists(storage, key, FETCHED_LOGS, FETCHED_LOGS_FLAG)
+diff --git a/src/storage/s3.py b/src/storage/s3.py
+index f776bbe..0ed1db0 100644
+--- a/src/storage/s3.py
++++ b/src/storage/s3.py
+@@ -25,6 +25,7 @@ import time
+ import threading
+ from typing import Optional
+ 
++from src.storage import artifact_codec
+ from src.storage.base import (
+     CASEBOOK_SCHEMA_VERSION,
+     CasebookStorage,
+@@ -315,15 +316,23 @@ class S3CasebookStorage(CasebookStorage):
+ 
+     def save_artifact(self, event_id: str, filename: str, content: str) -> str:
+         """PutObject is atomic at the object level, so no temp-key dance --
+-        the same reasoning as save() above."""
++        the same reasoning as save() above.
++
++        A `.zst` name is stored zstd-compressed (`artifact_codec`), typed
++        application/zstd. No Content-Encoding is set: a client that honours
++        it would hand back the text under a name that says it is compressed.
++        """
+         key = self._key(event_id, filename)
+-        body = content.encode("utf-8")
++        body = artifact_codec.encode(filename, content)
++        content_type = (artifact_codec.CONTENT_TYPE
++                        if artifact_codec.is_compressed_name(filename)
++                        else "text/plain; charset=utf-8")
+         with track_request("upload") as request:
+             _get_client().put_object(
+                 Bucket=self.bucket,
+                 Key=key,
+                 Body=body,
+-                ContentType="text/plain; charset=utf-8",
++                ContentType=content_type,
+             )
+             request["bytes"] = len(body)
+         return f"s3://{self.bucket}/{key}"
+@@ -336,7 +345,6 @@ class S3CasebookStorage(CasebookStorage):
+                 )
+                 body = response["Body"].read()
+                 request["bytes"] = len(body)
+-            return body.decode("utf-8")
+         except Exception as e:
+             # A missing artifact is the common case (every fresh packet probes
+             # for a snapshot), so only a non-404 is worth reporting.
+@@ -345,6 +353,16 @@ class S3CasebookStorage(CasebookStorage):
+                                filename=filename, error=f"{type(e).__name__}: {e}")
+             return None
+ 
++        # Decompressed when the body is compressed, whatever its name.
++        try:
++            return artifact_codec.decode(body)
++        except Exception as e:
++            # The read succeeded, so this is the object itself: damaged,
++            # truncated, or not text. Read as absent, as a missing one is.
++            logger.warning("Unreadable artifact in S3; ignoring it", event_id=event_id,
++                           filename=filename, error=f"{type(e).__name__}: {e}")
++            return None
++
+     def artifact_exists(self, event_id: str, filename: str) -> bool:
+         try:
+             with track_request("head"):
+diff --git a/src/tools/pod_split_audit.py b/src/tools/pod_split_audit.py
+index 68cd673..36618b6 100644
+--- a/src/tools/pod_split_audit.py
++++ b/src/tools/pod_split_audit.py
+@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
+ from src.log_pipeline import snapshot  # noqa: E402
+ from src.log_pipeline.sources.k8s.gaps import packet_lines  # noqa: E402
+ from src.log_pipeline.types import workload_of  # noqa: E402
++from src.storage import log_artifacts  # noqa: E402
+ from src.storage.factory import get_casebook_storage  # noqa: E402
+ 
+ 
+@@ -81,7 +82,9 @@ def audit(storage=None) -> AuditResult:
+     storage = storage or get_casebook_storage()
+     result = AuditResult()
+     for event_id in storage.list_events():
+-        body = storage.load_artifact(event_id, snapshot.RECORDS_FILENAME)
++        # Plain or compressed, whatever COMPRESS_LOG_SNAPSHOT was at capture.
++        body, _name = log_artifacts.load(storage, event_id, snapshot.RECORDS_FILENAME,
++                                         log_artifacts.SNAPSHOT_FLAG)
+         if body is None:
+             continue
+         result.snapshots += 1
+diff --git a/src/tools/prune_casesheets.py b/src/tools/prune_casesheets.py
+index 0b022e8..6e3a7eb 100644
+--- a/src/tools/prune_casesheets.py
++++ b/src/tools/prune_casesheets.py
+@@ -39,8 +39,10 @@ from src.utils.paths import LOCAL_CASESHEETS_DIR  # noqa: E402
+ #: and the entire accuracy dataset. Routine disk hygiene must not delete the
+ #: only record of whether the system's resolutions were correct (G2).
+ #: raw_logs.txt and reduced_logs.txt are no longer written; they stay listed
+-#: because cases written before their removal still carry them.
+-LOG_ARTEFACTS = ("raw_logs.txt", "reduced_logs.txt", "raw_logs_k8s.jsonl")
++#: because cases written before their removal still carry them. The snapshot
++#: is `.zst` when COMPRESS_LOG_SNAPSHOT was on at capture.
++LOG_ARTEFACTS = ("raw_logs.txt", "reduced_logs.txt", "raw_logs_k8s.jsonl",
++                 "raw_logs_k8s.jsonl.zst")
+ 
+ #: Files worth keeping even when a whole casebook directory is pruned.
+ PRESERVED_ON_PRUNE = ("outcome.json",)
+diff --git a/src/tools/tool_registry.py b/src/tools/tool_registry.py
+index 73f03c7..909402b 100644
+--- a/src/tools/tool_registry.py
++++ b/src/tools/tool_registry.py
+@@ -18,6 +18,7 @@ from src.utils.resilience import retry_transient, db_breaker
+ from src.utils.logging_config import get_logger
+ from src.log_pipeline.sources.k8s.filtering import identifiers_from_payload
+ from src.log_pipeline.types import TimeWindow
++from src.storage import log_artifacts
+ from src.storage.factory import get_casebook_storage
+ import pybreaker
+ 
+@@ -462,7 +463,8 @@ def fetch_logs_for(event_id: str, extra_identifiers: tuple = (),
+ 
+ def fetch_and_persist_logs(event_id: str, payload: dict,
+                            service: Optional[str] = None) -> Optional[str]:
+-    """Fetch logs for a payload and persist the result as `fetched_logs.txt`.
++    """Fetch logs for a payload and persist the result as `fetched_logs.txt`,
++    or `fetched_logs.txt.zst` under COMPRESS_FETCHED_LOGS (`log_artifacts`).
+ 
+     The single implementation shared by `POST /get-logs` and
+     `fetch_logs_node`'s live-fetch fallback (src/core/agent_orchestrator.py),
+@@ -510,7 +512,7 @@ def fetch_and_persist_logs(event_id: str, payload: dict,
+     if logs is None:
+         return None
+ 
+-    get_casebook_storage().save_artifact(event_id, "fetched_logs.txt", logs)
++    log_artifacts.save_fetched_logs(get_casebook_storage(), event_id, logs)
+     return logs
+ 
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index f501ed4..378e6dc 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -101,6 +101,9 @@ ISOLATED_ENV_VARS = (
+     "DLT_REUSE_ENABLED",
+     "DLT_REGISTRY_PATH",
+     "LOG_SNAPSHOT_REUSE",
++    # Which name, and format, the log artifacts are written under.
++    "COMPRESS_LOG_SNAPSHOT",
++    "COMPRESS_FETCHED_LOGS",
+     # Reason-code documentation. The switch selects a branch, and the two
+     # paths select which store is read -- a stray value in either would make
+     # the Investigator's prompt depend on the developer's machine.
+diff --git a/tests/test_log_compression.py b/tests/test_log_compression.py
+new file mode 100644
+index 0000000..a10fcf9
+--- /dev/null
++++ b/tests/test_log_compression.py
+@@ -0,0 +1,787 @@
++"""
++Compressed log artifacts: COMPRESS_LOG_SNAPSHOT and COMPRESS_FETCHED_LOGS.
++
++What has to hold:
++
++* A compressed artifact reads back as exactly the text written, through
++  either zstd codec. A damaged or cut-short one reads as unreadable, never as
++  other text.
++* Whatever either setting wrote stays readable after the setting changes, in
++  both directions and on both backends, so a flag can be flipped with packets
++  in flight, and the fetch and analysis stages may run with different values.
++* With both flags off nothing changes: the same names, bytes and content type.
++"""
++import json
++import os
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import pytest
++import zstandard
++
++import src.core.agent_orchestrator as orch
++import src.tools.tool_registry as tool_registry
++from s3_fakes import FakeS3, install
++from src.log_pipeline import snapshot
++from src.storage import artifact_codec, log_artifacts
++from src.storage.base import LOGS_FETCHED_STATUS
++from src.storage.local import LocalFilesystemCasebookStorage
++from src.storage.s3 import S3CasebookStorage
++from src.utils import metrics
++
++SNAPSHOT = snapshot.RECORDS_FILENAME
++SNAPSHOT_ZST = SNAPSHOT + ".zst"
++FETCHED = log_artifacts.FETCHED_LOGS
++FETCHED_ZST = FETCHED + ".zst"
++
++#: Varied enough that a damaged frame cannot decode to the same bytes by luck.
++TEXT = "".join(
++    json.dumps({"timestamp": f"2026-11-27T10:{i // 60:02d}:{i % 60:02d}Z",
++                "level": "ERROR" if i % 7 == 0 else "INFO",
++                "message": f"packet {i * 7919 % 10007} stage BIO ünïcödé 日本",
++                "pod_name": f"enu-biometric-dcdr-{i % 5}"}, ensure_ascii=False) + "\n"
++    for i in range(400))
++
++
++def _flip(body: bytes, position: int) -> bytes:
++    damaged = bytearray(body)
++    damaged[position] ^= 0xFF
++    return bytes(damaged)
++
++
++@pytest.fixture(params=["stdlib", "zstandard"])
++def codec(request, monkeypatch):
++    """Each codec alone, as an interpreter with only that one would run."""
++    if request.param == "stdlib":
++        if artifact_codec._stdlib is None:
++            pytest.skip("this interpreter was built without compression.zstd")
++        monkeypatch.setattr(artifact_codec, "_zstandard", None)
++    else:
++        monkeypatch.setattr(artifact_codec, "_stdlib", None)
++    return request.param
++
++
++@pytest.fixture
++def no_codec(monkeypatch):
++    monkeypatch.setattr(artifact_codec, "_stdlib", None)
++    monkeypatch.setattr(artifact_codec, "_zstandard", None)
++    monkeypatch.setattr(log_artifacts, "_warned", set())
++
++
++class RecordingS3(FakeS3):
++    """Keeps each object's content type, and refuses any other argument: a
++    Content-Encoding would have some clients unpack the body on download."""
++
++    def __init__(self):
++        super().__init__()
++        self.content_types = {}
++
++    def put_object(self, Bucket, Key, Body, ContentType=None, IfMatch=None,
++                   IfNoneMatch=None, **unexpected):
++        assert not unexpected, f"unexpected put_object arguments: {sorted(unexpected)}"
++        super().put_object(Bucket, Key, Body, ContentType=ContentType,
++                           IfMatch=IfMatch, IfNoneMatch=IfNoneMatch)
++        self.content_types[Key] = ContentType
++
++
++def _local_backend(root):
++    def path(key, name):
++        return root / f"casebook_{key}" / name
++
++    def raw(key, name):
++        return path(key, name).read_bytes() if path(key, name).exists() else None
++
++    def put_raw(key, name, body):
++        path(key, name).parent.mkdir(parents=True, exist_ok=True)
++        path(key, name).write_bytes(body)
++
++    return SimpleNamespace(kind="local", store=LocalFilesystemCasebookStorage(base_dir=str(root)),
++                           raw=raw, put_raw=put_raw)
++
++
++def _s3_backend(monkeypatch):
++    fake = install(monkeypatch, RecordingS3())
++
++    def object_key(key, name):
++        return f"agentic/casebook_{key}/{name}"
++
++    return SimpleNamespace(kind="s3", store=S3CasebookStorage(), fake=fake,
++                           object_key=object_key,
++                           raw=lambda key, name: fake.objects.get(object_key(key, name)),
++                           put_raw=lambda key, name, body: fake._store(object_key(key, name), body))
++
++
++@pytest.fixture(params=["local", "s3"])
++def backend(request, monkeypatch, tmp_path):
++    if request.param == "local":
++        return _local_backend(tmp_path / "casesheets")
++    return _s3_backend(monkeypatch)
++
++
++# ======================================================================
++# The codec
++# ======================================================================
++
++@pytest.mark.parametrize("text", ["", "x", TEXT, "ünïcödé 日本\r\n\x00tail"])
++def test_text_round_trips_through_either_codec(codec, text):
++    body = artifact_codec.encode("a.jsonl.zst", text)
++
++    assert artifact_codec.is_compressed(body)
++    assert artifact_codec.decode(body) == text
++
++
++def test_each_codec_reads_the_others_frames(monkeypatch):
++    if artifact_codec._stdlib is None:
++        pytest.skip("this interpreter was built without compression.zstd")
++    stdlib, zstd_package = artifact_codec._stdlib, artifact_codec._zstandard
++    data = TEXT.encode()
++
++    monkeypatch.setattr(artifact_codec, "_zstandard", None)
++    from_stdlib = artifact_codec.compress(data)
++    monkeypatch.setattr(artifact_codec, "_stdlib", None)
++    monkeypatch.setattr(artifact_codec, "_zstandard", zstd_package)
++    from_zstandard = artifact_codec.compress(data)
++
++    assert artifact_codec.decompress(from_stdlib) == data
++    monkeypatch.setattr(artifact_codec, "_stdlib", stdlib)
++    monkeypatch.setattr(artifact_codec, "_zstandard", None)
++    assert artifact_codec.decompress(from_zstandard) == data
++
++
++def test_every_frame_carries_its_size_and_a_checksum(codec):
++    data = TEXT.encode()
++
++    params = zstandard.get_frame_parameters(artifact_codec.compress(data))
++
++    assert params.has_checksum
++    assert params.content_size == len(data)
++
++
++def test_compression_is_worth_having_on_log_text(codec):
++    assert len(artifact_codec.encode("a.zst", TEXT)) * 5 < len(TEXT.encode())
++
++
++def test_a_damaged_frame_never_reads_as_other_text(codec):
++    """Without the checksum, both codecs decoded a frame with one flipped byte
++    in the middle into other text, and said nothing."""
++    body = artifact_codec.encode("a.zst", TEXT)
++
++    for position in range(len(artifact_codec.MAGIC), len(body)):
++        try:
++            text = artifact_codec.decode(_flip(body, position))
++        except Exception:
++            continue
++        assert text == TEXT, f"flipping byte {position} decoded to other text"
++
++    with pytest.raises(Exception):
++        artifact_codec.decode(_flip(body, len(body) // 2))
++
++
++@pytest.mark.parametrize("keep", [4, 6, 0.5, -4, -1])
++def test_a_frame_cut_short_raises(codec, keep):
++    """A streaming decompressor hands back what a cut-short frame held so far
++    without complaint: the fallback once returned part of the text here."""
++    body = artifact_codec.encode("a.zst", TEXT)
++    end = int(len(body) * keep) if isinstance(keep, float) else keep
++
++    with pytest.raises(Exception):
++        artifact_codec.decode(body[:end])
++
++
++@pytest.mark.parametrize("tail", [b"junk", b"\x28\xb5\x2f\xfd", "frame"])
++def test_anything_after_the_frame_is_refused(codec, tail):
++    body = artifact_codec.encode("a.zst", TEXT)
++    extra = body if tail == "frame" else tail
++
++    with pytest.raises(Exception):
++        artifact_codec.decode(body + extra)
++
++
++@pytest.mark.parametrize("text", ["(", "(µ", "(µµ", "(\x00", "((", "{\"a\": 1}"])
++def test_text_is_never_taken_for_a_frame(text):
++    """0xB5, the magic's second byte, cannot follow an ASCII byte in UTF-8."""
++    body = artifact_codec.encode(FETCHED, text)
++
++    assert body == text.encode("utf-8")
++    assert not artifact_codec.is_compressed(body)
++    assert artifact_codec.decode(body) == text
++
++
++def test_a_plain_name_stores_the_utf8_text_unchanged():
++    assert artifact_codec.encode(SNAPSHOT, TEXT) == TEXT.encode("utf-8")
++
++
++def test_with_no_codec_compressing_fails_and_text_still_reads(monkeypatch):
++    frame = artifact_codec.encode("a.zst", TEXT)
++    monkeypatch.setattr(artifact_codec, "_stdlib", None)
++    monkeypatch.setattr(artifact_codec, "_zstandard", None)
++
++    assert not artifact_codec.available()
++    with pytest.raises(artifact_codec.CodecUnavailable):
++        artifact_codec.encode("a.zst", TEXT)
++    with pytest.raises(artifact_codec.CodecUnavailable):
++        artifact_codec.decode(frame)
++    assert artifact_codec.decode(artifact_codec.encode(FETCHED, TEXT)) == TEXT
++
++
++# ======================================================================
++# Which name a setting writes, and the order reads try
++# ======================================================================
++
++@pytest.mark.parametrize("value,compressed", [
++    (None, False), ("false", False), ("", False), ("0", False), ("no", False),
++    ("true", True), ("TRUE", True), ("1", True), ("yes", True),
++])
++def test_the_flag_picks_the_name_a_write_uses(monkeypatch, value, compressed):
++    if value is None:
++        monkeypatch.delenv("COMPRESS_FETCHED_LOGS", raising=False)
++    else:
++        monkeypatch.setenv("COMPRESS_FETCHED_LOGS", value)
++
++    assert log_artifacts.fetched_logs_name() == (FETCHED_ZST if compressed else FETCHED)
++
++
++def test_reads_try_the_name_a_write_uses_first(monkeypatch):
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "true")
++    assert log_artifacts.read_names(SNAPSHOT, log_artifacts.SNAPSHOT_FLAG) == (SNAPSHOT_ZST, SNAPSHOT)
++
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "false")
++    assert log_artifacts.read_names(SNAPSHOT, log_artifacts.SNAPSHOT_FLAG) == (SNAPSHOT, SNAPSHOT_ZST)
++
++
++def test_each_flag_covers_only_its_own_artifact(monkeypatch):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "false")
++
++    assert log_artifacts.write_name(FETCHED, log_artifacts.FETCHED_LOGS_FLAG) == FETCHED_ZST
++    assert log_artifacts.write_name(SNAPSHOT, log_artifacts.SNAPSHOT_FLAG) == SNAPSHOT
++
++
++def test_a_flag_on_with_no_codec_writes_plain_and_warns_once(monkeypatch, no_codec):
++    warnings = []
++    monkeypatch.setattr(log_artifacts, "logger",
++                        SimpleNamespace(warning=lambda message, **kw: warnings.append(kw)))
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++
++    assert log_artifacts.fetched_logs_name() == FETCHED
++    assert log_artifacts.fetched_logs_name() == FETCHED
++    assert log_artifacts.read_names(FETCHED, log_artifacts.FETCHED_LOGS_FLAG) == (FETCHED, FETCHED_ZST)
++    assert warnings == [{"setting": "COMPRESS_FETCHED_LOGS", "artifact": FETCHED}]
++
++
++# ======================================================================
++# The two backends
++# ======================================================================
++
++def test_a_zst_name_is_stored_compressed_and_reads_back(backend):
++    backend.store.save_artifact("evt-1", SNAPSHOT_ZST, TEXT)
++
++    stored = backend.raw("evt-1", SNAPSHOT_ZST)
++    assert artifact_codec.is_compressed(stored)
++    assert len(stored) < len(TEXT.encode())
++    assert backend.store.artifact_exists("evt-1", SNAPSHOT_ZST)
++    assert backend.store.load_artifact("evt-1", SNAPSHOT_ZST) == TEXT
++
++
++def test_a_plain_name_is_stored_exactly_as_before(backend):
++    text = "single line, no newline: ünïcödé 日本"
++    backend.store.save_artifact("evt-1", FETCHED, text)
++
++    assert backend.raw("evt-1", FETCHED) == text.encode("utf-8")
++    assert backend.store.load_artifact("evt-1", FETCHED) == text
++
++
++def test_s3_types_each_object_and_sets_no_content_encoding(monkeypatch):
++    s3 = _s3_backend(monkeypatch)
++
++    s3.store.save_artifact("evt-1", FETCHED_ZST, TEXT)
++    s3.store.save_artifact("evt-1", FETCHED, TEXT)
++
++    assert s3.fake.content_types[s3.object_key("evt-1", FETCHED_ZST)] == "application/zstd"
++    assert s3.fake.content_types[s3.object_key("evt-1", FETCHED)] == "text/plain; charset=utf-8"
++
++
++def test_a_compressed_body_reads_back_whatever_its_name(backend):
++    backend.put_raw("evt-1", FETCHED, artifact_codec.compress(TEXT.encode()))
++
++    assert backend.store.load_artifact("evt-1", FETCHED) == TEXT
++
++
++def test_a_plain_body_under_a_zst_name_still_reads(backend):
++    backend.put_raw("evt-1", FETCHED_ZST, TEXT.encode())
++
++    assert backend.store.load_artifact("evt-1", FETCHED_ZST) == TEXT
++
++
++@pytest.mark.parametrize("damage", ["flip", "cut"])
++def test_a_damaged_compressed_artifact_reads_as_absent(backend, damage):
++    frame = artifact_codec.compress(TEXT.encode())
++    body = _flip(frame, len(frame) // 2) if damage == "flip" else frame[:len(frame) // 2]
++    backend.put_raw("evt-1", FETCHED_ZST, body)
++
++    assert backend.store.load_artifact("evt-1", FETCHED_ZST) is None
++
++
++def test_a_missing_artifact_still_reads_as_absent(backend):
++    assert backend.store.load_artifact("evt-1", FETCHED_ZST) is None
++    assert not backend.store.artifact_exists("evt-1", FETCHED_ZST)
++
++
++def test_local_text_keeps_its_newlines_and_a_frame_keeps_its_bytes(tmp_path):
++    local = _local_backend(tmp_path)
++
++    local.store.save_artifact("evt-1", FETCHED, "a\nb\n")
++    local.store.save_artifact("evt-1", FETCHED_ZST, "a\r\nb\rc\n")
++
++    assert local.store.load_artifact("evt-1", FETCHED) == "a\nb\n"
++    assert local.store.load_artifact("evt-1", FETCHED_ZST) == "a\r\nb\rc\n"
++
++
++def test_a_local_compressed_write_leaves_no_temporary_file(tmp_path):
++    local = _local_backend(tmp_path)
++
++    local.store.save_artifact("evt-1", SNAPSHOT_ZST, TEXT)
++
++    assert not list((tmp_path / "casebook_evt-1").glob("*.tmp"))
++
++
++@pytest.mark.skipif(not metrics.METRICS_AVAILABLE,
++                    reason="prometheus_client is an optional dependency")
++def test_the_upload_counts_the_bytes_actually_stored(monkeypatch):
++    s3 = _s3_backend(monkeypatch)
++    uploaded = metrics.DEPENDENCY_BYTES.labels(dependency="s3", operation="upload")
++    before = uploaded._value.get()
++
++    s3.store.save_artifact("evt-1", SNAPSHOT_ZST, TEXT)
++
++    assert uploaded._value.get() - before == len(s3.raw("evt-1", SNAPSHOT_ZST))
++
++
++# ======================================================================
++# Reading under either name
++# ======================================================================
++
++@pytest.mark.parametrize("written_on", [False, True])
++@pytest.mark.parametrize("read_on", [False, True])
++def test_what_either_setting_wrote_reads_under_both(backend, monkeypatch, written_on, read_on):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(written_on).lower())
++    name = log_artifacts.save_fetched_logs(backend.store, "evt-1", TEXT)
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(read_on).lower())
++
++    assert name == (FETCHED_ZST if written_on else FETCHED)
++    assert log_artifacts.load_fetched_logs(backend.store, "evt-1") == (TEXT, name)
++    assert log_artifacts.fetched_logs_exist(backend.store, "evt-1")
++
++
++def test_with_both_copies_the_setting_picks_which_is_read(backend, monkeypatch):
++    backend.store.save_artifact("evt-1", FETCHED, "plain copy")
++    backend.store.save_artifact("evt-1", FETCHED_ZST, "compressed copy")
++
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    assert log_artifacts.load_fetched_logs(backend.store, "evt-1") == ("compressed copy", FETCHED_ZST)
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "false")
++    assert log_artifacts.load_fetched_logs(backend.store, "evt-1") == ("plain copy", FETCHED)
++
++
++def test_an_unreadable_copy_gives_way_to_the_other(backend, monkeypatch):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    backend.put_raw("evt-1", FETCHED_ZST, _flip(artifact_codec.compress(b"x" * 999), 9))
++    backend.store.save_artifact("evt-1", FETCHED, "plain copy")
++
++    assert log_artifacts.load_fetched_logs(backend.store, "evt-1") == ("plain copy", FETCHED)
++
++
++def test_nothing_stored_reads_as_nothing(backend, monkeypatch):
++    for value in ("true", "false"):
++        monkeypatch.setenv("COMPRESS_FETCHED_LOGS", value)
++        assert log_artifacts.load_fetched_logs(backend.store, "evt-1") == (None, None)
++        assert not log_artifacts.fetched_logs_exist(backend.store, "evt-1")
++
++
++def test_with_no_codec_the_logs_are_stored_plain_and_still_read(backend, monkeypatch, no_codec):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++
++    assert log_artifacts.save_fetched_logs(backend.store, "evt-1", TEXT) == FETCHED
++    assert backend.raw("evt-1", FETCHED) == TEXT.encode()
++    assert log_artifacts.load_fetched_logs(backend.store, "evt-1") == (TEXT, FETCHED)
++
++
++# ======================================================================
++# The Kubernetes snapshot
++# ======================================================================
++
++def _records(n=3):
++    return [{"timestamp": f"2026-11-27T10:00:0{i}Z", "level": "INFO",
++             "message": f"line-{i} ünïcödé", "pod_name": "enu-biometric-dcdr-0",
++             "identifier_match": True} for i in range(n)]
++
++
++@pytest.fixture
++def snap(backend, monkeypatch):
++    monkeypatch.delenv("LOG_SNAPSHOT_REUSE", raising=False)
++    monkeypatch.setattr(snapshot, "get_casebook_storage", lambda: backend.store)
++    return backend
++
++
++def test_a_compressed_snapshot_round_trips(snap, monkeypatch):
++    from src.log_pipeline.sources.k8s.gaps import PodSpan
++    from src.log_pipeline.types import EvidenceGap, GapType
++
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "true")
++    spans = [PodSpan(pod_name="enu-biometric-dcdr-0", container="app")]
++    gaps = [EvidenceGap(GapType.LOG_ROTATION, "rotated", {})]
++
++    assert snapshot.save("evt-1", _records(), gaps=gaps, spans=spans) is True
++
++    assert artifact_codec.is_compressed(snap.raw("evt-1", SNAPSHOT_ZST))
++    assert snap.raw("evt-1", SNAPSHOT) is None
++    # The meta file stays plain JSON.
++    assert json.loads(snap.raw("evt-1", snapshot.META_FILENAME))["record_count"] == 3
++    records, loaded_gaps = snapshot.load("evt-1")
++    assert records == _records()
++    assert [gap.gap_type for gap in loaded_gaps] == [GapType.LOG_ROTATION]
++    assert snapshot.load_spans("evt-1") == spans
++    assert snapshot.exists("evt-1")
++
++
++def test_with_the_flag_off_the_snapshot_is_stored_as_before(snap):
++    snapshot.save("evt-1", _records())
++
++    assert snap.raw("evt-1", SNAPSHOT_ZST) is None
++    lines = snap.raw("evt-1", SNAPSHOT).decode("utf-8").splitlines()
++    assert [json.loads(line) for line in lines] == _records()
++
++
++@pytest.mark.parametrize("saved_on,loaded_on", [(True, False), (False, True)])
++def test_a_snapshot_survives_the_flag_changing(snap, monkeypatch, saved_on, loaded_on):
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", str(saved_on).lower())
++    snapshot.save("evt-1", _records())
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", str(loaded_on).lower())
++
++    assert snapshot.exists("evt-1")
++    assert snapshot.load("evt-1")[0] == _records()
++
++
++def test_a_damaged_compressed_snapshot_is_ignored_for_a_live_fetch(snap, monkeypatch):
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "true")
++    snapshot.save("evt-1", _records())
++    stored = snap.raw("evt-1", SNAPSHOT_ZST)
++    snap.put_raw("evt-1", SNAPSHOT_ZST, _flip(stored, len(stored) // 2))
++
++    assert snapshot.load("evt-1") is None
++
++
++def test_with_no_codec_the_snapshot_is_stored_plain(snap, monkeypatch, no_codec):
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "true")
++
++    snapshot.save("evt-1", _records())
++
++    assert snap.raw("evt-1", SNAPSHOT) is not None
++    assert snapshot.load("evt-1")[0] == _records()
++
++
++def test_the_audit_reads_plain_and_compressed_snapshots_alike(snap, monkeypatch):
++    from test_pod_split_audit import CHECKER_A, CHECKER_B, MAIN_A, _line
++    from src.tools import pod_split_audit
++
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "false")
++    snapshot.save("evt-plain", [_line(CHECKER_A, 10), _line(CHECKER_B, 30)])
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "true")
++    snapshot.save("evt-zst", [_line(MAIN_A), _line(CHECKER_A, 12), _line(CHECKER_B, 31)])
++
++    result = pod_split_audit.audit(snap.store)
++
++    assert result.snapshots == 2 and result.unreadable == 0
++    assert sorted(split["event_id"] for split in result.splits) == ["evt-plain", "evt-zst"]
++
++
++def test_prune_logs_only_drops_a_compressed_snapshot_too(tmp_path, monkeypatch):
++    from src.tools import prune_casesheets
++
++    directory = tmp_path / "casebook_old-done"
++    directory.mkdir()
++    (directory / "casebook.json").write_text(json.dumps({"packet_status": {"status": "REJECTED"}}))
++    (directory / SNAPSHOT_ZST).write_bytes(artifact_codec.compress(TEXT.encode()))
++    (directory / FETCHED_ZST).write_bytes(artifact_codec.compress(b"trace"))
++    old = 1_000_000_000
++    for path in list(directory.iterdir()) + [directory]:
++        os.utime(path, (old, old))
++
++    monkeypatch.setattr("sys.argv", ["prune_casesheets", "--root", str(tmp_path),
++                                     "--older-than-days", "30", "--logs-only"])
++    prune_casesheets.main()
++
++    assert not (directory / SNAPSHOT_ZST).exists()
++    # The trace the casebook points at is evidence, kept like its plain form.
++    assert (directory / FETCHED_ZST).exists()
++    assert (directory / "casebook.json").exists()
++
++
++# ======================================================================
++# The rejection lane, end to end with the LLM stubbed
++# ======================================================================
++
++@pytest.fixture(params=["local", "s3"])
++def lane(request, tmp_path, monkeypatch):
++    """test_fetch_analyze_split's isolation, on either backend."""
++    import src.api.routes as routes
++    import src.core.checkpointer as checkpointer
++
++    backend = (_local_backend(tmp_path / "casesheets") if request.param == "local"
++               else _s3_backend(monkeypatch))
++    monkeypatch.setattr(routes, "get_casebook_storage", lambda: backend.store)
++    monkeypatch.setattr(orch, "get_casebook_storage", lambda: backend.store)
++    monkeypatch.setattr(tool_registry, "get_casebook_storage", lambda: backend.store)
++    monkeypatch.setattr("src.api.routes.publish_to_analysis_queue", lambda payload: None)
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "false")
++    monkeypatch.setenv("RUNBOOK_MODE", "off")
++    monkeypatch.setenv("CHECKPOINT_BACKEND", "sqlite")
++    monkeypatch.setattr(checkpointer, "CHECKPOINT_DB_PATH", tmp_path / "checkpoints.db")
++    checkpointer.reset_checkpointer()
++    monkeypatch.setattr(orch, "_agent", None)
++    yield backend
++    checkpointer.reset_checkpointer()
++
++
++def _get_logs(event_id):
++    from src.api.routes import fetch_logs
++    from src.models.schemas import MessagePayload
++    from test_fetch_analyze_split import _payload
++
++    return fetch_logs(MessagePayload(**_payload(event_id)))
++
++
++def _analyze(event_id, monkeypatch, process=False):
++    from test_fetch_analyze_split import _analyze_with_stub_llm, _run_process, _stub_llm, \
++        _synthesis_stub
++
++    if not process:
++        return _analyze_with_stub_llm(event_id, monkeypatch)
++    with patch.object(orch, "build_agent",
++                      side_effect=lambda *a, **k: _stub_llm(_synthesis_stub())), \
++         patch.object(orch, "get_llm", side_effect=lambda tier: MagicMock()):
++        monkeypatch.setattr(orch, "is_reviewer_approved", lambda _f: True)
++        return _run_process(event_id)
++
++
++def _log_path(lane, event_id):
++    return lane.store.load(event_id)["evidence"]["log_path"]
++
++
++def _no_live_fetch(monkeypatch):
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "true")
++    monkeypatch.setattr(tool_registry, "fetch_logs_for", MagicMock(side_effect=AssertionError(
++        "the logs were already persisted; nothing may fetch them again")))
++
++
++def test_get_logs_writes_the_compressed_trace(lane, monkeypatch):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "true")
++    monkeypatch.setattr(tool_registry, "fetch_logs_for", MagicMock(return_value=TEXT))
++
++    assert _get_logs("gl-zst")["status"] == "queued_for_analysis"
++
++    assert artifact_codec.is_compressed(lane.raw("gl-zst", FETCHED_ZST))
++    assert lane.raw("gl-zst", FETCHED) is None
++    assert lane.store.load_artifact("gl-zst", FETCHED_ZST) == TEXT
++    assert lane.store.load("gl-zst", filename="status.json")["packet_status"]["status"] \
++        == LOGS_FETCHED_STATUS
++
++
++def test_get_logs_with_the_flag_off_writes_what_it_always_did(lane):
++    _get_logs("gl-plain")
++
++    assert lane.raw("gl-plain", FETCHED) == b"Log fetching disabled."
++    assert lane.raw("gl-plain", FETCHED_ZST) is None
++
++
++@pytest.mark.parametrize("first_on", [True, False])
++def test_a_redelivery_after_the_flag_changed_does_not_fetch_again(lane, monkeypatch, first_on):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(first_on).lower())
++    _get_logs("gl-again")
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(not first_on).lower())
++    _no_live_fetch(monkeypatch)
++
++    assert _get_logs("gl-again")["status"] == "queued_for_analysis"
++
++    # Still the one copy, under the name the first delivery wrote.
++    assert (lane.raw("gl-again", FETCHED_ZST) is not None) is first_on
++    assert (lane.raw("gl-again", FETCHED) is not None) is not first_on
++
++
++@pytest.mark.parametrize("fetched_on,analysed_on", [
++    (True, True), (True, False), (False, True), (False, False),
++])
++def test_the_analysis_reads_the_trace_and_the_casebook_names_it(
++        lane, monkeypatch, fetched_on, analysed_on):
++    """The fetch and analysis stages may run as separate Deployments, each
++    with its own value of the flag."""
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(fetched_on).lower())
++    log_artifacts.save_fetched_logs(lane.store, "an-1", "--- the real trace ---")
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(analysed_on).lower())
++    _no_live_fetch(monkeypatch)
++
++    assert _analyze("an-1", monkeypatch)["status"] == "processed"
++
++    path = _log_path(lane, "an-1")
++    assert path == (FETCHED_ZST if fetched_on else FETCHED)
++    # The locator resolves to the text the agents saw.
++    assert lane.store.load_artifact("an-1", path) == "--- the real trace ---"
++
++
++def test_a_live_fetch_writes_and_names_the_compressed_trace(lane, monkeypatch):
++    """No /get-logs ran first: the graph fetches, persists and cites the
++    trace itself."""
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "true")
++    monkeypatch.setattr(tool_registry, "fetch_logs_for", MagicMock(return_value="--- live ---"))
++
++    assert _analyze("live-1", monkeypatch, process=True)["status"] == "processed"
++
++    assert _log_path(lane, "live-1") == FETCHED_ZST
++    assert lane.store.load_artifact("live-1", FETCHED_ZST) == "--- live ---"
++    assert lane.raw("live-1", FETCHED) is None
++
++
++def test_the_filtered_trace_stays_plain_and_is_named(lane, monkeypatch):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    monkeypatch.setenv("ENABLE_LOG_FILTER_AGENT", "true")
++    log_artifacts.save_fetched_logs(lane.store, "flt-1", "--- unfiltered ---")
++
++    _analyze("flt-1", monkeypatch)
++
++    assert _log_path(lane, "flt-1") == "filtered_logs.txt"
++    assert not artifact_codec.is_compressed(lane.raw("flt-1", "filtered_logs.txt"))
++
++
++def test_a_failed_filtered_save_points_at_the_compressed_trace(lane, monkeypatch):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    monkeypatch.setenv("ENABLE_LOG_FILTER_AGENT", "true")
++    log_artifacts.save_fetched_logs(lane.store, "flt-2", "--- unfiltered ---")
++    save = lane.store.save_artifact
++
++    def refuse_filtered(event_id, filename, content):
++        if filename == "filtered_logs.txt":
++            raise OSError("store unavailable")
++        return save(event_id, filename, content)
++
++    monkeypatch.setattr(lane.store, "save_artifact", refuse_filtered)
++
++    _analyze("flt-2", monkeypatch)
++
++    assert _log_path(lane, "flt-2") == FETCHED_ZST
++
++
++def test_with_no_codec_the_lane_still_works_uncompressed(lane, monkeypatch, no_codec):
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    _get_logs("nc-1")
++
++    assert lane.raw("nc-1", FETCHED) == b"Log fetching disabled."
++    assert _analyze("nc-1", monkeypatch)["status"] == "processed"
++    assert _log_path(lane, "nc-1") == "No logs found"
++
++
++# ======================================================================
++# The DLT lane
++# ======================================================================
++
++@pytest.fixture
++def dlt(monkeypatch, tmp_path):
++    """test_dlt_fetch's and test_dlt_analysis's isolation together."""
++    from src.dlt import case_storage, registry
++
++    for var in ("DLT_LOG_LEAD_SECONDS", "DLT_LOG_TRAIL_SECONDS", "DLT_MAX_LOG_AGE_SECONDS",
++                "DLT_REFID_PATH", "DLT_REUSE_ENABLED", "CASEBOOK_STORAGE_BACKEND"):
++        monkeypatch.delenv(var, raising=False)
++    monkeypatch.setattr("src.utils.paths.LOCAL_CASESHEETS_DIR", tmp_path)
++    monkeypatch.setenv("DLT_REGISTRY_PATH", "tests/fixtures/dlt/business_errors.csv")
++    monkeypatch.setattr("src.api.dlt_routes.publish_to_dlt_analysis_queue", lambda message: True)
++    case_storage.reset_cache()
++    registry.clear_cache()
++    yield case_storage
++    case_storage.reset_cache()
++
++
++def _dlt_raw(case_storage, key, name):
++    path = case_storage.get_dlt_storage()._resolve_dir(key) / name
++    return path.read_bytes() if path.exists() else None
++
++
++@pytest.mark.parametrize("branch", ["fetched", "fetch_failed", "no_ref_id",
++                                    "no_timestamp", "too_old"])
++def test_every_dlt_fetch_branch_writes_the_compressed_trace(dlt, monkeypatch, branch):
++    from src.api.dlt_routes import fetch_dlt_logs
++    from src.dlt.identity import storage_key
++    from test_dlt_fetch import REFERENCE, message
++
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    monkeypatch.setenv("DLT_MAX_LOG_AGE_SECONDS", "1" if branch == "too_old" else "999999999")
++
++    def fetch_failed(*args, **kwargs):
++        raise RuntimeError("cluster unreachable")
++
++    monkeypatch.setattr("src.api.dlt_routes.reduce_logs",
++                        fetch_failed if branch == "fetch_failed"
++                        else lambda *args, **kwargs: "--- reduced trace ---")
++    ref_id = None if branch == "no_ref_id" else "REF-1"
++    headers = ({"kafka_exception-stacktrace": REFERENCE["kafka_exception-stacktrace"]}
++               if branch == "no_timestamp" else None)
++
++    result = fetch_dlt_logs(message(ref_id=ref_id, headers=headers))
++
++    key = result["case_id"] if ref_id is None else storage_key(ref_id, result["case_id"])
++    expected = {"fetched": "--- reduced trace ---",
++                "fetch_failed": "Log fetch failed: RuntimeError: cluster unreachable",
++                "no_ref_id": "No refId available",
++                "no_timestamp": "No usable timestamp",
++                "too_old": "Log window too old to fetch"}[branch]
++    storage = dlt.get_dlt_storage()
++    assert artifact_codec.is_compressed(_dlt_raw(dlt, key, FETCHED_ZST))
++    assert _dlt_raw(dlt, key, FETCHED) is None
++    text, name = log_artifacts.load_fetched_logs(storage, key)
++    assert name == FETCHED_ZST and expected in text
++    # Only the logs are compressed; the case's other evidence is as it was.
++    assert not artifact_codec.is_compressed(_dlt_raw(dlt, key, "headers.json"))
++
++
++@pytest.mark.parametrize("first_on", [True, False])
++def test_a_dlt_redelivery_after_the_flag_changed_reuses_the_logs(dlt, monkeypatch, first_on):
++    from src.api.dlt_routes import fetch_dlt_logs
++    from test_dlt_fetch import message
++
++    monkeypatch.setenv("DLT_MAX_LOG_AGE_SECONDS", "999999999")
++    calls = []
++    monkeypatch.setattr("src.api.dlt_routes.reduce_logs",
++                        lambda *args, **kwargs: calls.append(1) or "--- reduced trace ---")
++
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(first_on).lower())
++    fetch_dlt_logs(message())
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(not first_on).lower())
++    fetch_dlt_logs(message())
++
++    assert len(calls) == 1
++
++
++@pytest.mark.parametrize("analysed_on", [True, False])
++def test_the_dlt_analysis_reads_the_compressed_trace(dlt, monkeypatch, analysed_on):
++    from src.dlt.identity import storage_key
++    from test_dlt_analysis import AGENT_FINDING, analyze_dlt, message, stored
++
++    corroborating = ("[ERROR] in.gov.uidai.common.exception.BusinessException: "
++                     "[UID_ORIGIN_TRACKER_DATA_NOT_FOUND] absent")
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", "true")
++    log_artifacts.save_fetched_logs(dlt.get_dlt_storage(),
++                                    storage_key("REF-1", "dlt-T-63-3352"), corroborating)
++    monkeypatch.setenv("COMPRESS_FETCHED_LOGS", str(analysed_on).lower())
++    seen = []
++
++    def investigate(case_id, failure, corroboration, logs, payload_summary=None, **_service):
++        seen.append(logs)
++        return AGENT_FINDING, None
++
++    monkeypatch.setattr("src.api.dlt_routes.orchestrator.investigate", investigate)
++
++    analyze_dlt(message())
++
++    assert seen == [corroborating]
++    assert stored("dlt-T-63-3352")["evidence"]["corroboration"] == "CORROBORATED"
+diff --git a/tests/test_rejection_log_read.py b/tests/test_rejection_log_read.py
+index 6613609..cc9b003 100644
+--- a/tests/test_rejection_log_read.py
++++ b/tests/test_rejection_log_read.py
+@@ -296,6 +296,32 @@ def test_nothing_skipped_means_nothing_said(monkeypatch, pods, snapshot_store):
+     assert not [note for note in result.notes if note.startswith("NOTE:")]
+ 
+ 
++def test_a_compressed_snapshot_is_replayed_just_the_same(monkeypatch, pods, snapshot_store):
++    """COMPRESS_LOG_SNAPSHOT changes how the capture is stored, not what a
++    later fetch replays from it -- and the replay still never reads the
++    cluster, which by then may have rotated the lines away."""
++    from src.log_pipeline.sources.k8s import discovery
++
++    monkeypatch.setenv("COMPRESS_LOG_SNAPSHOT", "true")
++    monkeypatch.setenv("K8S_FETCH_ALL_PODS", "false")
++    monkeypatch.setenv("K8S_DEFAULT_NAMESPACE", "enu")
++    pods(**{MAIN_A: [5, 3], MAIN_B: [5], MAIN_C: [], CHECKER_A: [1]})
++
++    first = _fetch()
++
++    assert snapshot_store.artifact_exists(EVENT, snapshot.RECORDS_FILENAME + ".zst")
++    assert not snapshot_store.artifact_exists(EVENT, snapshot.RECORDS_FILENAME)
++    monkeypatch.setattr(discovery, "discover_targets", MagicMock(
++        side_effect=AssertionError("a replay must not read the cluster")))
++
++    again = _fetch()
++
++    assert [r["message"] for r in again.records] == [r["message"] for r in first.records]
++    assert again.records
++    assert again.notes == first.notes
++    assert again.gaps == first.gaps
++
++
+ def test_a_skip_is_kept_in_a_spans_round_trip():
+     span = PodSpan(pod_name=MAIN_A, container="app", skipped=True)
+     assert PodSpan.from_dict(span.to_dict()) == span
