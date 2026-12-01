@@ -1,0 +1,1756 @@
+diff --git a/.env.example b/.env.example
+index eb0b064..d26734a 100644
+--- a/.env.example
++++ b/.env.example
+@@ -179,6 +179,56 @@ AGENT_DB_PROCESS_V1_MAX_OUTPUT_CHARS=16000
+ # Server-side cap on each SELECT (MySQL max_execution_time).
+ AGENT_DB_PROCESS_V1_QUERY_TIMEOUT_MS=10000
+ 
++# --------------------------
++# enu-biometric master data tools (index_master, uidv2_0_*, eid_reject_masterv2_0_*)
++# --------------------------
++# Read-only lookups, by refid, of the master data the ENU services share,
++# served over MCP to the rejection Investigator of enu-biometric packets only
++# (src/tools/agent_tools/enu_biometric/). Three databases, each its own key of
++# the read-only layer described above, with its own pool, breaker and switch;
++# if they live on one server, give the same host and account in each. Prefer
++# an account granted SELECT only on the tables named. While a switch is
++# false, its tools are not served.
++#
++# index_master: ref_index_00 .. ref_index_ff, sharded by table on the refId's
++# first two characters. Serves bio_get_refid_index, and every UID lookup
++# below starts here.
++AGENT_DB_INDEX_MASTER_ENABLED=false
++AGENT_DB_INDEX_MASTER_HOST=
++# The port enu-biometric reaches index_master on. 6446 is the MySQL Router
++# read-write port, as for PROCESS_DB_PORT.
++AGENT_DB_INDEX_MASTER_PORT=6446
++AGENT_DB_INDEX_MASTER_NAME=index_master
++AGENT_DB_INDEX_MASTER_USERNAME=
++AGENT_DB_INDEX_MASTER_PASSWORD=
++AGENT_DB_INDEX_MASTER_QUERY_TIMEOUT_MS=10000
++#
++# The UID database: uid_master and uid_origin_tracker in the uidv2_0_<nn>
++# schemas, sharded by schema on the UID's first two digits <nn>. There is no
++# NAME: the connection selects no schema and each statement names its shard,
++# so the account needs SELECT on those tables in every uidv2_0_* schema.
++# Serves bio_get_uid_status and bio_get_enrolment_history, which also need
++# AGENT_DB_INDEX_MASTER_ENABLED=true.
++AGENT_DB_UID_V2_ENABLED=false
++AGENT_DB_UID_V2_HOST=
++AGENT_DB_UID_V2_PORT=6446
++AGENT_DB_UID_V2_USERNAME=
++AGENT_DB_UID_V2_PASSWORD=
++# Rows one lookup reads: a resident's packets.
++AGENT_DB_UID_V2_MAX_ROWS=50
++AGENT_DB_UID_V2_MAX_OUTPUT_CHARS=16000
++AGENT_DB_UID_V2_QUERY_TIMEOUT_MS=10000
++#
++# The reject master: eid_reject_master in eid_reject_masterv2_0_0 ..
++# eid_reject_masterv2_0_f, sharded by schema on the refId's first character.
++# No NAME, as above. Serves bio_get_reject_master_entry.
++AGENT_DB_REJECT_MASTER_ENABLED=false
++AGENT_DB_REJECT_MASTER_HOST=
++AGENT_DB_REJECT_MASTER_PORT=6446
++AGENT_DB_REJECT_MASTER_USERNAME=
++AGENT_DB_REJECT_MASTER_PASSWORD=
++AGENT_DB_REJECT_MASTER_QUERY_TIMEOUT_MS=10000
++
+ # --------------------------
+ # Elasticsearch Configuration
+ # --------------------------
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 0e3a93d..f870c02 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -1052,7 +1052,7 @@ agentic-resident-crm/
+ The system manages all operational feature flags, LLM credentials, MySQL database connections, and Kafka connectivity settings via a strictly typed `.env` file (loaded via `python-dotenv` in `src/utils/env.py`).
+ - **Template:** `.env.example` is the annotated reference: it carries every setting an operator is expected to tune, with the reasoning behind each default. It is a starting point, not an exhaustive dump of every variable the code reads -- a handful of internal tunables (retry budgets, renderer selection, pipeline line bounds) exist only in code with working defaults.
+ - **Database Modes:** Set `USE_MOCK_DB=true` to parse rules locally from a CSV, or `USE_MOCK_DB=false` to dynamically query the live MySQL `rules` table via SQLAlchemy/PyMySQL.
+-- **Agent tools and the process database:** Every agent is a deep agent, and every agent reaches its tools only through MCP servers (section 3.5.1). `AGENT_MCP_SERVERS` lists them; unset, it is the bundled server, which the API runs as a supervised child whenever `AGENT_MCP_SERVE` (default `auto`: when some bundled toolset is on) says so, on `AGENT_MCP_HOST`/`AGENT_MCP_PORT` (127.0.0.1:8765). Moving to an organisation-hosted server is a change to `AGENT_MCP_SERVERS` (with `${NAME}` references for tokens) and `AGENT_MCP_SERVE=false`, not to any agent. The rejection lane's tools are scoped by the packet's service as well as by role (section 3.2.3, "Tools per service"); `AGENT_TOOLS_COMMON` names undeclared tools from other servers to treat as tools for every service. The process DB toolset reads enu-biometric's own `uidprocessv2_2` -- a second MySQL datasource with its own engine and its own `process_db_breaker`, used by the tool server process -- and is off unless `PROCESS_DB_ENABLED=true`. It is the `process` key of the tools' shared read-only database layer (`agent_tools/_database.py`); any other database a toolset reads is its own key, with `AGENT_DB_<KEY>_*` settings, pool and breaker. The dedup verdict toolset reads enu-biometric's `uidprocessv1_1` as such a key, `process_v1`, and is off unless `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says. `validate_config()` fails the boot if a database is on without its `..._HOST`/`USERNAME`/`PASSWORD`, if a tool module fails to import, if an `AGENT_MCP_*` setting is malformed, or if an `AGENT_TOOLS_<ROLE>` variable names an unknown role; the tool names a selection lists are checked against the servers' listings when the first agent is built, and the tools' service scopes against the registry by `main_api.validate_service_registry()`. Per-run limits are `AGENT_MAX_TOOL_CALLS` and `AGENT_MAX_MODEL_CALLS`.
++- **Agent tools and the process database:** Every agent is a deep agent, and every agent reaches its tools only through MCP servers (section 3.5.1). `AGENT_MCP_SERVERS` lists them; unset, it is the bundled server, which the API runs as a supervised child whenever `AGENT_MCP_SERVE` (default `auto`: when some bundled toolset is on) says so, on `AGENT_MCP_HOST`/`AGENT_MCP_PORT` (127.0.0.1:8765). Moving to an organisation-hosted server is a change to `AGENT_MCP_SERVERS` (with `${NAME}` references for tokens) and `AGENT_MCP_SERVE=false`, not to any agent. The rejection lane's tools are scoped by the packet's service as well as by role (section 3.2.3, "Tools per service"); `AGENT_TOOLS_COMMON` names undeclared tools from other servers to treat as tools for every service. The process DB toolset reads enu-biometric's own `uidprocessv2_2` -- a second MySQL datasource with its own engine and its own `process_db_breaker`, used by the tool server process -- and is off unless `PROCESS_DB_ENABLED=true`. It is the `process` key of the tools' shared read-only database layer (`agent_tools/_database.py`); any other database a toolset reads is its own key, with `AGENT_DB_<KEY>_*` settings, pool and breaker. The dedup verdict toolset reads enu-biometric's `uidprocessv1_1` as such a key, `process_v1`, and is off unless `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says. The master data toolsets read three more keys -- `index_master`, and the schema-sharded `uid_v2` and `reject_master`, which select no schema on connecting and so have no `..._NAME` -- each off unless its own `AGENT_DB_<KEY>_ENABLED=true`; the UID tools also need `AGENT_DB_INDEX_MASTER_ENABLED=true`, since they resolve every refId there first. `validate_config()` fails the boot if a database is on without its `..._HOST`/`USERNAME`/`PASSWORD`, if a tool module fails to import, if an `AGENT_MCP_*` setting is malformed, or if an `AGENT_TOOLS_<ROLE>` variable names an unknown role; the tool names a selection lists are checked against the servers' listings when the first agent is built, and the tools' service scopes against the registry by `main_api.validate_service_registry()`. Per-run limits are `AGENT_MAX_TOOL_CALLS` and `AGENT_MAX_MODEL_CALLS`.
+ - **Prompt source:** `PROMPT_SOURCE=files` (the default) reads every agent prompt from its file; `PROMPT_SOURCE=langfuse` reads them from Langfuse Prompt Management only -- the version labelled `LANGFUSE_PROMPT_LABEL`, refreshed every `LANGFUSE_PROMPT_CACHE_TTL_SECONDS` -- and the API refuses to boot without them (section 3.14).
+ - **Security:** The actual `.env` file is excluded via `.gitignore` to prevent credential leakage.
+ - **Credentials the process holds:** the LLM provider key, MySQL, Elasticsearch, a Kubernetes kubeconfig (or an in-cluster ServiceAccount), `OIS_API_KEY` for the replay endpoint, and -- when the replay precheck is configured -- `BITBUCKET_TOKEN`. The last is **read-only and scoped to the repositories named in `DLT_REPO_MAP`**: `src/dlt/bitbucket.py` has no code path that writes, and leaving `BITBUCKET_BASE_URL` empty disables every source lookup outright.
+@@ -1976,6 +1976,19 @@ The stage summary applies the table's rules rather than returning rows: per writ
+ 
+ The tools apply the tables' rules rather than return rows. The match verdict, which the service spreads over `true_duplicate` (positiveIdent), `false_positive` (negativeIdent), `is_anomalous` and the `remarks` string, is read as one `verdict` (from remarks, else the flags), and `selected_for_reject_interceptor` applies that flow's filter (remarks True Duplicate or Anomalous Match, or either flag). `reason_key` is decoded into its face-capture combination, `disposition_status` into SUSPEND (8), CANCEL (9) or UNSUSPEND (12), and `created_by` into the mode: a canary-mode case (`BIOMETRIC_CANARY_MODE`) records candidate dispositions but not the applicant's, and publishes no CSD event. A verdict row is written once and never updated, and a second write for the same candidate is dropped, so it holds the first verdict reached. Every statement filters on an indexed refId column: `reference_code` (the unique key's leading column, with `candidate_ref_code` for one candidate), `res_ref_code`, or `res_ref_id` and `can_ref_id`, each by a statement of its own so that both indexes are used. `match_result` and `match_quality_details`, free text of undocumented shape, are only sized in the list, and returned -- parsed when they hold JSON, cut at 4000 characters -- for one candidate at a time. `probe_flag`, 0 on every row, is not returned; columns whose meaning is undocumented (`expected_ref_code`, `is_all_demo_match`, `STATUS`, `appId`) are returned as stored, uninterpreted; EIDs come back as stored, as in the helper records.
+ 
++**Master data toolsets (`index_master_db`, `uid_v2_db`, `reject_master_db`, `agent_tools/enu_biometric/`).** The master data the ENU services share -- the refId index, the UID master and origin tracker, the reject master -- is sharded, each family its own way, and each is read as a database key of its own, with its own `AGENT_DB_<KEY>_*` settings, pool, breaker and switch, for the `investigator` role of enu-biometric packets. Every tool takes a refId; none takes or returns a UID.
++
++| Question | Tool | Table | Sharding |
++|---|---|---|---|
++| A packet's EID, whether it has a UID yet, and whether its shard hint marks it rejected | `bio_get_refid_index` | `index_master.ref_index_<ij>` | by table, on the refId's first two characters |
++| Whether the packet's Aadhaar is active, suspended or cancelled, and whether the service drops it as Aadhaar-cancelled | `bio_get_uid_status` | `uidv2_0_<nn>.uid_master` | by schema, on the UID's first two digits |
++| The resident's packets, the master (NEW) packet, the ABIS gallery, and whether the service counts this packet as rejected | `bio_get_enrolment_history` | `uidv2_0_<nn>.uid_origin_tracker` | by schema, as above |
++| Whether the packet already has a rejection record | `bio_get_reject_master_entry` | `eid_reject_masterv2_0_<i>.eid_reject_master` | by schema, on the refId's first character |
++
++The shard is worked out as the service's own statements show it (`from ref_index_36 ... where refid='363e1a43-...'`, `from uidv2_0_46.uid_master ... where uid=?`): from hexadecimal characters of the refId, refused otherwise, or from the digits of a twelve-digit UID, and checked by `_database.identifier` before it is spliced in. The UID tools resolve the refId on `index_master` first, as the service does, so they are served only while both switches are on; the UID goes no further than a bound value and its shard's name, and the shard is not returned, since its name is two of the UID's digits. The lookup is two reads on two databases, and `Database.attempt` reports a failure of the first as that database's, opening only its breaker. A refId with no UID yet is answered from the index alone.
++
++The tools apply the service's rules rather than return rows. The rejection filter (`filterRejectedOrAadhaarCancelledCandidates`, and its applicant twin in the parking flow) drops a packet when it is rejected -- by a shard hint starting with `R` when it has no UID or is a NEW enrolment, otherwise by its own origin-tracker status REJECTED -- when its UID status is in `BIO.DEDUP.UID.STATUS.FILTER.CANDIDATES` (as shipped 3, 4, 5, 6, 7, 11, 30) and not in `..._IGNORE` (as shipped empty), or when it has a reject-master row; `rejected`, `filtered_by_uid_status` and `found` give each part. The origin tracker's `master_packets` are its NEW + COMPLETED rows, from which a candidate's master refId, EID and creation date come; `abis_gallery` is COMPLETED, not CORRECTION, `available_in_abis` "1", the gallery a BIOUPDATE or VERIFY applicant is matched against; `oldest_bio_update` is the NEW + COMPLETED row in ABIS updated earliest, which CSD dispatch compares across candidates. `csd_suspended` is a UID status among the twelve CSD dispatch hard-codes. `enr_type` and `enr_status` are one-letter codes of enums kept in a shared library: N (NEW) and C (COMPLETED) are confirmed by the service's logs, C for CORRECTION and R for REJECTED are assumed, and the raw codes are always returned. Of `uid_master` and `eid_reject_master`, whose rows are the resident's details, only status, issue and audit columns are selected; of `uid_origin_tracker`, no operator, supervisor, registrar or agency codes, storage paths, application or AWB numbers.
++
+ **Request tracker toolset (`request_tracker`, `agent_tools/common/`).** The first tool for every service (`services=("*",)`, so no prefix): `get_request_tracker_status` reads RSMS's `request_tracker` table, the pipeline-wide progress row every ENU stage service updates when it picks a packet up (`InProcess`) and when it finishes with it (`Completed`, with a reason code when it rejected the packet). It is offered to the `investigator` role of every pack, `_default` included, and to no DLT role, for the same reason as the process DB tools. The table lives in `uidprocessv2_2`, so the module declares the same `process` key -- one pool, one `process_db_breaker`, one `PROCESS_DB_ENABLED` switch -- with the same settings, which `declare` checks. One fixed `SELECT` by `refid` or, failing that, `sid` (both uniquely indexed). `sid` and `refid` are each unique, so the table holds one row per packet, overwritten at every stage report: it says where the packet is now, not where it has been. The tool applies the table's rules rather than returning the row: the status is matched however a writer spells it (`InProcess`, `IN_PROCESS`), Completed with a code in `stage_reject_reason_code` or `stage_reason_code` is a rejection at that stage (which column RSMS uses is not documented), `RejectInterceptor` means an earlier stage rejected it, the stage's position in enu-esb's routing order is given with the stages before it, and the time since `stage_status_date` is measured on the database server's clock. Most of the row is the resident's (name, mobile, email, PIN, GPS, HOF and introducer UIDs, payment and appointment details); none of it is selected, and the UID comes back only as `uid_assigned`.
+ 
+ ### 3.5.2 Database access: read-only, and the query is the code's
+@@ -1997,7 +2010,11 @@ flowchart LR
+ - The agent's only choice is **whether** to call a lookup tool and which
+   packet identifier to pass. It cannot pass SQL: each tool takes plain values
+   (`refid`, `sid`, a candidate's refId, a record type, JSON paths), and those
+-  are bound as query parameters, never spliced into the statement.
++  are bound as query parameters, never spliced into the statement. The one
++  name a statement does not fix is the shard of a sharded table -- a schema
++  or table worked out from a refId's hexadecimal characters or a UID's
++  digits, as the service shards it -- and that is spliced in only after
++  matching `[a-z0-9_]` (`_database.identifier`).
+ - The SQL is fixed in the tool module (`src/tools/agent_tools/`), reviewed
+   like any other code, and always filters on an indexed key (a refId column
+   or `sid`). The rejection lane's rule lookup is the same: `lookup_rule_by_reason_code`
+@@ -2030,7 +2047,10 @@ account issued happens to be able to write, the session still cannot.
+ `uidprocessv1_1` has the same limits under its own settings
+ (`AGENT_DB_PROCESS_V1_QUERY_TIMEOUT_MS`, `..._MAX_ROWS`,
+ `..._MAX_OUTPUT_CHARS`, `..._POOL_SIZE`, `..._MAX_OVERFLOW`) and its own
+-breaker, `agent_db_process_v1_breaker`.
++breaker, `agent_db_process_v1_breaker`; so do the master data databases,
++under `AGENT_DB_INDEX_MASTER_*`, `AGENT_DB_UID_V2_*` and
++`AGENT_DB_REJECT_MASTER_*`, with `agent_db_index_master_breaker`,
++`agent_db_uid_v2_breaker` and `agent_db_reject_master_breaker`.
+ 
+ **Only consulted when the logs are not enough.** The logs are the primary
+ evidence: every packet's analysis starts from the reduced log trace (section
+@@ -2044,9 +2064,11 @@ not run per packet as a matter of course, and a runbook-served packet
+ (section 3.9) makes no lookup at all.
+ 
+ **Narrow scope.**
+-- Off unless `PROCESS_DB_ENABLED=true` (`uidprocessv2_2`) or
+-  `AGENT_DB_PROCESS_V1_ENABLED=true` (`uidprocessv1_1`); each switch serves
+-  only the tools of its own database.
++- Off unless `PROCESS_DB_ENABLED=true` (`uidprocessv2_2`),
++  `AGENT_DB_PROCESS_V1_ENABLED=true` (`uidprocessv1_1`), or a master data
++  switch (`AGENT_DB_INDEX_MASTER_ENABLED`, `AGENT_DB_UID_V2_ENABLED`,
++  `AGENT_DB_REJECT_MASTER_ENABLED`) is true; each switch serves only the
++  tools of its own database, and the UID tools need the index master's too.
+ - Offered to the `investigator` role only. The Reviewer receives the
+   Investigator's results as evidence rather than querying again, and the DLT
+   lane has no database tools.
+@@ -2054,7 +2076,8 @@ not run per packet as a matter of course, and a runbook-served packet
+   tracker tool for every service.
+ - Columns holding resident details (name, mobile, email, address, payment)
+   are not selected; values that do come back pass through the log pipeline's
+-  PII redaction, and a `uid` is masked outright.
++  PII redaction, and a `uid` is masked outright. A UID the master data tools
++  resolve from the index is used as a bound value and never returned.
+ 
+ **Auditable.** Every tool call the agent makes -- tool name, arguments and
+ result -- is recorded in the casebook (`tool_evidence.json`,
+diff --git a/src/tools/agent_tools/_database.py b/src/tools/agent_tools/_database.py
+index 4125f99..0a6ec78 100644
+--- a/src/tools/agent_tools/_database.py
++++ b/src/tools/agent_tools/_database.py
+@@ -10,7 +10,9 @@ inherits these guarantees:
+   every pooled connection runs SET SESSION TRANSACTION READ ONLY before it is
+   handed out, and a connection on which that fails is refused.
+ - Indexed. Tools take no SQL: every statement is fixed in the tool module and
+-  filters on an indexed key, with only values bound.
++  filters on an indexed key, with only values bound. Where a database is
++  sharded, the schema or table is worked out from the key as its owner shards
++  it, and spliced in only once `identifier` has checked it.
+ - Bounded. Row counts are capped in SQL (`<PREFIX>_MAX_ROWS`), list outputs
+   shrink to fit `<PREFIX>_MAX_OUTPUT_CHARS`, and MySQL's max_execution_time
+   (`<PREFIX>_QUERY_TIMEOUT_MS`) caps each SELECT.
+@@ -28,6 +30,8 @@ QUERY_TIMEOUT_MS, MAX_ROWS, MAX_OUTPUT_CHARS), except the `process` key,
+ whose settings stay the `PROCESS_DB_*` they always were. A database is off
+ unless its `..._ENABLED` is true; a toolset built on it passes
+ `enabled=database.is_enabled`, so while it is off its tools are not served.
++A schema-sharded database (`schema_sharded=True`) selects no schema when it
++connects, and has no NAME: each statement names the shard schema it reads.
+ 
+ A common database does not make a common tool: a toolset for one service can
+ read a shared database, and says which database it reads by the key it
+@@ -110,12 +114,14 @@ class Database:
+     """
+ 
+     def __init__(self, key: str, *, label: str, default_port: int,
+-                 default_name: Optional[str] = None):
++                 default_name: Optional[str] = None, schema_sharded: bool = False):
+         self.key = key
+         #: How messages name it, e.g. "process DB".
+         self.label = label
+         self.default_port = default_port
+         self.default_name = default_name
++        #: Whether each statement names its own schema, one of the shards.
++        self.schema_sharded = schema_sharded
+         self.env_prefix = LEGACY_PREFIXES.get(key, f"AGENT_DB_{key.upper()}")
+         self.breaker = _LEGACY_BREAKERS.get(key) or pybreaker.CircuitBreaker(
+             fail_max=3, reset_timeout=60, name=self.breaker_name)
+@@ -193,8 +199,11 @@ class Database:
+                 password=get_required_env(self.setting("PASSWORD")),
+                 host=get_required_env(self.setting("HOST")),
+                 port=int(get_required_env(self.setting("PORT"), str(self.default_port))),
+-                # Required when the declaration names no default.
+-                database=get_required_env(self.setting("NAME"), self.default_name),
++                # Required when the declaration names no default. A
++                # schema-sharded database selects none: its statements name
++                # the shard they read.
++                database=(None if self.schema_sharded
++                          else get_required_env(self.setting("NAME"), self.default_name)),
+                 query={"charset": "utf8mb4"},
+             )
+             engine = create_engine(
+@@ -245,23 +254,35 @@ class Database:
+         no row for this refid" can be evidence in its own right, and "the
+         lookup did not run" is not.
+         """
++        result, failure = self.attempt(build)
++        if failure is not None:
++            return failure
++        return self.finish(result, list_key=list_key, keep_from_end=keep_from_end)
++
++    def attempt(self, build: Callable[[], dict]) -> tuple:
++        """Run `build`: (its result, None), or (None, the line saying why
++        nothing was read).
++
++        A lookup that reads two databases runs its first read through the
++        first database's `attempt`, so that a failure there is reported, and
++        logged, as that database's rather than the second's.
++        """
+         if not self.is_enabled():
+-            return self.disabled_message
++            return None, self.disabled_message
+         try:
+-            result = build()
++            return build(), None
+         except InvalidArgument as e:
+-            return f"Invalid argument: {e} Nothing was read."
++            return None, f"Invalid argument: {e} Nothing was read."
+         except pybreaker.CircuitBreakerError:
+             logger.error("A tool database's circuit breaker is open; failing fast",
+                          database=self.key)
+-            return (f"The {self.label} is failing and its circuit breaker is open, so "
+-                    f"nothing was read. This is an evidence gap, not a finding.")
++            return None, (f"The {self.label} is failing and its circuit breaker is open, "
++                          f"so nothing was read. This is an evidence gap, not a finding.")
+         except Exception as e:
+             logger.error("A tool database lookup failed", database=self.key,
+                          error=f"{type(e).__name__}: {e}")
+-            return (f"The {self.label} lookup failed ({type(e).__name__}), so nothing "
+-                    f"was read. This is an evidence gap, not a finding.")
+-        return self.finish(result, list_key=list_key, keep_from_end=keep_from_end)
++            return None, (f"The {self.label} lookup failed ({type(e).__name__}), so "
++                          f"nothing was read. This is an evidence gap, not a finding.")
+ 
+     def finish(self, result: dict, *, list_key: Optional[str] = None,
+                keep_from_end: bool = False) -> str:
+@@ -307,7 +328,7 @@ _databases_lock = threading.Lock()
+ 
+ 
+ def declare(key: str, *, label: str, default_port: int = 3306,
+-            default_name: Optional[str] = None) -> Database:
++            default_name: Optional[str] = None, schema_sharded: bool = False) -> Database:
+     """The database `key`, made on first declaration and shared after it.
+ 
+     A second declaration with the same settings -- another toolset reading the
+@@ -317,16 +338,20 @@ def declare(key: str, *, label: str, default_port: int = 3306,
+     """
+     if not isinstance(key, str) or not _KEY.match(key):
+         raise ValueError(f"Database key {key!r} must match {_KEY.pattern}.")
++    if schema_sharded and default_name is not None:
++        raise ValueError(f"Database {key!r} is schema-sharded, so it has no default "
++                         f"schema to name.")
+     with _databases_lock:
+         existing = _databases.get(key)
+         if existing is not None:
+-            if (existing.label, existing.default_port, existing.default_name) != \
+-                    (label, default_port, default_name):
++            if (existing.label, existing.default_port, existing.default_name,
++                    existing.schema_sharded) != \
++                    (label, default_port, default_name, schema_sharded):
+                 raise ValueError(f"Database {key!r} is declared twice with different "
+                                  f"settings.")
+             return existing
+         database = Database(key, label=label, default_port=default_port,
+-                            default_name=default_name)
++                            default_name=default_name, schema_sharded=schema_sharded)
+         _databases[key] = database
+         return database
+ 
+@@ -375,6 +400,25 @@ def name_arg(label: str, value, *, required: bool = False,
+     return value
+ 
+ 
++#: A schema or table name worked out from a shard key. An identifier cannot be
++#: bound as a value, so it is spliced into the statement -- only once it has
++#: matched this.
++_IDENTIFIER = re.compile(r"[a-z0-9_]{1,64}")
++
++
++def identifier(name: str) -> str:
++    """`name` backquoted, for a schema or table chosen by shard.
++
++    The name is fixed text plus a few characters of a refId or UID the tool
++    has already checked, so anything but lower-case letters, digits and
++    underscores is a bug in the tool, and raises rather than reaching the
++    server.
++    """
++    if not isinstance(name, str) or not _IDENTIFIER.fullmatch(name):
++        raise ValueError(f"{name!r} is not a plain schema or table name.")
++    return f"`{name}`"
++
++
+ # ---------------------------------------------------------------------------
+ # Values
+ # ---------------------------------------------------------------------------
+diff --git a/src/tools/agent_tools/enu_biometric/__init__.py b/src/tools/agent_tools/enu_biometric/__init__.py
+index b79f60e..5d38ff9 100644
+--- a/src/tools/agent_tools/enu_biometric/__init__.py
++++ b/src/tools/agent_tools/enu_biometric/__init__.py
+@@ -21,4 +21,22 @@ its hyphen turned into an underscore, which a Python package name needs.
+   ("demo duplicate") verdict.
+ - `candidate_disposition_tracker.py`: candidate_dispositon_tracker -- the
+   suspend, cancel and unsuspend actions taken, and whether CSD was told.
++
++The master data the ENU services share, each database its own key of the
++same layer, sharded as the service shards it:
++
++- `_index_master_db.py`: the `index_master_db` toolset and index_master,
++  table-sharded (`ref_index_<ij>` by the refId's first two characters); it
++  also resolves a refId to its UID for the UID tools.
++- `ref_index.py`: ref_index_<ij> -- a refId's EID, whether it has a UID, and
++  its shard hint.
++- `_uid_v2_db.py`: the `uid_v2_db` toolset and the UID database,
++  schema-sharded (`uidv2_0_<nn>` by the UID's first two digits).
++- `uid_master.py`: uid_master -- the UID's status, and the service's filter
++  and suspension checks on it.
++- `uid_origin_tracker.py`: uid_origin_tracker -- the resident's packets, the
++  master packet, the ABIS gallery, and whether a packet counts as rejected.
++- `eid_reject_master.py`: the `reject_master_db` toolset, the reject master
++  it reads, schema-sharded (`eid_reject_masterv2_0_<i>` by the refId's first
++  character), and whether a packet has a rejection record.
+ """
+diff --git a/src/tools/agent_tools/enu_biometric/_index_master_db.py b/src/tools/agent_tools/enu_biometric/_index_master_db.py
+new file mode 100644
+index 0000000..e369424
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/_index_master_db.py
+@@ -0,0 +1,104 @@
++"""
++index_master, the refId index the ENU services share, and the toolset that reads it.
++
++A helper, not a tool module -- the leading underscore keeps discovery from
++scanning it. `ref_index.py` serves its tool, and `_uid_v2_db.py` resolves
++refIds through it: enu-biometric finds a packet's UID here before it reads any
++UID data, and so do those tools. It is its own key of the shared read-only
++layer (`agent_tools/_database.py`), `index_master`, with its own settings
++(AGENT_DB_INDEX_MASTER_*), its own engine and its own circuit breaker
++(agent_db_index_master_breaker).
++
++The index is sharded by table, not by schema: a refId's row is in
++`ref_index_<ij>`, where <ij> are the refId's first two characters, as the
++service's own statements show (`from ref_index_36 ... where
++refid='363e1a43-...'`). Each table indexes refid uniquely, so a lookup reads
++one row by its unique key.
++
++Other ENU services read the same index, but the toolset is enu-biometric's
++(MULTI_SERVICE_PLAN.md D7, D9: a common database does not make a common
++tool), so its tool carries the `bio_` prefix (D8). Off unless
++AGENT_DB_INDEX_MASTER_ENABLED=true.
++"""
++import re
++
++from src.tools.agent_tools import Toolset
++from src.tools.agent_tools._database import (  # noqa: F401 -- re-exported for the tool modules
++    InvalidArgument,
++    declare,
++    identifier,
++    plain,
++    redact,
++    refid_arg,
++)
++
++#: The database these tools read. Its settings are AGENT_DB_INDEX_MASTER_*.
++INDEX_MASTER = declare("index_master", label="index master DB", default_port=6446,
++                       default_name="index_master")
++
++ENV_ENABLED = INDEX_MASTER.setting("ENABLED")
++
++#: The two characters a refId's index table is named by. A refId is a UUID,
++#: so they are hexadecimal.
++_TABLE_SHARD = re.compile(r"[0-9a-f]{2}")
++
++GUIDANCE = """\
++bio_get_refid_index reads index_master, the refId index the ENU services
++share, read-only, by refId: a packet's EID, whether an Aadhaar (UID) has been
++generated for it, and its shard hint, whose leading 'R' marks a rejected
++packet. enu-biometric resolves every applicant's and candidate's refId here
++before it reads UID data, so INDEX_MASTER_DATA_NOT_FOUND and
++INDEX_MASTER_DB_READ_EXCEPTION are answered here. The UID itself is never
++returned, only whether one is assigned. The index is live: a packet rejected
++after the failure shows its 'R' now, so compare last_updated_date with the
++failure."""
++
++
++def is_enabled() -> bool:
++    return INDEX_MASTER.is_enabled()
++
++
++INDEX_MASTER_DB = Toolset(
++    name="index_master_db",
++    # The per-packet investigation only, as with the process DB tools.
++    agents=("investigator",),
++    guidance=GUIDANCE,
++    enabled=is_enabled,
++    # Every statement is a SELECT on a READ ONLY session.
++    read_only=True,
++    services=("enu-biometric",),
++)
++
++
++def table_for(refid: str) -> str:
++    """The ref_index table that holds `refid`, backquoted."""
++    shard = refid[:2].lower()
++    if not _TABLE_SHARD.fullmatch(shard):
++        raise InvalidArgument("refid does not start with two hexadecimal characters, "
++                              "so no ref_index table can hold it.")
++    return identifier(f"ref_index_{shard}")
++
++
++def read_entry(refid) -> tuple:
++    """(the refId as looked up, its index row or None).
++
++    The row carries the UID, for a tool's next read; no tool returns it.
++    """
++    refid = refid_arg(refid)
++    rows = INDEX_MASTER.query(
++        f"SELECT eid, uid, shard_hint, created_by, creation_date, last_updated_by, "
++        f"last_updated_date FROM {table_for(refid)} WHERE refid = :refid LIMIT 1",
++        {"refid": refid})
++    return refid, (rows[0] if rows else None)
++
++
++def uid_assigned(row: dict) -> bool:
++    return bool(str(row.get("uid") or "").strip())
++
++
++def shard_hint_rejected(row: dict):
++    """The service's rule: a shard hint whose first character is 'R' marks
++    the packet rejected. None for an empty hint, on which the service's
++    charAt(0) fails."""
++    hint = str(row.get("shard_hint") or "")
++    return hint[0] == "R" if hint else None
+diff --git a/src/tools/agent_tools/enu_biometric/_uid_v2_db.py b/src/tools/agent_tools/enu_biometric/_uid_v2_db.py
+new file mode 100644
+index 0000000..76ac578
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/_uid_v2_db.py
+@@ -0,0 +1,130 @@
++"""
++The UID database (the uidv2_0_<nn> schemas) and the toolset that reads it.
++
++A helper, not a tool module -- the leading underscore keeps discovery from
++scanning it. `uid_master.py` and `uid_origin_tracker.py` import it. The
++database is sharded by schema on the UID's first two digits -- uidv2_0_46
++holds the UIDs that start 46 -- as the service's own statements show (`from
++uidv2_0_46.uid_master ... where uid=?`). So it is a schema-sharded key of the
++shared read-only layer (`agent_tools/_database.py`), `uid_v2`: the connection
++selects no schema, and each statement names its shard. Its own settings
++(AGENT_DB_UID_V2_*), its own engine and its own circuit breaker
++(agent_db_uid_v2_breaker).
++
++The tools take a refId, never a UID: the agent sees UIDs only redacted, and a
++tool must not hand one out. `run_by_refid` resolves the refId on index_master
++(`_index_master_db.py`) first, as the service does. The UID goes no further
++than a bound value and the name of its shard, and since that name is two of
++its digits, the shard is not returned either.
++
++Scoped to enu-biometric (MULTI_SERVICE_PLAN.md D7), prefix `bio_` (D8).
++Served only while both this database and index_master are on
++(AGENT_DB_UID_V2_ENABLED and AGENT_DB_INDEX_MASTER_ENABLED), since every
++lookup starts at the index.
++"""
++import re
++
++from src.tools.agent_tools import Toolset
++from src.tools.agent_tools._database import (  # noqa: F401 -- re-exported for the tool modules
++    declare,
++    identifier,
++    plain,
++    redact,
++)
++from src.tools.agent_tools.enu_biometric import _index_master_db
++from src.tools.agent_tools.enu_biometric._index_master_db import (  # noqa: F401 -- re-exported
++    INDEX_MASTER,
++    read_entry,
++    shard_hint_rejected,
++    uid_assigned,
++)
++
++#: The database these tools read. Its settings are AGENT_DB_UID_V2_*.
++UID_V2 = declare("uid_v2", label="UID DB", default_port=6446, schema_sharded=True)
++
++ENV_ENABLED = UID_V2.setting("ENABLED")
++
++#: A UID: twelve digits, the first two naming its shard.
++_UID = re.compile(r"[0-9]{12}")
++
++GUIDANCE = """\
++These tools read the UID database, read-only: the uidv2_0_<nn> schemas, one
++per first two digits <nn> of the UID. Each takes a packet's refId, finds its
++UID in index_master first, as enu-biometric does, and never returns the UID.
++Pick the tool by the question:
++
++- Is the resident's Aadhaar active, suspended or cancelled; does
++  enu-biometric drop the packet as Aadhaar-cancelled, or count the candidate
++  as suspended for CSD dispatch: bio_get_uid_status (uid_master).
++- Which packets the resident has, and of what type; which is the master
++  (NEW, COMPLETED) packet; which are in the ABIS gallery an update is
++  matched against; does the service count this packet as rejected:
++  bio_get_enrolment_history (uid_origin_tracker).
++
++enu-biometric drops a candidate, and in the parking flow a waiting
++applicant, as rejected or Aadhaar-cancelled when any of these holds: its
++packet counts as rejected (bio_get_enrolment_history's `rejected`), its UID
++status is in the filter set (bio_get_uid_status's
++`filtered_by_uid_status`), or it has a reject-master entry
++(bio_get_reject_master_entry, where offered). These are the resident's live
++master records, which go on changing after the failure: compare their dates
++with it."""
++
++
++def is_enabled() -> bool:
++    # Every lookup resolves its refId on index_master first.
++    return UID_V2.is_enabled() and _index_master_db.is_enabled()
++
++
++UID_V2_DB = Toolset(
++    name="uid_v2_db",
++    # The per-packet investigation only, as with the process DB tools.
++    agents=("investigator",),
++    guidance=GUIDANCE,
++    enabled=is_enabled,
++    # Every statement is a SELECT on a READ ONLY session.
++    read_only=True,
++    services=("enu-biometric",),
++)
++
++
++def max_rows() -> int:
++    return UID_V2.max_rows()
++
++
++def query(sql: str, params: dict) -> list:
++    """Run one SELECT on the UID database; see `Database.query`."""
++    return UID_V2.query(sql, params)
++
++
++def run_by_refid(refid, build, *, list_key=None) -> str:
++    """Run a lookup of the UID a refId belongs to; see `Database.run_lookup`.
++
++    The refId is resolved on index_master first, then `build(refid, row)`
++    runs with the index row (None when the index has none for the refId). A
++    failure on either database is reported as that database's.
++    """
++    if not UID_V2.is_enabled():
++        return UID_V2.disabled_message
++    resolved, failure = INDEX_MASTER.attempt(lambda: read_entry(refid))
++    if failure is not None:
++        return failure
++    return UID_V2.run_lookup(lambda: build(*resolved), list_key=list_key)
++
++
++def start(refid: str, row) -> tuple:
++    """(the result so far, which is what the index says; (uid, its shard
++    schema backquoted) to read, or None when there is no UID to read)."""
++    result: dict = {"refid": refid, "in_index": row is not None}
++    if row is None:
++        return result, None
++    result["eid"] = row.get("eid")
++    result["uid_assigned"] = uid_assigned(row)
++    if not result["uid_assigned"]:
++        return result, None
++    uid = str(row.get("uid")).strip()
++    if not _UID.fullmatch(uid):
++        # No shard can be worked out for it, by the service or here.
++        result["uid_not_twelve_digits"] = True
++        return result, None
++    return result, (uid, identifier(f"uidv2_0_{uid[:2]}"))
+diff --git a/src/tools/agent_tools/enu_biometric/eid_reject_master.py b/src/tools/agent_tools/enu_biometric/eid_reject_master.py
+new file mode 100644
+index 0000000..bbe9036
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/eid_reject_master.py
+@@ -0,0 +1,117 @@
++"""
++eid_reject_master: whether a packet already has a rejection record.
++
++The reject master is written by the reject interceptor, on its new-enrolment
++and structural-rejection paths, and is sharded by schema on the refId's
++first character: eid_reject_masterv2_0_0 to eid_reject_masterv2_0_f, each
++with one eid_reject_master table, refid and eid each unique. enu-biometric
++only asks whether a row exists for a refId: a candidate or applicant with
++one is dropped as already rejected, beside the shard-hint and UID-status
++checks. It counts any reply but success as "no row", database errors
++included.
++
++Its own schema-sharded key of the shared read-only layer
++(`agent_tools/_database.py`), `reject_master`: the connection selects no
++schema, and the statement names the refId's shard. Its own settings
++(AGENT_DB_REJECT_MASTER_*), its own engine and its own circuit breaker
++(agent_db_reject_master_breaker). The rest of the row is the resident's --
++name, date of birth, gender, guardian, mobile, email, proofs -- and none of
++it is selected. Scoped to enu-biometric (MULTI_SERVICE_PLAN.md D7), prefix
++`bio_` (D8); off unless AGENT_DB_REJECT_MASTER_ENABLED=true.
++"""
++import re
++
++from src.tools.agent_tools import Toolset, agent_tool
++from src.tools.agent_tools._database import (
++    InvalidArgument,
++    declare,
++    identifier,
++    plain,
++    redact,
++    refid_arg,
++)
++
++#: The database this tool reads. Its settings are AGENT_DB_REJECT_MASTER_*.
++REJECT_MASTER = declare("reject_master", label="reject master DB", default_port=6446,
++                        schema_sharded=True)
++
++ENV_ENABLED = REJECT_MASTER.setting("ENABLED")
++
++#: The character a refId's shard schema is named by. A refId is a UUID, so
++#: it is hexadecimal.
++_SCHEMA_SHARD = re.compile(r"[0-9a-f]")
++
++GUIDANCE = """\
++bio_get_reject_master_entry reads the reject master (eid_reject_masterv2_0_0
++to eid_reject_masterv2_0_f, by the refId's first character), read-only:
++whether a packet already has a rejection record, which makes enu-biometric
++drop it from the candidates, or from the applicants waiting in the parking
++flow, as already rejected. The service counts a failed read as no record, so
++a packet this check kept is not proven clean."""
++
++
++def is_enabled() -> bool:
++    return REJECT_MASTER.is_enabled()
++
++
++REJECT_MASTER_DB = Toolset(
++    name="reject_master_db",
++    # The per-packet investigation only, as with the process DB tools.
++    agents=("investigator",),
++    guidance=GUIDANCE,
++    enabled=is_enabled,
++    # Every statement is a SELECT on a READ ONLY session.
++    read_only=True,
++    services=("enu-biometric",),
++)
++
++
++@agent_tool(REJECT_MASTER_DB)
++def bio_get_reject_master_entry(refid: str) -> str:
++    """Whether a packet already has a rejection record in the reject master, which makes enu-biometric drop it from the candidates, or the waiting applicants, as already rejected (eid_reject_master).
++
++    found true: the refId has a reject-master row, so the service's filter
++    removes the packet as rejected, whatever its shard hint and UID status
++    say. Returned with it: the packet's eid, eid_status_key (returned as
++    stored), reject_date, and who wrote and last updated the row, and when.
++    found false: no row, so this check did not remove the packet. The service
++    counts any reply but success as no row, a failed read included, so a
++    packet this check kept was not necessarily clean. The table is live: a
++    row written after the failure (the packet rejected since) is present now,
++    so compare reject_date and creation_date with the failure.
++
++    refid: the refId of the applicant's or a candidate's packet.
++    """
++    return REJECT_MASTER.run_lookup(lambda: _entry(refid))
++
++
++def _entry(refid) -> dict:
++    refid = refid_arg(refid)
++    rows = REJECT_MASTER.query(
++        f"SELECT eid, eid_status_key, reject_date, created_by, creation_date, "
++        f"last_updated_by, last_updated_date FROM {_schema_for(refid)}.eid_reject_master "
++        f"WHERE refid = :refid LIMIT 1",
++        {"refid": refid})
++    if not rows:
++        return {"refid": refid, "found": False}
++    row = rows[0]
++    return redact({
++        "refid": refid,
++        "found": True,
++        "eid": row.get("eid"),
++        "eid_status_key": plain(row.get("eid_status_key")),
++        "reject_date": plain(row.get("reject_date")),
++        "created_by": row.get("created_by"),
++        "creation_date": plain(row.get("creation_date")),
++        "last_updated_by": row.get("last_updated_by"),
++        "last_updated_date": plain(row.get("last_updated_date")),
++    }, [refid])
++
++
++def _schema_for(refid: str) -> str:
++    """The reject-master shard schema that holds `refid`, backquoted."""
++    shard = refid[:1].lower()
++    if not _SCHEMA_SHARD.fullmatch(shard):
++        raise InvalidArgument("refid does not start with a hexadecimal character, so no "
++                              "reject-master shard can hold it.")
++    return identifier(f"eid_reject_masterv2_0_{shard}")
+diff --git a/src/tools/agent_tools/enu_biometric/ref_index.py b/src/tools/agent_tools/enu_biometric/ref_index.py
+new file mode 100644
+index 0000000..b6d1569
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/ref_index.py
+@@ -0,0 +1,67 @@
++"""
++ref_index: the bridge from a packet's refId to its resident -- the EID, the
++UID, and the shard hint that says whether the packet was rejected.
++
++One row per refId (and per EID), in index_master's `ref_index_<ij>` table for
++the refId's first two characters. enu-biometric's primary resolver: a
++candidate's refId gives its UID, for UID-master reads, same-parent checks and
++CSD dispatch, or, with no UID yet, its EID directly; it resolves both EIDs of
++each mdd_demo_duplicate entry too. A shard hint starting with 'R' is the
++service's undocumented mark of a rejected packet, checked with no guard
++against an empty hint. The UID is never returned: only whether there is one.
++"""
++from src.tools.agent_tools import agent_tool
++from src.tools.agent_tools.enu_biometric._index_master_db import (
++    INDEX_MASTER,
++    INDEX_MASTER_DB,
++    plain,
++    read_entry,
++    redact,
++    shard_hint_rejected,
++    uid_assigned,
++)
++
++
++@agent_tool(INDEX_MASTER_DB)
++def bio_get_refid_index(refid: str) -> str:
++    """A packet's refId index entry: its EID, whether an Aadhaar (UID) has been generated for it, and whether its shard hint marks it rejected (ref_index_<ij> in index_master).
++
++    enu-biometric resolves every applicant's and candidate's refId here: to
++    the UID, for its UID-master and origin-tracker reads, or, when there is no
++    UID yet, to the EID directly. It also resolves both EIDs of each demo
++    duplicate entry here. found false: the index has no row for the refId,
++    which the service reports as INDEX_MASTER_DATA_NOT_FOUND, or as
++    INDEX_MASTER_DB_READ_EXCEPTION where it re-wraps the error while resolving
++    a UID. uid_assigned false: no Aadhaar has been generated for the packet
++    yet. The UID itself is never returned.
++
++    shard_hint is returned as stored; shard_hint_rejected says its first
++    character is 'R', the service's mark of a rejected packet. That decides
++    rejection for a packet with no UID, and for a NEW enrolment; for any other
++    enrolment the origin tracker's REJECTED status decides instead
++    (bio_get_enrolment_history). null: the hint is empty, on which the
++    service's check fails outright. The row is live: a packet rejected after
++    the failure shows its 'R' now, so compare last_updated_date with the
++    failure.
++
++    refid: the refId of the applicant's or a candidate's packet.
++    """
++    return INDEX_MASTER.run_lookup(lambda: _entry(refid))
++
++
++def _entry(refid) -> dict:
++    refid, row = read_entry(refid)
++    if row is None:
++        return {"refid": refid, "found": False}
++    return redact({
++        "refid": refid,
++        "found": True,
++        "eid": row.get("eid"),
++        "uid_assigned": uid_assigned(row),
++        "shard_hint": row.get("shard_hint"),
++        "shard_hint_rejected": shard_hint_rejected(row),
++        "created_by": row.get("created_by"),
++        "creation_date": plain(row.get("creation_date")),
++        "last_updated_by": row.get("last_updated_by"),
++        "last_updated_date": plain(row.get("last_updated_date")),
++    }, [refid])
+diff --git a/src/tools/agent_tools/enu_biometric/uid_master.py b/src/tools/agent_tools/enu_biometric/uid_master.py
+new file mode 100644
+index 0000000..8135751
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/uid_master.py
+@@ -0,0 +1,101 @@
++"""
++uid_master: the master record of an Aadhaar number, read for its status.
++
++One row per UID (UQ_uid_master_uid), in the UID's shard schema. enu-biometric
++reads one column of it, uid_status_key, the UID's status code, whose meaning
++is defined outside the service. It copies the status onto each candidate's
++helper record, so the rule engine and CSD dispatch know whether the
++candidate's Aadhaar is active, suspended or cancelled; it drops candidates
++and applicants whose status is in its filter set; and, picking the earliest
++suspended true-duplicate candidate for CSD, it counts as suspended the twelve
++codes hard-coded in CsdDispatchService.
++
++The rest of the row is the resident's -- name, date of birth, gender,
++guardian, mobile, email, proofs, date of death -- and none of it is selected.
++"""
++from src.tools.agent_tools import agent_tool
++from src.tools.agent_tools.enu_biometric._uid_v2_db import (
++    UID_V2_DB,
++    plain,
++    query,
++    redact,
++    run_by_refid,
++    start,
++)
++
++#: BIO.DEDUP.UID.STATUS.FILTER.CANDIDATES as the service ships it: a status
++#: in it gets a candidate or applicant dropped as Aadhaar-cancelled.
++FILTER_STATUSES = frozenset({3, 4, 5, 6, 7, 11, 30})
++
++#: BIO.DEDUP.UID.STATUS.FILTER.IGNORE as shipped. A status in both sets is
++#: never filtered.
++IGNORED_STATUSES = frozenset()
++
++#: CsdDispatchService.isCandidateSuspended's codes: hard-coded, not configured.
++SUSPENDED_STATUSES = frozenset({2, 8, 9, 21, 22, 23, 24, 25, 27, 28, 29, 32})
++
++
++@agent_tool(UID_V2_DB)
++def bio_get_uid_status(refid: str) -> str:
++    """Whether a packet's Aadhaar is active, suspended or cancelled: its UID status, and whether enu-biometric drops the packet as Aadhaar-cancelled for it (uid_master).
++
++    Takes any packet's refId -- the applicant's or a candidate's -- and finds
++    the packet's UID in index_master first, as the service does; the UID is
++    never returned. in_index false: the index has no row for the refId, which
++    the service reports as INDEX_MASTER_DATA_NOT_FOUND (or
++    INDEX_MASTER_DB_READ_EXCEPTION, where it re-wraps the error). uid_assigned
++    false: no Aadhaar has been generated for the packet yet, so there is no
++    status, and the status filter does not apply. found false with a UID
++    assigned: uid_master has no row for it, which the service, depending on
++    the caller, treats as no master data or reports as
++    UID_MASTER_DATA_FETCH_ERROR.
++
++    uid_status_key is the status code; what each code means is defined
++    outside the service. filtered_by_uid_status: the code is in
++    BIO.DEDUP.UID.STATUS.FILTER.CANDIDATES (as shipped: 3, 4, 5, 6, 7, 11, 30)
++    and not in BIO.DEDUP.UID.STATUS.FILTER.IGNORE (as shipped: empty; a code
++    in both is never filtered), so the service drops the candidate, or the
++    waiting applicant, as Aadhaar-cancelled. The deployed configuration can
++    differ from the shipped sets. csd_suspended: the code is one of the
++    twelve CSD dispatch counts as suspended (2, 8, 9, 21, 22, 23, 24, 25, 27,
++    28, 29, 32, hard-coded) when it picks the earliest suspended
++    true-duplicate candidate. The row is live: a status changed after the
++    failure (see last_updated_date) is not the status the service read.
++
++    refid: the refId of the applicant's or a candidate's packet.
++    """
++    return run_by_refid(refid, _status)
++
++
++def _status(refid: str, row) -> dict:
++    result, located = start(refid, row)
++    if located is None:
++        result["found"] = False
++        return redact(result, [refid])
++    uid, schema = located
++    rows = query(
++        f"SELECT uid_status_key, issue_date, last_updated_by, last_updated_date "
++        f"FROM {schema}.uid_master WHERE uid = :uid LIMIT 1",
++        {"uid": uid})
++    result["found"] = bool(rows)
++    if rows:
++        master = rows[0]
++        status = plain(master.get("uid_status_key"))
++        code = _code(status)
++        result.update({
++            "uid_status_key": status,
++            "filtered_by_uid_status": code in FILTER_STATUSES and code not in IGNORED_STATUSES,
++            "csd_suspended": code in SUSPENDED_STATUSES,
++            "issue_date": plain(master.get("issue_date")),
++            "last_updated_by": master.get("last_updated_by"),
++            "last_updated_date": plain(master.get("last_updated_date")),
++        })
++    return redact(result, [refid])
++
++
++def _code(status):
++    """The status as the integer the service compares."""
++    try:
++        return int(str(status).strip())
++    except ValueError:
++        return None
+diff --git a/src/tools/agent_tools/enu_biometric/uid_origin_tracker.py b/src/tools/agent_tools/enu_biometric/uid_origin_tracker.py
+new file mode 100644
+index 0000000..6f6660e
+--- /dev/null
++++ b/src/tools/agent_tools/enu_biometric/uid_origin_tracker.py
+@@ -0,0 +1,183 @@
++"""
++uid_origin_tracker: the resident's enrolment history -- every packet of a UID.
++
++One row per packet (refid and eid each unique), looked up by uid, in the
++UID's shard schema. Each row has the packet's enrolment type and status,
++whether its biometrics are in the ABIS gallery, and its dates. enu-biometric
++reads it to build an update packet's ABIS gallery, to find each candidate's
++master (NEW, COMPLETED) packet, to decide whether a packet of a non-NEW
++enrolment is rejected, and to find the candidate with the oldest biometric
++enrolment, whom CSD dispatch spares.
++
++enr_type and enr_status hold the one-letter codes of the EnrolmentType and
++EnrolmentStatus enums, which live in a shared library the service's
++repository does not hold. N (NEW) and C (COMPLETED) are confirmed: the
++service's logs show an N row with status C becoming a candidate's master
++packet, which only NEW + COMPLETED does. C for CORRECTION and R for REJECTED
++are assumed, not yet confirmed. enr_status is varchar(10), so the full names
++are matched too, in case a writer stores those.
++
++Operator, supervisor, registrar and agency codes, the packet's storage path,
++the application and AWB numbers, the linked EID and the biometric match
++indexes are not selected.
++"""
++from src.tools.agent_tools import agent_tool
++from src.tools.agent_tools.enu_biometric._uid_v2_db import (
++    UID_V2_DB,
++    max_rows,
++    plain,
++    query,
++    redact,
++    run_by_refid,
++    shard_hint_rejected,
++    start,
++)
++
++NEW = "NEW"
++CORRECTION = "CORRECTION"
++COMPLETED = "COMPLETED"
++REJECTED = "REJECTED"
++
++#: enr_type codes and the EnrolmentType each stands for. C is assumed.
++TYPES = {"N": NEW, "C": CORRECTION}
++
++#: enr_status, by code or by name, and the EnrolmentStatus it stands for. R
++#: is assumed.
++STATUSES = {"C": COMPLETED, COMPLETED: COMPLETED, "R": REJECTED, REJECTED: REJECTED}
++
++_COLUMNS = ("refid, eid, enr_type, enr_status, enr_status_date, available_in_abis, "
++            "enr_date, source, creation_date, last_updated_date")
++
++
++@agent_tool(UID_V2_DB)
++def bio_get_enrolment_history(refid: str) -> str:
++    """The resident's enrolment history: every packet of the UID a refId belongs to, which is the master (NEW) packet, which are in the ABIS gallery, and whether the service counts this packet as rejected (uid_origin_tracker).
++
++    Takes any packet's refId -- the applicant's or a candidate's -- and finds
++    its UID in index_master first, as the service does; the UID is never
++    returned (in_index and uid_assigned say what the index held). `packets`
++    lists the resident's packets oldest first: enr_type (N = NEW,
++    C = CORRECTION; other codes, such as B and U, are update types, returned
++    as stored), enr_status (C = COMPLETED, R = REJECTED), available_in_abis
++    ("1": the packet's biometrics are in the ABIS gallery) and dates;
++    enrolment_type and enrolment_status name the codes above. found false
++    with a UID assigned: no rows at all, which the service reports as
++    UID_ORIGIN_TRACKER_DATA_NOT_FOUND.
++
++    What the service reads it for, worked out here:
++    - master_packets: the NEW + COMPLETED rows, normally one. A candidate's
++      masterRefId, masterEid and masterRefIdCreationDate come from it; with
++      none, the service fails with UID_ORIGIN_TRACKER_DATA_FETCH_ERROR.
++    - abis_gallery: COMPLETED, not CORRECTION, available_in_abis "1". For a
++      BIOUPDATE or VERIFY applicant these refIds are the gallery it is matched
++      against; empty, and the packet is marked for rejection as master data
++      missing.
++    - rejected: whether the service's filter drops this packet as rejected.
++      With no UID, or for a NEW enrolment, the index shard hint decides
++      (shard_hint_rejected: it starts with 'R'); for any other enrolment,
++      this packet's enr_status REJECTED. null when the UID has no row for
++      this packet (this_packet null), where the service fails with
++      UID_ORIGIN_TRACKER_DATA_NOT_FOUND.
++    - oldest_bio_update: of the NEW + COMPLETED rows in ABIS, the one with
++      the earliest last_updated_date. When CSD dispatch acts on the
++      true-duplicate and anomalous candidates from a different parent, it
++      compares this across them and spares the one with the oldest
++      (comparing COMPLETED rows of any type when no candidate has one).
++    The rows are live: a packet completed or rejected after the failure shows
++    its new status now, so compare enr_status_date with the failure.
++
++    refid: the refId of the applicant's or a candidate's packet.
++    """
++    return run_by_refid(refid, _history, list_key="packets")
++
++
++def _history(refid: str, row) -> dict:
++    result, located = start(refid, row)
++    if row is not None:
++        result["shard_hint_rejected"] = shard_hint_rejected(row)
++    if located is None:
++        result["found"] = False
++        if row is not None and not result["uid_assigned"]:
++            # No UID, so no history: the shard hint alone decides.
++            result["rejected"] = result["shard_hint_rejected"]
++        return redact(result, [refid])
++
++    uid, schema = located
++    limit = max_rows()
++    rows = query(
++        f"SELECT {_COLUMNS} FROM {schema}.uid_origin_tracker WHERE uid = :uid "
++        "ORDER BY tracker_key LIMIT :limit",
++        {"uid": uid, "limit": limit + 1})
++    truncated = len(rows) > limit
++    packets = [_packet(found) for found in rows[:limit]]
++
++    this = next((packet for packet in packets if _same(packet["refid"], refid)), None)
++    if this is None and truncated:
++        # Past the cap: read it by its own key, as the service's filter does.
++        own = query(
++            f"SELECT {_COLUMNS} FROM {schema}.uid_origin_tracker "
++            "WHERE uid = :uid AND refid = :refid LIMIT 1",
++            {"uid": uid, "refid": refid})
++        this = _packet(own[0]) if own else None
++
++    masters = [packet for packet in packets
++               if packet["enrolment_type"] == NEW and packet["enrolment_status"] == COMPLETED]
++    with_biometrics = [packet for packet in masters if _in_abis(packet)
++                       and packet["last_updated_date"] is not None]
++    oldest = min(with_biometrics, key=lambda packet: packet["last_updated_date"], default=None)
++    result.update({
++        "found": bool(packets),
++        "packet_count": len(packets),
++        "rejected": _rejected(this, result["shard_hint_rejected"]),
++        "this_packet": this,
++        "master_packets": [{"refid": packet["refid"], "eid": packet["eid"],
++                            "creation_date": packet["creation_date"]} for packet in masters],
++        "abis_gallery": [packet["refid"] for packet in packets
++                         if packet["enrolment_status"] == COMPLETED
++                         and packet["enrolment_type"] != CORRECTION and _in_abis(packet)],
++        "oldest_bio_update": None if oldest is None else {
++            "refid": oldest["refid"], "last_updated_date": oldest["last_updated_date"]},
++        "packets": packets,
++    })
++    if truncated:
++        result["truncated"] = True
++    return redact(result, [refid])
++
++
++def _packet(row: dict) -> dict:
++    return {
++        "refid": row.get("refid"),
++        "eid": row.get("eid"),
++        "enr_type": row.get("enr_type"),
++        "enrolment_type": TYPES.get(_fold(row.get("enr_type"))),
++        "enr_status": row.get("enr_status"),
++        "enrolment_status": STATUSES.get(_fold(row.get("enr_status"))),
++        "available_in_abis": plain(row.get("available_in_abis")),
++        "enr_date": plain(row.get("enr_date")),
++        "enr_status_date": plain(row.get("enr_status_date")),
++        "source": row.get("source"),
++        "creation_date": plain(row.get("creation_date")),
++        "last_updated_date": plain(row.get("last_updated_date")),
++    }
++
++
++def _rejected(this, hint_rejected):
++    """The service's rejection rule for a packet with a UID: NEW by the
++    shard hint, anything else by its own status."""
++    if this is None:
++        return None
++    if this["enrolment_type"] == NEW:
++        return hint_rejected
++    return this["enrolment_status"] == REJECTED
++
++
++def _in_abis(packet: dict) -> bool:
++    return str(packet["available_in_abis"] or "").strip() == "1"
++
++
++def _fold(code) -> str:
++    return str(code or "").strip().upper()
++
++
++def _same(stored, refid: str) -> bool:
++    return str(stored or "").strip().lower() == refid.lower()
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 5342f8d..89abd7a 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -126,15 +126,19 @@ ISOLATED_ENV_VARS = (
+     "PACKET_CLAIM_ENABLED",
+     "PACKET_CLAIM_TTL_SECONDS",
+     # Agent tools: the switches of the databases the shipped toolsets read
+-    # (agent_tools/_database.py: the `process` key's and the `process_v1`
+-    # key's; any other key's AGENT_DB_<KEY>_ENABLED names a database no
+-    # shipped tool reads), the MCP tool servers the
++    # (agent_tools/_database.py: the `process`, `process_v1`,
++    # `index_master`, `uid_v2` and `reject_master` keys'; any other key's
++    # AGENT_DB_<KEY>_ENABLED names a database no shipped tool reads), the MCP
++    # tool servers the
+     # agents use (and whether the API runs its own), and the per-role
+     # selections. Each decides which tools a built agent is offered, and so
+     # what its system prompt says; AGENT_MCP_SERVE also decides whether a
+     # tool server process is started at all.
+     "PROCESS_DB_ENABLED",
+     "AGENT_DB_PROCESS_V1_ENABLED",
++    "AGENT_DB_INDEX_MASTER_ENABLED",
++    "AGENT_DB_UID_V2_ENABLED",
++    "AGENT_DB_REJECT_MASTER_ENABLED",
+     "AGENT_MCP_SERVE",
+     "AGENT_MCP_SERVERS",
+     "AGENT_MCP_HOST",
+diff --git a/tests/test_master_data_tools.py b/tests/test_master_data_tools.py
+new file mode 100644
+index 0000000..c3b566a
+--- /dev/null
++++ b/tests/test_master_data_tools.py
+@@ -0,0 +1,615 @@
++"""
++The enu-biometric master data tools (src/tools/agent_tools/enu_biometric/:
++ref_index.py, uid_master.py, uid_origin_tracker.py, eid_reject_master.py and
++the _index_master_db.py and _uid_v2_db.py they share), which read the
++sharded master databases through three keys of the shared read-only layer.
++
++Run against SQLite in memory with every column of the four tables' DDL, one
++engine per database, so a statement naming a column that does not exist
++fails, and a lookup that reads two databases is seen to read both. The shard
++schemas are attached databases of the same names, so a statement naming the
++wrong shard finds no table. The layer's own guarantees are tested in
++test_process_db_tools.py.
++"""
++import json
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++from sqlalchemy import create_engine, text
++from sqlalchemy.pool import StaticPool
++
++from src.tools import agent_tools, mcp_client
++from src.tools.agent_tools.enu_biometric import (
++    _index_master_db,
++    _process_db,
++    _process_v1_db,
++    _uid_v2_db,
++    eid_reject_master,
++    uid_master,
++)
++from src.utils.resilience import process_db_breaker
++
++REFID = "3f2b9c1e-0d4a-4a8e-9b1f-6c7d8e9f0a1b"
++CANDIDATE = "c0ffee00-1111-2222-3333-444455556666"
++SECOND = "5eed0000-aaaa-bbbb-cccc-ddddeeeeffff"
++THIRD = "0ddba11e-1234-4321-abcd-0123456789ab"
++OTHER = "aaaaaaaa-0000-0000-0000-000000000000"
++APPLICANT_UID = "238145976502"
++CANDIDATE_UID = "467812345678"
++APPLICANT_EID = "1234567890123420260901100000"
++CANDIDATE_EID = "2222333344445520250101120000"
++
++BIO = "enu-biometric"
++INDEX = _index_master_db.INDEX_MASTER
++UID = _uid_v2_db.UID_V2
++REJECT = eid_reject_master.REJECT_MASTER
++
++TOOLSETS = {
++    "bio_get_refid_index": _index_master_db.INDEX_MASTER_DB,
++    "bio_get_uid_status": _uid_v2_db.UID_V2_DB,
++    "bio_get_enrolment_history": _uid_v2_db.UID_V2_DB,
++    "bio_get_reject_master_entry": eid_reject_master.REJECT_MASTER_DB,
++}
++TOOLS = set(TOOLSETS)
++
++#: The shard schemas the tests attach. SQLite attaches ten databases at most.
++UID_SCHEMAS = ("uidv2_0_23", "uidv2_0_46")
++REJECT_SCHEMAS = tuple(f"eid_reject_masterv2_0_{first}" for first in "3c50a")
++
++HEX = "0123456789abcdef"
++
++INDEX_DDL = """CREATE TABLE ref_index_{shard} (
++    ref_index_key INTEGER PRIMARY KEY, eid TEXT NOT NULL UNIQUE,
++    refid TEXT NOT NULL UNIQUE, uid TEXT, shard_hint TEXT NOT NULL,
++    created_by TEXT NOT NULL, creation_date TEXT NOT NULL,
++    last_updated_by TEXT NOT NULL, last_updated_date TEXT NOT NULL)"""
++
++UID_DDL = (
++    """CREATE TABLE {schema}.uid_master (
++        uid_master_key INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE,
++        uid_status_key INTEGER NOT NULL, res_name TEXT NOT NULL,
++        res_name_local TEXT, res_dob_day TEXT, res_dob_month TEXT,
++        res_dob_year TEXT, res_dob_type TEXT, res_gender TEXT NOT NULL,
++        res_guardian_name TEXT, res_guardian_name_local TEXT,
++        res_guardian_uid TEXT, res_guardian_eid TEXT,
++        res_guardian_reltn_type TEXT, res_introducer_uid TEXT,
++        res_isd_code TEXT, res_mobile_num TEXT, res_mobile_num_hash TEXT,
++        res_email_id TEXT, res_email_id_hash TEXT, bnk_shre_cnsnt TEXT,
++        info_shre_cnsnt TEXT, verification_type TEXT, Poi TEXT, Poa TEXT,
++        Pob TEXT, hof_proof TEXT, other_proof TEXT, res_lang_code TEXT,
++        biometric_flag TEXT, biometric_exception_ind INTEGER,
++        isNRI TEXT DEFAULT '0', res_dod TEXT, issue_date TEXT,
++        created_by TEXT NOT NULL, creation_date TEXT NOT NULL,
++        last_updated_by TEXT NOT NULL, last_updated_date TEXT NOT NULL,
++        integrity TEXT, udrn TEXT, isForeigner TEXT, nationality_code TEXT,
++        uid_expiry_date TEXT, mobile_num_owner_uid TEXT)""",
++    """CREATE TABLE {schema}.uid_origin_tracker (
++        tracker_key INTEGER PRIMARY KEY, uid TEXT NOT NULL,
++        refid TEXT NOT NULL UNIQUE, enr_pkt_uri TEXT NOT NULL,
++        eid TEXT NOT NULL UNIQUE, enr_date TEXT NOT NULL,
++        enr_num TEXT NOT NULL, enr_type TEXT NOT NULL, enr_mode TEXT NOT NULL,
++        enr_status TEXT NOT NULL, enr_status_date TEXT NOT NULL,
++        enr_process_shard_hint TEXT NOT NULL, fs_shard_hint TEXT,
++        available_in_abis TEXT NOT NULL DEFAULT '0', app_num TEXT,
++        registrar_code TEXT, ea_code TEXT, operator_id TEXT,
++        supervisor_id TEXT, upload_time TEXT NOT NULL, update_ind INTEGER,
++        reject_ind INTEGER, auth_extraction_status TEXT,
++        auth_extraction_status_date TEXT, IsChild TEXT NOT NULL,
++        linkedEnrolment_eid TEXT, bestPhotoCbeffMatchIdx INTEGER,
++        bestLeftSlabCbeffMatchIdx INTEGER, bestRightSlabCbeffMatchIdx INTEGER,
++        bestThumbsSlabCbeffMatchIdx INTEGER, bestLeftIrisCbeffMatchIdx INTEGER,
++        bestRightIrisCbeffMatchIdx INTEGER, packet_version TEXT,
++        source TEXT NOT NULL DEFAULT 'ECMP', source_request_id TEXT,
++        source_client_id TEXT, source_client_machine_id TEXT,
++        source_client_version TEXT, created_by TEXT NOT NULL,
++        creation_date TEXT NOT NULL, last_updated_by TEXT NOT NULL,
++        last_updated_date TEXT NOT NULL, integrity TEXT,
++        exception_update_bit TEXT, awb_number TEXT, dispatch_date TEXT,
++        error_ind INTEGER)""",
++)
++
++REJECT_DDL = """CREATE TABLE {schema}.eid_reject_master (
++    eid_reject_key INTEGER PRIMARY KEY, eid TEXT NOT NULL UNIQUE,
++    refid TEXT NOT NULL UNIQUE, eid_status_key INTEGER, res_name TEXT,
++    res_name_local TEXT, res_dob_day TEXT, res_dob_month TEXT,
++    res_dob_year TEXT, res_dob_type TEXT, res_gender TEXT,
++    res_guardian_name TEXT, res_guardian_name_local TEXT,
++    res_guardian_uid TEXT, res_guardian_eid TEXT,
++    res_guardian_reltn_type TEXT, res_introducer_uid TEXT,
++    res_isd_code TEXT, res_mobile_num TEXT, res_mobile_num_hash TEXT,
++    res_email_id TEXT, res_email_id_hash TEXT, bnk_shre_cnsnt TEXT,
++    info_shre_cnsnt TEXT, verification_type TEXT, Poi TEXT, Poa TEXT,
++    Pob TEXT, hof_proof TEXT, other_proof TEXT, res_lang_code TEXT,
++    biometric_flag TEXT, biometric_exception INTEGER, isNRI TEXT,
++    res_dod TEXT, reject_date TEXT, created_by TEXT NOT NULL,
++    creation_date TEXT NOT NULL, last_updated_by TEXT NOT NULL,
++    last_updated_date TEXT NOT NULL, integrity TEXT, isForeigner TEXT,
++    nationality_code TEXT, uid_expiry_date TEXT, mobile_num_owner_uid TEXT)"""
++
++#: The resident's details the tables hold, none of which may come back.
++NAME = "Asha Devi"
++MOBILE = "9876543210"
++EMAIL = "asha@example.com"
++OPERATOR = "operator.priya"
++
++
++def _engine(attached=(), statements=()):
++    engine = create_engine("sqlite://", poolclass=StaticPool,
++                           connect_args={"check_same_thread": False})
++    with engine.connect() as conn:
++        for schema in attached:
++            conn.exec_driver_sql(f"ATTACH DATABASE ':memory:' AS {schema}")
++        for statement in statements:
++            conn.execute(text(statement))
++        conn.commit()
++    return engine
++
++
++@pytest.fixture
++def dbs(monkeypatch):
++    engines = SimpleNamespace(
++        index=_engine(statements=[INDEX_DDL.format(shard=first + second)
++                                  for first in HEX for second in HEX]),
++        uid=_engine(UID_SCHEMAS, [ddl.format(schema=schema)
++                                  for schema in UID_SCHEMAS for ddl in UID_DDL]),
++        reject=_engine(REJECT_SCHEMAS, [REJECT_DDL.format(schema=schema)
++                                        for schema in REJECT_SCHEMAS]))
++    for database, engine in ((INDEX, engines.index), (UID, engines.uid),
++                             (REJECT, engines.reject)):
++        monkeypatch.setattr(database, "get_engine", lambda engine=engine: engine)
++        monkeypatch.setenv(database.setting("ENABLED"), "true")
++        for name in ("MAX_ROWS", "MAX_OUTPUT_CHARS"):
++            monkeypatch.delenv(database.setting(name), raising=False)
++        database.breaker.close()
++    yield engines
++    for database in (INDEX, UID, REJECT):
++        database.breaker.close()
++
++
++def call(name, **arguments):
++    """Invoke a registered tool as an agent would; parse JSON results."""
++    output = raw(name, **arguments)
++    try:
++        return json.loads(output)
++    except ValueError:
++        return output
++
++
++def raw(name, **arguments):
++    return agent_tools.get_tool(name).invoke(arguments)
++
++
++def index(engine, refid, uid, *, hint="E1", eid=APPLICANT_EID):
++    with engine.begin() as conn:
++        conn.execute(text(f"""
++            INSERT INTO ref_index_{refid[:2]} (eid, refid, uid, shard_hint,
++                created_by, creation_date, last_updated_by, last_updated_date)
++            VALUES (:eid, :refid, :uid, :hint, 'ENU_ENROLMENT',
++                '2026-08-30 09:00:00', 'ENU_REJECT_INTERCEPTOR',
++                '2026-09-01 11:00:00')"""),
++            {"eid": eid, "refid": refid, "uid": uid, "hint": hint})
++
++
++def master(engine, uid, status, *, updated="2026-08-01 08:00:00"):
++    with engine.begin() as conn:
++        conn.execute(text(f"""
++            INSERT INTO uidv2_0_{uid[:2]}.uid_master (uid, uid_status_key,
++                res_name, res_gender, res_mobile_num, res_email_id,
++                res_dob_year, issue_date, created_by, creation_date,
++                last_updated_by, last_updated_date)
++            VALUES (:uid, :status, :name, 'F', :mobile, :email, '1990',
++                '2015-03-01 00:00:00', 'ENU', '2015-03-01 00:00:00', 'CSD',
++                :updated)"""),
++            {"uid": uid, "status": status, "name": NAME, "mobile": MOBILE,
++             "email": EMAIL, "updated": updated})
++
++
++_eids = iter(range(10_000))
++
++
++def origin(engine, uid, refid, enr_type, enr_status, *, abis="1",
++           at="2020-01-01 10:00:00", updated=None):
++    with engine.begin() as conn:
++        conn.execute(text(f"""
++            INSERT INTO uidv2_0_{uid[:2]}.uid_origin_tracker (uid, refid,
++                enr_pkt_uri, eid, enr_date, enr_num, enr_type, enr_mode,
++                enr_status, enr_status_date, enr_process_shard_hint,
++                available_in_abis, operator_id, upload_time, IsChild, source,
++                created_by, creation_date, last_updated_by, last_updated_date)
++            VALUES (:uid, :refid, '/packets/p.zip', :eid, :at, '12345', :type,
++                'OFFLINE', :status, :at, 'S1', :abis, :operator, :at, 'N',
++                'ECMP', 'ENU', :at, 'ENU', :updated)"""),
++            {"uid": uid, "refid": refid, "eid": f"{next(_eids):028d}", "at": at,
++             "type": enr_type, "status": enr_status, "abis": abis,
++             "operator": OPERATOR, "updated": updated or at})
++
++
++def rejection(engine, refid, *, shard=None, eid=CANDIDATE_EID):
++    schema = f"eid_reject_masterv2_0_{shard or refid[0]}"
++    with engine.begin() as conn:
++        conn.execute(text(f"""
++            INSERT INTO {schema}.eid_reject_master (eid, refid, eid_status_key,
++                res_name, res_mobile_num, res_email_id, reject_date,
++                created_by, creation_date, last_updated_by, last_updated_date)
++            VALUES (:eid, :refid, 5, :name, :mobile, :email,
++                '2026-09-01 10:30:00', 'REJECT_INTERCEPTOR',
++                '2026-09-01 10:30:01', 'REJECT_INTERCEPTOR',
++                '2026-09-01 10:30:01')"""),
++            {"eid": eid, "refid": refid, "name": NAME, "mobile": MOBILE,
++             "email": EMAIL})
++
++
++def broken():
++    engine = MagicMock()
++    engine.connect.side_effect = RuntimeError("down")
++    return engine
++
++
++# ======================================================================
++# The databases and the toolsets
++# ======================================================================
++
++def test_each_family_is_a_database_of_its_own():
++    assert (INDEX.default_name, INDEX.default_port, INDEX.schema_sharded) == (
++        "index_master", 6446, False)
++    for database in (UID, REJECT):
++        assert (database.default_name, database.default_port, database.schema_sharded) == (
++            None, 6446, True)
++    assert [database.setting("HOST") for database in (INDEX, UID, REJECT)] == [
++        "AGENT_DB_INDEX_MASTER_HOST", "AGENT_DB_UID_V2_HOST", "AGENT_DB_REJECT_MASTER_HOST"]
++    breakers = [database.breaker for database in (INDEX, UID, REJECT, _process_db.PROCESS,
++                                                  _process_v1_db.PROCESS_V1)]
++    assert len({id(breaker) for breaker in breakers}) == 5
++    assert UID.breaker_name == "agent_db_uid_v2_breaker"
++
++
++def test_the_tools_are_for_the_biometric_investigator_only():
++    entries = {entry.tool.name: entry for entry in agent_tools.entries()}
++    for name, toolset in TOOLSETS.items():
++        assert entries[name].toolset is toolset
++        assert toolset.agents == ("investigator",)
++        assert toolset.services == (BIO,)
++        assert toolset.read_only is True
++
++
++def test_each_toolset_is_served_on_its_own_switch(monkeypatch):
++    def served(*on):
++        for database in (INDEX, UID, REJECT):
++            monkeypatch.setenv(database.setting("ENABLED"),
++                               "true" if database in on else "false")
++        return {entry.tool.name for entry in agent_tools.enabled_entries()} & TOOLS
++
++    assert served() == set()
++    assert served(INDEX) == {"bio_get_refid_index"}
++    # The UID tools resolve every refId on the index, so they need it on too.
++    assert served(UID) == set()
++    assert served(INDEX, UID) == {"bio_get_refid_index", "bio_get_uid_status",
++                                  "bio_get_enrolment_history"}
++    assert served(REJECT) == {"bio_get_reject_master_entry"}
++
++
++def test_the_biometric_investigator_gets_them_over_mcp(dbs, tool_server):
++    tool_server()
++
++    tools = {tool.name: tool for tool in mcp_client.tools_for("investigator", BIO)}
++    assert set(tools) == TOOLS
++    assert mcp_client.tools_for("investigator", "_default") == []
++    assert mcp_client.tools_for("reviewer", BIO) == []
++    section = mcp_client.prompt_section("investigator", BIO)
++    for toolset in ("index_master_db", "uid_v2_db", "reject_master_db"):
++        assert f"#### {toolset}" in section
++    result = json.loads(tools["bio_get_refid_index"].invoke({"refid": REFID}))
++    assert result == {"refid": REFID, "found": False}
++
++
++# ======================================================================
++# ref_index_<ij> (index_master)
++# ======================================================================
++
++def test_the_index_entry_says_whether_there_is_a_uid_and_never_shows_it(dbs):
++    index(dbs.index, REFID, APPLICANT_UID)
++    index(dbs.index, CANDIDATE, None, hint="R1", eid=CANDIDATE_EID)
++
++    output = raw("bio_get_refid_index", refid=REFID)
++    applicant = json.loads(output)
++    candidate = call("bio_get_refid_index", refid=CANDIDATE)
++
++    assert applicant == {
++        "refid": REFID, "found": True, "eid": APPLICANT_EID, "uid_assigned": True,
++        "shard_hint": "E1", "shard_hint_rejected": False,
++        "created_by": "ENU_ENROLMENT", "creation_date": "2026-08-30 09:00:00",
++        "last_updated_by": "ENU_REJECT_INTERCEPTOR",
++        "last_updated_date": "2026-09-01 11:00:00"}
++    assert APPLICANT_UID not in output
++    assert (candidate["uid_assigned"], candidate["shard_hint_rejected"]) == (False, True)
++
++
++def test_an_empty_shard_hint_is_neither_rejected_nor_not(dbs):
++    index(dbs.index, REFID, APPLICANT_UID, hint="")
++    assert call("bio_get_refid_index", refid=REFID)["shard_hint_rejected"] is None
++
++
++def test_a_refid_is_read_from_the_table_its_first_two_characters_name(dbs):
++    index(dbs.index, REFID, APPLICANT_UID)
++    # The same refId in another table, which the service would never read.
++    with dbs.index.begin() as conn:
++        conn.execute(text("""
++            INSERT INTO ref_index_00 (eid, refid, uid, shard_hint, created_by,
++                creation_date, last_updated_by, last_updated_date)
++            VALUES ('9', :refid, NULL, 'R1', 'x', 'x', 'x', 'x')"""), {"refid": REFID})
++
++    assert call("bio_get_refid_index", refid=REFID)["eid"] == APPLICANT_EID
++    assert call("bio_get_refid_index", refid=OTHER) == {"refid": OTHER, "found": False}
++
++
++@pytest.mark.parametrize("name", ["bio_get_refid_index", "bio_get_uid_status",
++                                  "bio_get_enrolment_history"])
++def test_a_refid_no_index_table_can_hold_is_refused(dbs, name):
++    result = call(name, refid="zz2b9c1e-0d4a-4a8e-9b1f-6c7d8e9f0a1b")
++    assert result.startswith("Invalid argument") and "ref_index" in result
++
++
++# ======================================================================
++# uid_master
++# ======================================================================
++
++def test_uid_status_is_read_through_the_index_and_judged_by_the_service_sets(dbs):
++    index(dbs.index, REFID, APPLICANT_UID)
++    index(dbs.index, CANDIDATE, CANDIDATE_UID, eid=CANDIDATE_EID)
++    master(dbs.uid, APPLICANT_UID, 4)
++    master(dbs.uid, CANDIDATE_UID, 8, updated="2026-09-02 12:00:00")
++
++    output = raw("bio_get_uid_status", refid=REFID)
++    applicant = json.loads(output)
++    candidate = call("bio_get_uid_status", refid=CANDIDATE)
++
++    assert applicant == {
++        "refid": REFID, "in_index": True, "eid": APPLICANT_EID, "uid_assigned": True,
++        "found": True, "uid_status_key": 4, "filtered_by_uid_status": True,
++        "csd_suspended": False, "issue_date": "2015-03-01 00:00:00",
++        "last_updated_by": "CSD", "last_updated_date": "2026-08-01 08:00:00"}
++    assert (candidate["filtered_by_uid_status"], candidate["csd_suspended"]) == (False, True)
++    for secret in (APPLICANT_UID, NAME, MOBILE, EMAIL):
++        assert secret not in output
++
++
++def test_a_status_in_both_sets_is_never_filtered(dbs, monkeypatch):
++    monkeypatch.setattr(uid_master, "IGNORED_STATUSES", frozenset({4}))
++    index(dbs.index, REFID, APPLICANT_UID)
++    master(dbs.uid, APPLICANT_UID, 4)
++    assert call("bio_get_uid_status", refid=REFID)["filtered_by_uid_status"] is False
++
++
++def test_no_uid_yet_reads_nothing_from_the_uid_database(dbs, monkeypatch):
++    index(dbs.index, CANDIDATE, None, hint="R1", eid=CANDIDATE_EID)
++    monkeypatch.setattr(UID, "get_engine", broken)
++
++    assert call("bio_get_uid_status", refid=CANDIDATE) == {
++        "refid": CANDIDATE, "in_index": True, "eid": CANDIDATE_EID,
++        "uid_assigned": False, "found": False}
++    assert UID.breaker.fail_counter == 0
++
++
++def test_a_refid_the_index_lacks_and_a_uid_with_no_master_row(dbs):
++    index(dbs.index, REFID, APPLICANT_UID)
++
++    assert call("bio_get_uid_status", refid=OTHER) == {
++        "refid": OTHER, "in_index": False, "found": False}
++    result = call("bio_get_uid_status", refid=REFID)
++    assert (result["uid_assigned"], result["found"]) == (True, False)
++
++
++@pytest.mark.parametrize("uid", ["12345", "٢٣٨١٤٥٩٧٦٥٠٢"])
++def test_a_uid_no_shard_can_be_worked_out_for(dbs, uid):
++    index(dbs.index, REFID, uid)
++    result = call("bio_get_uid_status", refid=REFID)
++    assert result["uid_not_twelve_digits"] is True and result["found"] is False
++
++
++# ======================================================================
++# uid_origin_tracker
++# ======================================================================
++
++NEW_PACKET = "11111111-0000-0000-0000-000000000001"
++CORRECTION_PACKET = "22222222-0000-0000-0000-000000000002"
++UPDATE_PACKET = "33333333-0000-0000-0000-000000000003"
++REJECTED_PACKET = "44444444-0000-0000-0000-000000000004"
++
++
++def test_history_finds_the_master_the_gallery_and_the_oldest_bio_update(dbs):
++    index(dbs.index, CANDIDATE, CANDIDATE_UID, eid=CANDIDATE_EID)
++    origin(dbs.uid, CANDIDATE_UID, NEW_PACKET, "N", "C", at="2015-03-01 10:00:00")
++    origin(dbs.uid, CANDIDATE_UID, CORRECTION_PACKET, "C", "C", at="2017-05-01 10:00:00")
++    origin(dbs.uid, CANDIDATE_UID, UPDATE_PACKET, "B", "C", at="2020-01-01 10:00:00")
++    origin(dbs.uid, CANDIDATE_UID, REJECTED_PACKET, "U", "R", abis="0",
++           at="2022-01-01 10:00:00")
++    origin(dbs.uid, CANDIDATE_UID, CANDIDATE, "B", "C", at="2026-09-01 09:00:00")
++    # Another resident's packet in the same shard.
++    origin(dbs.uid, "469999999999", OTHER, "N", "C")
++
++    output = raw("bio_get_enrolment_history", refid=CANDIDATE)
++    result = json.loads(output)
++
++    assert (result["in_index"], result["uid_assigned"], result["found"]) == (True, True, True)
++    assert [packet["refid"] for packet in result["packets"]] == [
++        NEW_PACKET, CORRECTION_PACKET, UPDATE_PACKET, REJECTED_PACKET, CANDIDATE]
++    assert result["master_packets"] == [{"refid": NEW_PACKET, "eid": result["packets"][0]["eid"],
++                                         "creation_date": "2015-03-01 10:00:00"}]
++    assert result["abis_gallery"] == [NEW_PACKET, UPDATE_PACKET, CANDIDATE]
++    assert result["oldest_bio_update"] == {"refid": NEW_PACKET,
++                                           "last_updated_date": "2015-03-01 10:00:00"}
++    assert result["this_packet"]["refid"] == CANDIDATE
++    assert result["rejected"] is False
++    first, second = result["packets"][:2]
++    assert (first["enr_type"], first["enrolment_type"], first["enrolment_status"]) == (
++        "N", "NEW", "COMPLETED")
++    assert second["enrolment_type"] == "CORRECTION"
++    assert result["packets"][3]["enrolment_status"] == "REJECTED"
++    assert result["packets"][2]["enrolment_type"] is None
++    for secret in (CANDIDATE_UID, OPERATOR, "/packets/p.zip"):
++        assert secret not in output
++
++
++def test_the_oldest_bio_update_is_by_last_update(dbs):
++    later_new = "55555555-0000-0000-0000-000000000005"
++    index(dbs.index, CANDIDATE, CANDIDATE_UID)
++    origin(dbs.uid, CANDIDATE_UID, NEW_PACKET, "N", "C", at="2015-03-01 10:00:00",
++           updated="2024-01-01 00:00:00")
++    origin(dbs.uid, CANDIDATE_UID, later_new, "N", "C", at="2016-03-01 10:00:00",
++           updated="2016-03-02 00:00:00")
++    origin(dbs.uid, CANDIDATE_UID, CANDIDATE, "N", "C", abis="0", at="2010-01-01 00:00:00")
++
++    result = call("bio_get_enrolment_history", refid=CANDIDATE)
++
++    assert [master["refid"] for master in result["master_packets"]] == [
++        NEW_PACKET, later_new, CANDIDATE]
++    assert result["oldest_bio_update"]["refid"] == later_new
++
++
++def test_a_new_enrolment_is_judged_by_its_shard_hint(dbs):
++    index(dbs.index, CANDIDATE, CANDIDATE_UID, hint="R2")
++    origin(dbs.uid, CANDIDATE_UID, CANDIDATE, "N", "C")
++
++    result = call("bio_get_enrolment_history", refid=CANDIDATE)
++
++    assert (result["shard_hint_rejected"], result["rejected"]) == (True, True)
++
++
++@pytest.mark.parametrize("status, rejected", [("R", True), ("REJECTED", True),
++                                              ("C", False), ("P", False)])
++def test_any_other_enrolment_is_judged_by_its_own_status(dbs, status, rejected):
++    # A hint of 'R' does not decide for an update.
++    index(dbs.index, CANDIDATE, CANDIDATE_UID, hint="R2")
++    origin(dbs.uid, CANDIDATE_UID, NEW_PACKET, "N", "C")
++    origin(dbs.uid, CANDIDATE_UID, CANDIDATE, "U", status)
++
++    assert call("bio_get_enrolment_history", refid=CANDIDATE)["rejected"] is rejected
++
++
++def test_no_row_for_the_packet_cannot_be_judged(dbs):
++    index(dbs.index, CANDIDATE, CANDIDATE_UID)
++    origin(dbs.uid, CANDIDATE_UID, NEW_PACKET, "N", "C")
++
++    result = call("bio_get_enrolment_history", refid=CANDIDATE)
++
++    assert result["found"] is True
++    assert result["this_packet"] is None and result["rejected"] is None
++
++
++def test_no_uid_is_judged_by_the_shard_hint_alone(dbs, monkeypatch):
++    index(dbs.index, CANDIDATE, None, hint="R1", eid=CANDIDATE_EID)
++    monkeypatch.setattr(UID, "get_engine", broken)
++
++    assert call("bio_get_enrolment_history", refid=CANDIDATE) == {
++        "refid": CANDIDATE, "in_index": True, "eid": CANDIDATE_EID,
++        "uid_assigned": False, "shard_hint_rejected": True, "found": False,
++        "rejected": True}
++
++
++def test_a_uid_with_no_history(dbs):
++    index(dbs.index, CANDIDATE, CANDIDATE_UID)
++
++    result = call("bio_get_enrolment_history", refid=CANDIDATE)
++
++    assert (result["found"], result["packet_count"], result["rejected"]) == (False, 0, None)
++    assert (result["master_packets"], result["abis_gallery"], result["oldest_bio_update"]) == (
++        [], [], None)
++
++
++def test_a_capped_history_still_judges_this_packet(dbs, monkeypatch):
++    monkeypatch.setenv(UID.setting("MAX_ROWS"), "2")
++    index(dbs.index, CANDIDATE, CANDIDATE_UID)
++    for number, refid in enumerate((NEW_PACKET, CORRECTION_PACKET, UPDATE_PACKET)):
++        origin(dbs.uid, CANDIDATE_UID, refid, "N" if number == 0 else "B", "C")
++    origin(dbs.uid, CANDIDATE_UID, CANDIDATE, "U", "R")
++
++    result = call("bio_get_enrolment_history", refid=CANDIDATE)
++
++    assert result["truncated"] is True
++    assert [packet["refid"] for packet in result["packets"]] == [NEW_PACKET, CORRECTION_PACKET]
++    assert result["this_packet"]["refid"] == CANDIDATE and result["rejected"] is True
++
++
++# ======================================================================
++# eid_reject_master
++# ======================================================================
++
++def test_a_rejection_record_is_found_in_the_refids_shard(dbs):
++    rejection(dbs.reject, CANDIDATE)
++
++    output = raw("bio_get_reject_master_entry", refid=CANDIDATE)
++
++    assert json.loads(output) == {
++        "refid": CANDIDATE, "found": True, "eid": CANDIDATE_EID, "eid_status_key": 5,
++        "reject_date": "2026-09-01 10:30:00", "created_by": "REJECT_INTERCEPTOR",
++        "creation_date": "2026-09-01 10:30:01", "last_updated_by": "REJECT_INTERCEPTOR",
++        "last_updated_date": "2026-09-01 10:30:01"}
++    for secret in (NAME, MOBILE, EMAIL):
++        assert secret not in output
++
++
++def test_a_record_in_another_shard_is_not_the_refids(dbs):
++    rejection(dbs.reject, REFID, shard="c")
++    assert call("bio_get_reject_master_entry", refid=REFID) == {"refid": REFID,
++                                                               "found": False}
++
++
++def test_a_refid_no_reject_shard_can_hold_is_refused(dbs):
++    result = call("bio_get_reject_master_entry", refid="zz2b9c1e")
++    assert result.startswith("Invalid argument") and "reject-master" in result
++
++
++# ======================================================================
++# Failures never read like an empty result
++# ======================================================================
++
++@pytest.mark.parametrize("name, database", [
++    ("bio_get_refid_index", INDEX), ("bio_get_uid_status", INDEX),
++    ("bio_get_uid_status", UID), ("bio_get_enrolment_history", INDEX),
++    ("bio_get_enrolment_history", UID), ("bio_get_reject_master_entry", REJECT)])
++def test_switched_off_is_an_evidence_gap(dbs, monkeypatch, name, database):
++    monkeypatch.setenv(database.setting("ENABLED"), "false")
++    result = call(name, refid=REFID)
++    assert isinstance(result, str)
++    assert database.setting("ENABLED") in result and "evidence gap" in result
++
++
++@pytest.mark.parametrize("name", sorted(TOOLS))
++@pytest.mark.parametrize("refid", ["", "   ", "x" * 37])
++def test_an_unusable_refid_is_refused_before_any_query(dbs, name, refid):
++    result = call(name, refid=refid)
++    assert isinstance(result, str) and result.startswith("Invalid argument")
++
++
++@pytest.mark.parametrize("name", ["bio_get_uid_status", "bio_get_enrolment_history"])
++def test_a_failing_index_is_reported_as_the_index_masters(dbs, monkeypatch, name):
++    monkeypatch.setattr(INDEX, "get_engine", broken)
++
++    result = call(name, refid=REFID)
++
++    assert result.startswith("The index master DB lookup failed (RuntimeError)")
++    assert "evidence gap" in result
++    assert INDEX.breaker.fail_counter == 1 and UID.breaker.fail_counter == 0
++
++
++@pytest.mark.parametrize("name", ["bio_get_uid_status", "bio_get_enrolment_history"])
++def test_a_failing_uid_database_is_reported_as_its_own(dbs, monkeypatch, name):
++    index(dbs.index, REFID, APPLICANT_UID)
++    monkeypatch.setattr(UID, "get_engine", broken)
++    process_db_breaker.close()
++
++    result = call(name, refid=REFID)
++
++    assert result.startswith("The UID DB lookup failed (RuntimeError)")
++    assert UID.breaker.fail_counter == 1 and INDEX.breaker.fail_counter == 0
++    assert process_db_breaker.current_state == "closed"
++
++
++def test_a_failing_reject_master_is_an_evidence_gap_of_its_own(dbs, monkeypatch):
++    monkeypatch.setattr(REJECT, "get_engine", broken)
++
++    result = call("bio_get_reject_master_entry", refid=REFID)
++
++    assert result.startswith("The reject master DB lookup failed (RuntimeError)")
++    assert INDEX.breaker.fail_counter == 0
+diff --git a/tests/test_process_db_tools.py b/tests/test_process_db_tools.py
+index f0b90c3..f36e6ec 100644
+--- a/tests/test_process_db_tools.py
++++ b/tests/test_process_db_tools.py
+@@ -606,6 +606,37 @@ def test_one_database_is_shared_and_cannot_be_declared_two_ways(other_database):
+         _database.declare("Bad-Key", label="x")
+ 
+ 
++def test_a_schema_sharded_database_selects_no_schema(monkeypatch):
++    sharded = _database.declare("probe_sharded", label="probe sharded DB",
++                                schema_sharded=True)
++    for name, value in (("HOST", "db.internal"), ("USERNAME", "reader"),
++                        ("PASSWORD", os.urandom(4).hex()), ("NAME", "ignored")):
++        monkeypatch.setenv(sharded.setting(name), value)
++    try:
++        # Each statement names its shard schema, so the connection names none.
++        assert sharded.get_engine().url.database is None
++        with pytest.raises(ValueError, match="declared twice"):
++            _database.declare("probe_sharded", label="probe sharded DB")
++    finally:
++        sharded.reset_engine()
++        _database._databases.pop("probe_sharded", None)
++    with pytest.raises(ValueError, match="no default schema"):
++        _database.declare("probe_named", label="x", default_name="a", schema_sharded=True)
++
++
++@pytest.mark.parametrize("name", ["uidv2_0_46", "ref_index_9d", "eid_reject_masterv2_0_f"])
++def test_a_shard_name_is_backquoted(name):
++    assert _database.identifier(name) == f"`{name}`"
++
++
++@pytest.mark.parametrize("name", ["", "uidv2_0_4`6", "uidv2_0_46.uid_master", "Ref_Index_9D",
++                                  "ref_index_9d; DROP TABLE x", "uidv2_0_46\n", "uidv2_0_٤٦",
++                                  "x" * 65, None])
++def test_anything_but_a_plain_shard_name_is_refused(name):
++    with pytest.raises(ValueError, match="not a plain schema or table name"):
++        _database.identifier(name)
++
++
+ def test_one_databases_outage_opens_only_its_own_breaker(db, other_database, monkeypatch):
+     broken = MagicMock()
+     broken.connect.side_effect = RuntimeError("down")
