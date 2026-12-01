@@ -1,0 +1,297 @@
+Table name: uid_master  Schema name: uidv2_0_i where i can be 0 to 99 which are first 2 digits of uid
+		purpose: The master record for an Aadhaar number -- its status, and whether that status
+				means the holder's Aadhaar is cancelled or should be filtered.
+
+					Looked up by UID. Returns a UidMaster row carrying uidStatus (a code whose
+					meaning is defined externally). enu-biometric uses it for two things:
+					(1) copying uidStatus onto each CandidateHelperRecord so the rule engine
+					and CSD dispatch know whether a candidate's Aadhaar is active, suspended,
+					or cancelled; (2) filtering candidates and applicants whose uidStatus is in
+					the configured filter set (BIO.DEDUP.UID.STATUS.FILTER.CANDIDATES, default
+					3,4,5,6,7,11,30) unless the status is also in the ignore set
+					(BIO.DEDUP.UID.STATUS.FILTER.IGNORE, default empty). A status in both sets
+					is never filtered. CSD dispatch additionally checks uidStatus against a
+					hardcoded set of 12 suspended status codes {2,8,9,21,22,23,24,25,27,28,
+					29,32} when selecting the earliest suspended true-duplicate candidate.
+
+					The service returns a DBResponseStatus whose error code is the branch
+					signal: DB_SELECT_EXECUTION_SUCCESS returns the row, DB_NO_RECORDS_FOUND
+					returns null (callers treat null as "no master data" and may NPE), any
+					other code throws UID_MASTER_DATA_FETCH_ERROR. A success response whose
+					responseDetails is null will NPE in callers that dereference
+					uidMaster.getUidStatus() without a guard.
+
+					uid: the Aadhaar number (UID) to look up
+
+				CREATE TABLE `uid_master` (
+			  `uid_master_key` int unsigned NOT NULL AUTO_INCREMENT,
+			  `uid` varchar(12) NOT NULL,
+			  `uid_status_key` int NOT NULL,
+			  `res_name` varchar(224) NOT NULL,
+			  `res_name_local` varchar(400) DEFAULT NULL,
+			  `res_dob_day` varchar(64) DEFAULT NULL,
+			  `res_dob_month` varchar(64) DEFAULT NULL,
+			  `res_dob_year` varchar(64) DEFAULT NULL,
+			  `res_dob_type` varchar(64) DEFAULT NULL,
+			  `res_gender` varchar(64) NOT NULL,
+			  `res_guardian_name` varchar(224) DEFAULT NULL,
+			  `res_guardian_name_local` varchar(400) DEFAULT NULL,
+			  `res_guardian_uid` varchar(64) DEFAULT NULL,
+			  `res_guardian_eid` varchar(96) DEFAULT NULL,
+			  `res_guardian_reltn_type` varchar(64) DEFAULT NULL,
+			  `res_introducer_uid` varchar(64) DEFAULT NULL,
+			  `res_isd_code` varchar(6) DEFAULT NULL,
+			  `res_mobile_num` varchar(80) DEFAULT NULL,
+			  `res_mobile_num_hash` varchar(256) DEFAULT NULL,
+			  `res_email_id` varchar(400) DEFAULT NULL,
+			  `res_email_id_hash` varchar(256) DEFAULT NULL,
+			  `bnk_shre_cnsnt` varchar(1) DEFAULT NULL,
+			  `info_shre_cnsnt` varchar(1) DEFAULT NULL,
+			  `verification_type` varchar(1) DEFAULT NULL,
+			  `Poi` varchar(200) DEFAULT NULL,
+			  `Poa` varchar(200) DEFAULT NULL,
+			  `Pob` varchar(200) DEFAULT NULL,
+			  `hof_proof` varchar(200) DEFAULT NULL,
+			  `other_proof` varchar(200) DEFAULT NULL,
+			  `res_lang_code` varchar(6) DEFAULT NULL,
+			  `biometric_flag` varchar(1) DEFAULT NULL,
+			  `biometric_exception_ind` bit(16) DEFAULT NULL,
+			  `isNRI` varchar(1) DEFAULT '0',
+			  `res_dod` datetime DEFAULT NULL,
+			  `issue_date` datetime DEFAULT NULL,
+			  `created_by` varchar(64) NOT NULL,
+			  `creation_date` datetime NOT NULL,
+			  `last_updated_by` varchar(64) NOT NULL,
+			  `last_updated_date` datetime NOT NULL,
+			  `integrity` varchar(224) DEFAULT NULL,
+			  `udrn` varchar(24) DEFAULT NULL,
+			  `isForeigner` varchar(1) DEFAULT NULL,
+			  `nationality_code` varchar(20) DEFAULT NULL,
+			  `uid_expiry_date` datetime DEFAULT NULL,
+			  `mobile_num_owner_uid` varchar(12) DEFAULT NULL,
+			  PRIMARY KEY (`uid_master_key`),
+			  UNIQUE KEY `UQ_uid_master_uid` (`uid`),
+			  KEY `FK1_uid_status_uidmaster` (`uid_status_key`),
+			  CONSTRAINT `FK1_uid_status_uidmaster` FOREIGN KEY (`uid_status_key`) REFERENCES `uid_status_code_master` (`uid_status_key`) ON DELETE RESTRICT ON UPDATE RESTRICT
+			) ENGINE=InnoDB AUTO_INCREMENT=21246466 DEFAULT CHARSET=utf8mb3
+
+
+
+Table name: uid_origin_tracker   Schema name: uidv2_0_i where i can be 0 to 99 
+			purpose: The enrolment history for a UID -- which packets exist for this resident,
+					what type each is (NEW, CORRECTION, etc.), whether each completed, and which
+					one is the master packet with biometrics in the ABIS gallery.
+
+						Three lookup overloads are used, each returning UidOriginTracker rows:
+						by UID alone (returns one or many, disambiguated by instanceof), by
+						UID + refId (returns one), and by UID + EnrolmentType (returns one or
+						many). Each row carries enrolmentType, enrolmentStatus, requestId (the
+						SID), refId, availableInAbis, and creationDate.
+
+						enu-biometric uses it for five things:
+						(1) Building the ABIS gallery for BIOUPDATE/VERIFY requests: fetches all
+						origin-tracker rows for the applicant UID, filters to COMPLETED +
+						non-CORRECTION + availableInAbis == "1", and uses the surviving refIds as
+						the gallery. If the filtered list is empty, the packet is marked for
+						rejection (master data missing).
+						(2) Finding the master packet: scans the rows for a NEW + COMPLETED entry,
+						which populates masterRefId, masterRefIdCreationDate, and masterEid on
+						CandidateHelperRecord. A null/empty masterRefId after the scan throws
+						UID_ORIGIN_TRACKER_DATA_FETCH_ERROR.
+						(3) Resolving the master packet EID/SID: for a refId whose index row has a
+						UID, fetches the NEW enrolment's requestId (SID) as the master packet
+						identifier; for a refId with no UID, returns the EID from the index row.
+						(4) CSD oldest-bio-update selection: fetches origin-tracker history for
+						each candidate to find the oldest completed enrolment with biometrics, to
+						exclude that candidate from suspension/cancellation. Throws
+						UID_ORIGIN_TRACKER_DATA_NOT_FOUND if any candidate has no origin-tracker
+						records.
+						(5) BI events: demographic data (age, gender, pinCode, district, state)
+						for analytics payloads.
+
+						DB_SELECT_EXECUTION_SUCCESS returns the row(s); DB_NO_RECORDS_FOUND throws
+						UID_ORIGIN_TRACKER_DATA_NOT_FOUND; DB_RETURNED_TOO_MANY_RESULTS returns the
+						list as-is (unchecked cast); any other code throws
+						UID_ORIGIN_TRACKER_DB_READ_EXCEPTION or UID_ORIGIN_TRACKER_DATA_FETCH_ERROR.
+
+						uid: the Aadhaar number to look up enrolment history for
+						refid: (optional) narrow to a specific packet
+						enrolmentType: (optional) narrow to a specific enrolment type (e.g. NEW)
+
+
+
+		CREATE TABLE `uid_origin_tracker` (
+		  `tracker_key` int unsigned NOT NULL AUTO_INCREMENT,
+		  `uid` varchar(12) NOT NULL,
+		  `refid` varchar(36) NOT NULL,
+		  `enr_pkt_uri` varchar(128) NOT NULL,
+		  `eid` varchar(40) NOT NULL,
+		  `enr_date` datetime NOT NULL,
+		  `enr_num` varchar(40) NOT NULL,
+		  `enr_type` varchar(1) NOT NULL,
+		  `enr_mode` varchar(12) NOT NULL,
+		  `enr_status` varchar(10) NOT NULL,
+		  `enr_status_date` datetime NOT NULL,
+		  `enr_process_shard_hint` varchar(10) NOT NULL,
+		  `fs_shard_hint` varchar(36) DEFAULT NULL,
+		  `available_in_abis` varchar(1) NOT NULL DEFAULT '0',
+		  `app_num` varchar(40) DEFAULT NULL,
+		  `registrar_code` varchar(20) DEFAULT NULL,
+		  `ea_code` varchar(20) DEFAULT NULL,
+		  `operator_id` varchar(40) DEFAULT NULL,
+		  `supervisor_id` varchar(40) DEFAULT NULL,
+		  `upload_time` datetime NOT NULL,
+		  `update_ind` bit(32) DEFAULT NULL,
+		  `reject_ind` bit(32) DEFAULT NULL,
+		  `auth_extraction_status` varchar(12) DEFAULT NULL,
+		  `auth_extraction_status_date` datetime DEFAULT NULL,
+		  `IsChild` varchar(10) NOT NULL,
+		  `linkedEnrolment_eid` varchar(36) DEFAULT NULL,
+		  `bestPhotoCbeffMatchIdx` smallint DEFAULT NULL,
+		  `bestLeftSlabCbeffMatchIdx` smallint DEFAULT NULL,
+		  `bestRightSlabCbeffMatchIdx` smallint DEFAULT NULL,
+		  `bestThumbsSlabCbeffMatchIdx` smallint DEFAULT NULL,
+		  `bestLeftIrisCbeffMatchIdx` smallint DEFAULT NULL,
+		  `bestRightIrisCbeffMatchIdx` smallint DEFAULT NULL,
+		  `packet_version` varchar(256) DEFAULT NULL,
+		  `source` varchar(40) NOT NULL DEFAULT 'ECMP',
+		  `source_request_id` varchar(36) DEFAULT NULL,
+		  `source_client_id` varchar(64) DEFAULT NULL,
+		  `source_client_machine_id` varchar(128) DEFAULT NULL,
+		  `source_client_version` varchar(64) DEFAULT NULL,
+		  `created_by` varchar(64) NOT NULL,
+		  `creation_date` datetime NOT NULL,
+		  `last_updated_by` varchar(64) NOT NULL,
+		  `last_updated_date` datetime NOT NULL,
+		  `integrity` varchar(224) DEFAULT NULL,
+		  `exception_update_bit` varchar(16) DEFAULT NULL,
+		  `awb_number` varchar(50) DEFAULT NULL,
+		  `dispatch_date` datetime DEFAULT NULL,
+		  `error_ind` bit(64) DEFAULT NULL,
+		  PRIMARY KEY (`tracker_key`),
+		  UNIQUE KEY `UQ_uid_origin_tracker_eid` (`eid`),
+		  UNIQUE KEY `UQ_uid_origin_tracker_refid` (`refid`),
+		  KEY `UQ_uid_origin_tracker_uid` (`uid`),
+		  KEY `ind_type` (`enr_type`),
+		  KEY `ind_date` (`enr_status_date`),
+		  CONSTRAINT `FK1_uid_origin_tracker_uidmaster` FOREIGN KEY (`uid`) REFERENCES `uid_master` (`uid`) ON DELETE RESTRICT ON UPDATE RESTRICT
+		) ENGINE=InnoDB AUTO_INCREMENT=44116865 DEFAULT CHARSET=utf8mb3
+
+
+
+Table name: ref_index_ij where ij are starting 2 characters of refid   Schema name : index_master
+				
+				purpose :The bridge between a packet refId and the resident it belongs to -- the UID,
+			the EID, and the shard hint that says whether the packet was rejected.
+
+				Looked up by refId. Returns a RefidIndexData row carrying the UID (if
+				Aadhaar has been generated), the EID (the enrolment ID), and a shardHint
+				string. enu-biometric uses it as the primary resolver: given a candidate's
+				refId, it gets the candidate's UID (for master-data lookups, for
+				same-parent checks, for CSD dispatch); given a refId with no UID yet, it
+				gets the EID directly (the "no Aadhaar yet" case). It also resolves both
+				applicant and candidate EIDs for mdd_demo_duplicate entries.
+
+				The shardHint carries an undocumented convention: a shardHint whose first
+				character is 'R' means the packet was rejected. This is checked by
+				charAt(0) == 'R' with no null guard -- a null shardHint will NPE. For
+				candidates whose origin-tracker enrolment type is NEW, the shard-hint 'R'
+				rule applies; for non-NEW enrolments, the origin-tracker enrolmentStatus
+				(REJECTED) is checked instead.
+
+				DB_SELECT_EXECUTION_SUCCESS returns the row; DB_NO_RECORDS_FOUND throws
+				INDEX_MASTER_DATA_NOT_FOUND; any other code throws
+				INDEX_MASTER_DB_READ_EXCEPTION. When resolving a UID from the index row,
+				a not-found is re-wrapped as the less specific INDEX_MASTER_DB_READ_EXCEPTION,
+				losing the original reason code.
+
+				refid: the packet reference ID to look up
+		
+		CREATE TABLE `ref_index_9d` (
+		  `ref_index_key` int NOT NULL AUTO_INCREMENT,
+		  `eid` varchar(36) NOT NULL,
+		  `refid` varchar(36) NOT NULL,
+		  `uid` varchar(12) DEFAULT NULL,
+		  `shard_hint` varchar(6) NOT NULL,
+		  `created_by` varchar(64) NOT NULL,
+		  `creation_date` datetime NOT NULL,
+		  `last_updated_by` varchar(64) NOT NULL,
+		  `last_updated_date` datetime NOT NULL,
+		  PRIMARY KEY (`ref_index_key`),
+		  UNIQUE KEY `UQ_ref_index_eid_9d` (`eid`),
+		  UNIQUE KEY `UQ_ref_index_reference_code_9d` (`refid`)
+		) ENGINE=InnoDB AUTO_INCREMENT=14080828 DEFAULT CHARSET=utf8mb3
+
+
+Table name: eid_reject_master    Schema name : eid_reject_masterv2_0_i where i is the first character of refid.
+			
+			purpose: Whether a refId has a reject-master entry -- a prior rejection record that
+				means the candidate or applicant should be filtered out as already rejected.
+
+					Looked up by refId. Returns true if a reject-master entry exists for the
+					refId (i.e. the DB returns DB_SELECT_EXECUTION_SUCCESS). Used inside
+					filterRejectedOrAadhaarCancelledCandidates and
+					filterRejectedOrAadhaarCancelledApplicants alongside the shard-hint 'R'
+					check and the UID-status filter: a candidate or applicant is removed from
+					the active set if they are rejected by any of these three checks.
+
+					This is the only service whose error-code comparison is case-insensitive
+					(equalsIgnoreCase instead of equals). Any DB code other than
+					DB_SELECT_EXECUTION_SUCCESS returns false -- including genuine DB errors,
+					which are silently treated as "no reject-master entry" rather than
+					throwing. A null response or null errorDetails causes an unchecked NPE.
+					So a false return does not guarantee the refId is clean; it may mean the
+					DB read failed.
+
+					refid: the reference ID to check for a prior rejection
+
+					CREATE TABLE `eid_reject_master` (
+		  `eid_reject_key` int unsigned NOT NULL AUTO_INCREMENT,
+		  `eid` varchar(40) NOT NULL,
+		  `refid` varchar(36) NOT NULL,
+		  `eid_status_key` int DEFAULT NULL,
+		  `res_name` varchar(224) DEFAULT NULL,
+		  `res_name_local` varchar(400) DEFAULT NULL,
+		  `res_dob_day` varchar(64) DEFAULT NULL,
+		  `res_dob_month` varchar(64) DEFAULT NULL,
+		  `res_dob_year` varchar(64) DEFAULT NULL,
+		  `res_dob_type` varchar(64) DEFAULT NULL,
+		  `res_gender` varchar(64) DEFAULT NULL,
+		  `res_guardian_name` varchar(224) DEFAULT NULL,
+		  `res_guardian_name_local` varchar(400) DEFAULT NULL,
+		  `res_guardian_uid` varchar(64) DEFAULT NULL,
+		  `res_guardian_eid` varchar(96) DEFAULT NULL,
+		  `res_guardian_reltn_type` varchar(64) DEFAULT NULL,
+		  `res_introducer_uid` varchar(64) DEFAULT NULL,
+		  `res_isd_code` varchar(6) DEFAULT NULL,
+		  `res_mobile_num` varchar(80) DEFAULT NULL,
+		  `res_mobile_num_hash` varchar(256) DEFAULT NULL,
+		  `res_email_id` varchar(400) DEFAULT NULL,
+		  `res_email_id_hash` varchar(256) DEFAULT NULL,
+		  `bnk_shre_cnsnt` varchar(1) DEFAULT NULL,
+		  `info_shre_cnsnt` varchar(1) DEFAULT NULL,
+		  `verification_type` varchar(1) DEFAULT NULL,
+		  `Poi` varchar(160) DEFAULT NULL,
+		  `Poa` varchar(160) DEFAULT NULL,
+		  `Pob` varchar(160) DEFAULT NULL,
+		  `hof_proof` varchar(160) DEFAULT NULL,
+		  `other_proof` varchar(160) DEFAULT NULL,
+		  `res_lang_code` varchar(6) DEFAULT NULL,
+		  `biometric_flag` varchar(1) DEFAULT NULL,
+		  `biometric_exception` bit(16) DEFAULT NULL,
+		  `isNRI` varchar(1) DEFAULT NULL,
+		  `res_dod` varchar(128) DEFAULT NULL,
+		  `reject_date` datetime DEFAULT NULL,
+		  `created_by` varchar(64) NOT NULL,
+		  `creation_date` datetime NOT NULL,
+		  `last_updated_by` varchar(64) NOT NULL,
+		  `last_updated_date` datetime NOT NULL,
+		  `integrity` varchar(224) DEFAULT NULL,
+		  `isForeigner` varchar(1) DEFAULT NULL,
+		  `nationality_code` varchar(20) DEFAULT NULL,
+		  `uid_expiry_date` datetime DEFAULT NULL,
+		  `mobile_num_owner_uid` varchar(12) DEFAULT NULL,
+		  PRIMARY KEY (`eid_reject_key`),
+		  UNIQUE KEY `UQ_eid_reject_master_eid` (`eid`),
+		  UNIQUE KEY `UQ_eid_reject_master_refid` (`refid`)
+		) ENGINE=InnoDB AUTO_INCREMENT=13687462 DEFAULT CHARSET=utf8mb3
