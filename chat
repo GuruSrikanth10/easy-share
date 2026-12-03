@@ -1,3 +1,29 @@
-1. Why do we need to redact any data retrieved from any table?, As the LLM is self hosted PII is safe. 
-2. Why do we need to cut at 4000 chars (candidate_match_analysis.py:137-150, 190-195)? 
-3. As the descriptions are long, will it affect the context size of the llm with all these tools enabled? 
+
+The comments are unchanged, and all 17 tools now list and run inside one process without a database. I'm noting the proposals in memory and then writing the short replies.
+
+Written for: your architect, as comment replies you can paste. The replies are in order from the top of the doc, and I changed nothing in it.
+
+**1. Title (read only for now)**
+> Agreed. Our agents only investigate, so every tool is a fixed read-only query. No change is needed now. Any future write will go through the owning service's API.
+
+**2. Toolset row (agent access outside the MCP server)**
+> Agreed. We put it on the toolset to keep adding a tool simple. We will move it to an explicit list of tools per agent and service, kept on the agent side.
+
+**3. `enu_biometric` (one service owns its databases)**
+> Agreed. We grouped tools by whose packets they help with, not by who owns the database. For example, ref_index reads index_master, which the ENU services share. We will record an owner for each database and get their approval for our reads. Who owns the shared ones?
+
+**4. How the tools are used (read-only database users)**
+> Agreed. We relied on read-only sessions and only recommended a read-only account. We will ask the DBAs for SELECT-only users limited to the tables we read, and keep the read-only sessions as a second check.
+
+**5. Child process (overkill)**
+> Agreed for now. We chose it so tools run as they would on a hosted MCP server, and a crash there can't take down the API. Since only our agents use them, we will run them inside the API process, still over MCP.
+
+**6. `bio_*` tools (no regex, naming convention)**
+> Partly agreed. Tools aren't assigned by regex: each toolset names its agents and services, and bio_ is only a naming rule. The doc wasn't clear on that. You are right that a new tool in an existing toolset reaches the agent automatically. The explicit list will stop that. We will also name database tools as database_table_question, for example index_master_ref_index_get_entry.
+
+**7. Step 3 (did not understand)**
+> Agreed, it isn't clear. We set up each database once, and all its tools share that setup. We will reword the step: "If a tool already reads this database, reuse its setup file. If not, create one with the database's name, its schema and how to read its data."
+
+**Before you post**
+- Replies 2 to 6 commit the team to work, and none of it has started. Cut anything you haven't agreed to.
+- Reply 5 assumes only our agents will use the tools. If other services will call them, replace its last sentence with: "Other services will need them, so we will deploy them as a separate service with authentication and an audit log."
