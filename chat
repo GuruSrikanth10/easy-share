@@ -24,6 +24,9 @@ Written for: your architect, as comment replies you can paste. The replies are i
 **7. Step 3 (did not understand)**
 > Agreed, it isn't clear. We set up each database once, and all its tools share that setup. We will reword the step: "If a tool already reads this database, reuse its setup file. If not, create one with the database's name, its schema and how to read its data."
 
+
+https://docs.google.com/document/d/1FXQ-mII2RUhIgJIlQnQ8BSFLUyuCsYCzQ-Bcmen8WZE/edit?usp=sharing
+
 **Before you post**
 - Replies 2 to 6 commit the team to work, and none of it has started. Cut anything you haven't agreed to.
 - Reply 5 assumes only our agents will use the tools. If other services will call them, replace its last sentence with: "Other services will need them, so we will deploy them as a separate service with authentication and an audit log."
