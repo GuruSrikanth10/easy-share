@@ -1,0 +1,3175 @@
+diff --git a/.env.example b/.env.example
+index d26734a..4a70c8e 100644
+--- a/.env.example
++++ b/.env.example
+@@ -38,7 +38,8 @@ DB_NAME=
+ # Every agent -- the deep agents in both lanes -- reaches its tools only
+ # through MCP servers. The tools in src/tools/agent_tools are served by the
+ # bundled server; a new tool is a new module there (in its service's
+-# subpackage, or common/), with no other change.
++# subpackage, or common/). No agent has it until a service pack lists it
++# (below).
+ #
+ # Whether the API runs the bundled server as a supervised child process:
+ # auto (default) runs it exactly when some bundled toolset is switched on
+@@ -71,22 +72,21 @@ AGENT_MCP_TIMEOUT_SECONDS=60
+ # servers are listed again (and the agent graphs rebuilt from it).
+ AGENT_MCP_RETRY_SECONDS=30
+ #
+-# Which role gets which tool: by default the roles each tool's listing names
+-# (what its toolset declared); a tool from a server that names none goes to no
+-# role until listed here. AGENT_TOOLS_<ROLE> replaces one role's selection: a
++# Which agent gets which tool is listed in the service packs, by exact name:
++# tools.<role> in src/service_packs/<service>/service.json (see the README
++# there). The servers have no say in it. Nothing needs setting here for that.
++#
++# AGENT_TOOLS_<ROLE> replaces one role's lists in this deployment: a
+ # comma-separated list of tool names, or `none`. Roles: INVESTIGATOR,
+ # REVIEWER, SYNTHESIS, LOG_FILTER, DLT_INVESTIGATOR, DLT_REVIEWER,
+ # DLT_SYNTHESIS. Example:
+ #   AGENT_TOOLS_INVESTIGATOR=bio_get_packet_stage_summary,bio_get_parking_status
++# For a packet's service it can narrow the pack's list, or hand the role a tool
++# the pack lists for another one, but not add a tool the pack does not list.
+ #
+-# For the rejection roles the selection is then scoped by the packet's service
+-# (MULTI_SERVICE_PLAN.md D7): a packet's agents get only the tools whose
+-# listing names its service or "*" (every service), plus what its service
+-# pack's tools.include adds, less its tools.exclude. AGENT_TOOLS_<ROLE> can
+-# narrow that, never widen it. An unresolved packet gets the "*" tools alone.
+-#
+-# Tools from a server that names no services reach no service's packets
+-# unless listed here, as tools for every service (comma-separated names):
++# Tools to put in every service's scope beside what its pack lists, for example
++# those of another team's server (comma-separated names). It gives no role a
++# tool by itself: AGENT_TOOLS_<ROLE> then names it.
+ AGENT_TOOLS_COMMON=
+ #
+ # The roles that get a docs server's tools: comma-separated role names
+@@ -114,9 +114,9 @@ AGENT_TOOL_EVIDENCE_MAX_CHARS=40000
+ # --------------------------
+ # Read-only lookups of a packet's rows in bio_stage_tracker,
+ # bio_helper_cache_store and bio_parking_queue_store, by refid, served over
+-# MCP to the rejection Investigator of enu-biometric packets only, as the
+-# bio_* tools (src/tools/agent_tools/enu_biometric/stage_tracker.py,
+-# parking_queue.py, helper_cache.py). The bundled tool server makes these
++# MCP as the bio_* tools (src/tools/agent_tools/enu_biometric/stage_tracker.py,
++# parking_queue.py, helper_cache.py), which enu-biometric's pack lists for its
++# rejection Investigator only. The bundled tool server makes these
+ # queries, so these settings must reach its process -- they do, as it is the
+ # API's child. A separate datasource from the rules DB above, with its own
+ # pool and circuit breaker. Sessions are forced READ ONLY on connect, but
+@@ -125,8 +125,8 @@ AGENT_TOOL_EVIDENCE_MAX_CHARS=40000
+ #
+ # The same switch and database serve get_request_tracker_status
+ # (src/tools/agent_tools/common/request_tracker.py), which reads RSMS's
+-# pipeline-wide request_tracker table in uidprocessv2_2 for the Investigator of
+-# every service's packets, so a SELECT-only account needs that table as well.
++# pipeline-wide request_tracker table in uidprocessv2_2 and which every pack
++# lists for its Investigator, so a SELECT-only account needs that table as well.
+ #
+ # These are the settings of the `process` key of the tools' shared read-only
+ # database layer (src/tools/agent_tools/_database.py). A toolset reading any
+@@ -156,9 +156,9 @@ PROCESS_DB_QUERY_TIMEOUT_MS=10000
+ # --------------------------
+ # Read-only lookups of a packet's rows in candidate_match_analysis,
+ # mdd_demo_duplicate and candidate_dispositon_tracker, by refid, served over
+-# MCP to the rejection Investigator of enu-biometric packets only, as
+-# bio_get_candidate_match_analysis, bio_get_demo_duplicate_verdicts and
+-# bio_get_candidate_dispositions (src/tools/agent_tools/enu_biometric/).
++# MCP as bio_get_candidate_match_analysis, bio_get_demo_duplicate_verdicts and
++# bio_get_candidate_dispositions (src/tools/agent_tools/enu_biometric/), which
++# enu-biometric's pack lists for its rejection Investigator only.
+ # uidprocessv1_1 is a database of its own: the `process_v1` key of the
+ # read-only layer described above, with its own pool, breaker and switch,
+ # independent of PROCESS_DB_ENABLED. If both schemas live on one server, give
+@@ -183,12 +183,12 @@ AGENT_DB_PROCESS_V1_QUERY_TIMEOUT_MS=10000
+ # enu-biometric master data tools (index_master, uidv2_0_*, eid_reject_masterv2_0_*)
+ # --------------------------
+ # Read-only lookups, by refid, of the master data the ENU services share,
+-# served over MCP to the rejection Investigator of enu-biometric packets only
+-# (src/tools/agent_tools/enu_biometric/). Three databases, each its own key of
+-# the read-only layer described above, with its own pool, breaker and switch;
+-# if they live on one server, give the same host and account in each. Prefer
+-# an account granted SELECT only on the tables named. While a switch is
+-# false, its tools are not served.
++# served over MCP (src/tools/agent_tools/enu_biometric/) and listed by
++# enu-biometric's pack for its rejection Investigator only. Three databases,
++# each its own key of the read-only layer described above, with its own pool,
++# breaker and switch; if they live on one server, give the same host and
++# account in each. Prefer an account granted SELECT only on the tables named.
++# While a switch is false, its tools are not served.
+ #
+ # index_master: ref_index_00 .. ref_index_ff, sharded by table on the refId's
+ # first two characters. Serves bio_get_refid_index, and every UID lookup
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index f870c02..937c130 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -829,7 +829,7 @@ agentic-resident-crm/
+ │   ├── test_agent_tool_evidence.py # Tool evidence through both lanes, the casebook and the fingerprint
+ │   ├── test_process_db_tools.py    # The process DB tools against the three tables (SQLite); the database layer
+ │   ├── test_request_tracker_tool.py # The request_tracker tool (SQLite): reading the row, lookup, privacy
+-│   ├── test_service_tools.py       # Tools per service: the selection matrix, prefix rule, subagent
++│   ├── test_service_tools.py       # Tools per service and role: the packs' lists, start-up checks, subagent
+ │   ├── test_service_prompts.py     # Prompts per pack: content kept, neutrality, snapshots, pool
+ │   ├── test_service_rules.py       # Rule source per pack: the rules table, the notes, the case files
+ │   ├── test_service_runbooks.py    # Runbooks and learned rules per service: store, binding, allowlist, scope
+@@ -857,6 +857,7 @@ agentic-resident-crm/
+ │   ├── core/
+ │   │   ├── agent_orchestrator.py   # LangGraph StateGraph build + LLM provisioning
+ │   │   ├── prompt_composer.py      # Generic role prompt + the packet's service pack (section 3.2.3)
++│   │   ├── agent_roles.py          # The agents, by role: the agent side's names, unknown to the tool server
+ │   │   ├── agent_factory.py        # Builds every agent as a deep agent: MCP tools, limits (section 3.5.1)
+ │   │   ├── rejection_context.py    # The direct lane's three prompts, in a fixed order, under
+ │   │   │                           #   REJECTION_PROMPT_MAX_CHARS (logs trimmed, nothing else)
+@@ -939,10 +940,10 @@ agentic-resident-crm/
+ │   │   ├── mcp_server.py           # The bundled MCP tool server (streamable HTTP) + the API's supervised child
+ │   │   ├── mcp_client.py           # MCP client: catalog, per-role tools for deep agents, evidence
+ │   │   ├── agent_tools/            # The tools the bundled server serves, discovered (section 3.5.1)
+-│   │   │   ├── __init__.py         #   Registry: Toolset (roles, services), @agent_tool, discovery, scope checks
++│   │   │   ├── __init__.py         #   Registry: Toolset, @agent_tool, discovery; names no agent or service
+ │   │   │   ├── __main__.py         #   CLI: registered tools; call one in-process, without a server
+ │   │   │   ├── _database.py        #   Read-only database layer: one engine and breaker per database key
+-│   │   │   ├── common/             #   Tools for every service (services=("*",))
++│   │   │   ├── common/             #   Tools for every service, named with no service's prefix
+ │   │   │   │   └── request_tracker.py #  RSMS request_tracker: a packet's current pipeline stage
+ │   │   │   └── enu_biometric/      #   enu-biometric's tools, all named bio_* (section 3.2.3)
+ │   │   │       ├── _process_db.py  #     The process_db toolset and the `process` database it reads
+@@ -1052,7 +1053,7 @@ agentic-resident-crm/
+ The system manages all operational feature flags, LLM credentials, MySQL database connections, and Kafka connectivity settings via a strictly typed `.env` file (loaded via `python-dotenv` in `src/utils/env.py`).
+ - **Template:** `.env.example` is the annotated reference: it carries every setting an operator is expected to tune, with the reasoning behind each default. It is a starting point, not an exhaustive dump of every variable the code reads -- a handful of internal tunables (retry budgets, renderer selection, pipeline line bounds) exist only in code with working defaults.
+ - **Database Modes:** Set `USE_MOCK_DB=true` to parse rules locally from a CSV, or `USE_MOCK_DB=false` to dynamically query the live MySQL `rules` table via SQLAlchemy/PyMySQL.
+-- **Agent tools and the process database:** Every agent is a deep agent, and every agent reaches its tools only through MCP servers (section 3.5.1). `AGENT_MCP_SERVERS` lists them; unset, it is the bundled server, which the API runs as a supervised child whenever `AGENT_MCP_SERVE` (default `auto`: when some bundled toolset is on) says so, on `AGENT_MCP_HOST`/`AGENT_MCP_PORT` (127.0.0.1:8765). Moving to an organisation-hosted server is a change to `AGENT_MCP_SERVERS` (with `${NAME}` references for tokens) and `AGENT_MCP_SERVE=false`, not to any agent. The rejection lane's tools are scoped by the packet's service as well as by role (section 3.2.3, "Tools per service"); `AGENT_TOOLS_COMMON` names undeclared tools from other servers to treat as tools for every service. The process DB toolset reads enu-biometric's own `uidprocessv2_2` -- a second MySQL datasource with its own engine and its own `process_db_breaker`, used by the tool server process -- and is off unless `PROCESS_DB_ENABLED=true`. It is the `process` key of the tools' shared read-only database layer (`agent_tools/_database.py`); any other database a toolset reads is its own key, with `AGENT_DB_<KEY>_*` settings, pool and breaker. The dedup verdict toolset reads enu-biometric's `uidprocessv1_1` as such a key, `process_v1`, and is off unless `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says. The master data toolsets read three more keys -- `index_master`, and the schema-sharded `uid_v2` and `reject_master`, which select no schema on connecting and so have no `..._NAME` -- each off unless its own `AGENT_DB_<KEY>_ENABLED=true`; the UID tools also need `AGENT_DB_INDEX_MASTER_ENABLED=true`, since they resolve every refId there first. `validate_config()` fails the boot if a database is on without its `..._HOST`/`USERNAME`/`PASSWORD`, if a tool module fails to import, if an `AGENT_MCP_*` setting is malformed, or if an `AGENT_TOOLS_<ROLE>` variable names an unknown role; the tool names a selection lists are checked against the servers' listings when the first agent is built, and the tools' service scopes against the registry by `main_api.validate_service_registry()`. Per-run limits are `AGENT_MAX_TOOL_CALLS` and `AGENT_MAX_MODEL_CALLS`.
++- **Agent tools and the process database:** Every agent is a deep agent, and every agent reaches its tools only through MCP servers (section 3.5.1). `AGENT_MCP_SERVERS` lists them; unset, it is the bundled server, which the API runs as a supervised child whenever `AGENT_MCP_SERVE` (default `auto`: when some bundled toolset is on) says so, on `AGENT_MCP_HOST`/`AGENT_MCP_PORT` (127.0.0.1:8765). Moving to an organisation-hosted server is a change to `AGENT_MCP_SERVERS` (with `${NAME}` references for tokens) and `AGENT_MCP_SERVE=false`, not to any agent. Which agent gets which tool is listed in the service packs, per role, and a server has no say in it (section 3.2.3, "Tools per service"); `AGENT_TOOLS_COMMON` names tools to put in every service's scope beside what its pack lists, for example those of another team's server. The process DB toolset reads enu-biometric's own `uidprocessv2_2` -- a second MySQL datasource with its own engine and its own `process_db_breaker`, used by the tool server process -- and is off unless `PROCESS_DB_ENABLED=true`. It is the `process` key of the tools' shared read-only database layer (`agent_tools/_database.py`); any other database a toolset reads is its own key, with `AGENT_DB_<KEY>_*` settings, pool and breaker. The dedup verdict toolset reads enu-biometric's `uidprocessv1_1` as such a key, `process_v1`, and is off unless `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says. The master data toolsets read three more keys -- `index_master`, and the schema-sharded `uid_v2` and `reject_master`, which select no schema on connecting and so have no `..._NAME` -- each off unless its own `AGENT_DB_<KEY>_ENABLED=true`; the UID tools also need `AGENT_DB_INDEX_MASTER_ENABLED=true`, since they resolve every refId there first. `validate_config()` fails the boot if a database is on without its `..._HOST`/`USERNAME`/`PASSWORD`, if a tool module fails to import, if an `AGENT_MCP_*` setting is malformed, or if an `AGENT_TOOLS_<ROLE>` variable names an unknown role; the tool names `AGENT_TOOLS_<ROLE>` lists are checked against the servers' listings when the first agent is built, and the ones the service packs list against this repository's tools by `main_api.validate_service_registry()`. Per-run limits are `AGENT_MAX_TOOL_CALLS` and `AGENT_MAX_MODEL_CALLS`.
+ - **Prompt source:** `PROMPT_SOURCE=files` (the default) reads every agent prompt from its file; `PROMPT_SOURCE=langfuse` reads them from Langfuse Prompt Management only -- the version labelled `LANGFUSE_PROMPT_LABEL`, refreshed every `LANGFUSE_PROMPT_CACHE_TTL_SECONDS` -- and the API refuses to boot without them (section 3.14).
+ - **Security:** The actual `.env` file is excluded via `.gitignore` to prevent credential leakage.
+ - **Credentials the process holds:** the LLM provider key, MySQL, Elasticsearch, a Kubernetes kubeconfig (or an in-cluster ServiceAccount), `OIS_API_KEY` for the replay endpoint, and -- when the replay precheck is configured -- `BITBUCKET_TOKEN`. The last is **read-only and scoped to the repositories named in `DLT_REPO_MAP`**: `src/dlt/bitbucket.py` has no code path that writes, and leaving `BITBUCKET_BASE_URL` empty disables every source lookup outright.
+@@ -1461,53 +1462,68 @@ test if a `none` service reaches it at all.
+ 
+ A tool is meaningful for some services' packets and not others': the process
+ DB tools read enu-biometric's own tables, and on another service's packet a
+-"no row" from them would read like a finding. So the scope is enforced when an
+-agent is built, never left to a tool's description (`MULTI_SERVICE_PLAN.md`
+-D7):
+-
+-- **A toolset declares its services.** `Toolset(..., services=(...))` names
+-  the services whose packets its tools are for, or `("*",)` for every service.
+-  The server publishes it in each tool's `_meta` as `uidai.crm/services`, next
+-  to `uidai.crm/agents`; the client reads it into `RemoteTool.services`.
+-- **The selection** (`mcp_client.selection(role, service)`) for a rejection
+-  role and a pack keeps a tool the role gets (by its listing, or by
+-  `AGENT_TOOLS_<ROLE>`) only when it is in the pack's scope:
++"no row" from them would read like a finding. So which tools an agent has is
++decided when it is built, never left to a tool's description
++(`MULTI_SERVICE_PLAN.md` D7), and it is decided on the agent side: the tool
++server serves every client the same tools and names no agent and no service.
++
++- **A pack lists its agents' tools.** `service.json` holds, under `tools`, the
++  exact tool names each role is given:
++
++  ```json
++  "tools": {"investigator": ["get_request_tracker_status", "bio_get_parking_status"]}
++  ```
++
++  A role not listed gets none. Nothing on the server's side gives an agent a
++  tool: not its toolset, not its name's prefix, not anything published with it.
++  So a tool added to a server reaches no agent until somebody lists it. The
++  shipped packs list their tools for the `investigator` alone: the Reviewer is
++  given the results as evidence rather than querying again, and the DLT
++  narrative is per error code, which one packet's rows must not reach.
++- **The selection** (`mcp_client.selection(role, service)`) is the pack's list
++  for the role, as far as a server serves it. `AGENT_TOOLS_<ROLE>` replaces
++  that list in one deployment, for every pack, but only inside each pack's
++  scope (`mcp_client.in_scope`):
+ 
+   | The tool | In scope for pack S when |
+   | --- | --- |
+-  | names `"*"` | always |
+-  | names S | S is a service (never for `_default`) |
+-  | names no services (another team's server) | `AGENT_TOOLS_COMMON` lists it |
+-  | any | S's `tools.include` lists it -- unless its `tools.exclude` does |
+-
+-  `AGENT_TOOLS_<ROLE>` is applied first, so it can narrow or replace a role's
+-  list but never add a tool outside the scope, and `tools.include` never
+-  widens the roles a tool is for. An unresolved packet's `_default` pack gets
+-  the `"*"` tools alone (it may not include any). The DLT roles are not scoped
+-  by service yet: they take no service and keep the role-only selection.
++  | listed by S, for any role | always |
++  | listed by no role of S | `AGENT_TOOLS_COMMON` names it |
++  | a documentation tool | always (`AGENT_DOCS_ROLES` says for which roles) |
++  | any | never when S's `tools.exclude` names it |
++
++  So the setting can narrow or replace a role's list, or hand a role a tool the
++  pack lists for another one, but not add a tool the pack does not list.
++  `_default`, for an unresolved packet, has a list of its own. A DLT role is
++  scoped the same way when its record is analysed with a pack; with none there
++  is no list and no scope, and it gets what `AGENT_TOOLS_DLT_<ROLE>` names.
+ - **Every agent is built for a pack.** `build_agent(role, model, prompt,
+   tools, pack=...)` takes its MCP tools and its AVAILABLE TOOLS section for
+   that pack; a rejection role without one is refused. The pool already builds
+   one agent per (role, pack), so each pack's agents are offered exactly its
+-  tools, and the `task` subagent is given the parent's scoped list, never the
+-  role's full one. The one LogFilter serves every service, so it is built with
+-  the `_default` scope.
++  tools, and the `task` subagent is given the parent's list, never a longer
++  one. The one LogFilter serves every service, so it is built for `_default`.
+ - **Names carry the service's prefix** (D8). Tool names are global across
+-  servers, so a tool scoped to exactly one service is named with that
+-  service's `tool_prefix` and an underscore, and any other declared tool
+-  carries no registered service's prefix. The process DB tools became
+-  `bio_get_packet_stage_summary`, `bio_get_parking_status` and so on.
+-  `main_api.validate_service_registry()` refuses to boot on a local toolset
+-  naming an unregistered service or a local tool breaking the prefix rule
+-  (`agent_tools.scope_problems`), and two modules registering one name fail
+-  discovery; a toolset for a rejection role that declares no services is a
+-  warning. A served tool that breaks the rule -- another team's server,
+-  checkable only once it lists -- is left out of the catalog with an error
+-  log, as a reserved name is. (`default` was a reserved service name only
+-  while the opencode harness named agents after services; it no longer is.)
+-- **The package layout** follows the scope: `agent_tools/common/` for the
+-  `"*"` tools and `agent_tools/<service_slug>/` for one service's
+-  (`agent_tools/enu_biometric/`). `discover()` walks subpackages; a module or
++  servers, so a tool that reads one service's own data is named with that
++  service's `tool_prefix` and an underscore, and any other tool carries no
++  service's prefix. The process DB tools became
++  `bio_get_packet_stage_summary`, `bio_get_parking_status` and so on. The
++  prefix gives nobody a tool; it says whose data it reads, which the start-up
++  checks use.
++- **What start-up checks** (`main_api.validate_service_registry()`, from
++  `service_registry.validate`). It refuses to boot on a `tools` key that is not
++  a role built for that pack (a misspelt role, `log_filter` outside `_default`,
++  a DLT role in it), on `_default` listing a tool named for one service, and on
++  two modules registering one tool name. It warns of a listed name this
++  repository does not have (misspelt, or another server's), of a pack listing
++  another service's `<prefix>_` tool (which a copied pack brings along, and
++  which may be meant), and of a tool no pack lists. A served tool whose name is
++  reserved, or already served by another server, is left out of the catalog
++  with an error log.
++- **The package layout** follows the data read: `agent_tools/common/` for
++  tools that mean the same for every service and `agent_tools/<service_slug>/`
++  for one service's (`agent_tools/enu_biometric/`). It decides nothing about
++  who gets a tool. `discover()` walks subpackages; a module or
+   subpackage whose name starts with `_` is still a helper.
+ - **Databases are shared per database** (D9). `agent_tools/_database.py` is
+   the read-only layer every database-backed toolset shares: `declare(key)`
+@@ -1524,15 +1540,17 @@ D7):
+   in the API process these show that process's own calls (the in-process CLI),
+   not the tool server's.
+ - **The fingerprint is per pack** (D13): `mcp_client.fingerprint_material(pack)`
+-  hashes each role's tools and section for that pack (the LogFilter's with the
+-  `_default` scope, the DLT roles' unscoped), so a tool added for one service
+-  moves only the fingerprints of the packs whose scope includes it.
++  hashes each role's tools and section for that pack (the LogFilter's for
++  `_default`, the DLT roles' for no pack), so a tool listed by one pack moves
++  only that pack's fingerprint, and a tool no pack lists moves none.
+ 
+ `python3 -m src.tools.mcp_client list` shows the selection per pack and role,
+ and `prompt <role> --service <pack>` one AVAILABLE TOOLS section.
+-`tests/test_service_tools.py` holds the selection matrix, the prefix and
+-scope checks, and a fixture service's Investigator and its `task` subagent
+-over the real tool server, offered no `bio_` tool.
++`tests/test_service_tools.py` holds the selection matrix, the start-up checks,
++the shipped packs' agreement with the shipped tools, and a fixture service's
++Investigator and its `task` subagent over the real tool server, offered no
++`bio_` tool. `tests/test_mcp_server.py` holds the server to naming no agent
++and no service, in what it publishes and in what it imports.
+ 
+ #### Runbooks and learned rules per service (Phase 5)
+ 
+@@ -1934,24 +1952,24 @@ The intelligence of the system relies on a multi-agent hierarchy. The Investigat
+ 
+ **Every agent is a deep agent.** `core/agent_factory.py::build_agent(role, model, system_prompt, tools=(), pack=None)` builds all seven -- the rejection lane's `investigator`, `reviewer`, `synthesis` and `log_filter`, and the DLT lane's `dlt_investigator`, `dlt_reviewer` and `dlt_synthesis` -- with `deepagents.create_deep_agent`. Each gets:
+ 
+-- its explicit tools (`queue_for_replay` for Synthesis, `add_learning_rule` for the Reviewer) and the MCP tools its role is given -- for a rejection role, only those in scope for the service pack it is built for (section 3.2.3, "Tools per service");
++- its explicit tools (`queue_for_replay` for Synthesis, `add_learning_rule` for the Reviewer) and the MCP tools the service pack it is built for lists for its role (section 3.2.3, "Tools per service");
+ - the deep-agent built-ins: `write_todos`, a scratch filesystem held in the run's own state (nothing touches disk), and `task` subagents;
+ - a system prompt fixed at build time: the role's prompt file, then an `### AVAILABLE TOOLS` section when the role has MCP tools, then an `### OPERATING MODE` note (unattended; only the final message is read; never ask a question), then deepagents' own base prompt. Nodes therefore invoke an agent with the user message alone;
+ - per-run limits the deepagents default (a recursion limit of 9,999) does not provide: past `AGENT_MAX_TOOL_CALLS` (20) further tool calls are refused and the model is told to answer; past `AGENT_MAX_MODEL_CALLS` (25) the run raises `ModelCallLimitExceededError` and the node fails like any agent failure.
+ 
+-The general-purpose subagent behind `task` is configured by the factory: it gets the parent's MCP tools -- the same service-scoped list, so it is no way around the scope -- and limits of its own, and never the explicit tools, since the deepagents default would hand it `queue_for_replay` and `add_learning_rule` and none of the limits. `queue_for_replay` and `add_learning_rule` stay in-process on purpose: both act on this packet's pipeline state (the replay queue, the pending-rules file with the event id the Reviewer node sets), which a tool server has no way to see.
++The general-purpose subagent behind `task` is configured by the factory: it gets the parent's MCP tools -- the same list, so it is no way around it -- and limits of its own, and never the explicit tools, since the deepagents default would hand it `queue_for_replay` and `add_learning_rule` and none of the limits. `queue_for_replay` and `add_learning_rule` stay in-process on purpose: both act on this packet's pipeline state (the replay queue, the pending-rules file with the event id the Reviewer node sets), which a tool server has no way to see.
+ 
+-**Every tool is reached over MCP.** The tools in `src/tools/agent_tools` are served by the bundled server, `src/tools/mcp_server.py`: an `MCPServer` (the `mcp` 2.x SDK) over streamable HTTP at `/mcp`, stateless with JSON responses so every request stands alone -- a restarted server is invisible to its clients, and replicas can sit behind one URL, which is how a hosted server would run. Its tools run on worker threads; bound to loopback it accepts only loopback Host and Origin headers (DNS-rebinding protection). Each tool's listing carries, besides its description and argument schema, the MCP read-only hint and, under `_meta`, `uidai.crm/toolset`, `uidai.crm/agents` (the roles it is meant for), `uidai.crm/services` (the services whose packets it is for, or `"*"`) and `uidai.crm/guidance` -- so a client needs none of this repository's code to use it. `src/tools/mcp_config.py` is the one place the consumers learn which servers exist (`AGENT_MCP_SERVERS`, or the bundled server when `AGENT_MCP_SERVE` runs it). The API starts the bundled server as a child process (`LocalToolServer`), restarts it with backoff if it dies, gates `/ready` on its health, and stops it after the drain.
++**Every tool is reached over MCP.** The tools in `src/tools/agent_tools` are served by the bundled server, `src/tools/mcp_server.py`: an `MCPServer` (the `mcp` 2.x SDK) over streamable HTTP at `/mcp`, stateless with JSON responses so every request stands alone -- a restarted server is invisible to its clients, and replicas can sit behind one URL, which is how a hosted server would run. Its tools run on worker threads; bound to loopback it accepts only loopback Host and Origin headers (DNS-rebinding protection). Each tool's listing carries, besides its description and argument schema, the MCP read-only hint and, under `_meta`, `uidai.crm/toolset` and `uidai.crm/guidance` (how to use the toolset) -- so a client needs none of this repository's code to use it. The server serves: it lists the same tools to every client, and knows no agent and no service. Who is given a tool is the client's decision. `src/tools/mcp_config.py` is the one place the consumers learn which servers exist (`AGENT_MCP_SERVERS`, or the bundled server when `AGENT_MCP_SERVE` runs it). The API starts the bundled server as a child process (`LocalToolServer`), restarts it with backoff if it dies, gates `/ready` on its health, and stops it after the drain.
+ 
+-**The client (`src/tools/mcp_client.py`).** One catalog -- the listing of every configured server -- is shared by every agent built from it. A server that cannot be listed is left out and the catalog marked incomplete; an incomplete catalog is fetched again after `AGENT_MCP_RETRY_SECONDS`, and `get_agent()`/`get_dlt_agent()` rebuild their graphs from it (`is_stale`), so a tool server that is down when the first packet arrives costs the packets that met the outage their tools, not every packet until a restart. A role gets the tools whose listing names it; a tool whose listing names no roles -- any tool from a server that does not know this repository -- goes to no role until `AGENT_TOOLS_<ROLE>` lists it, and `AGENT_TOOLS_<ROLE>` replaces a role's selection outright (a list, or `none`). For a rejection role that list is then narrowed to the pack's scope (section 3.2.3): `selection(role, service)`, `tools_for`, `prompt_section` and `fingerprint_material` all take the pack. Each tool becomes a LangChain tool whose sync and async implementations open their own MCP session (a couple of requests), use the listing's JSON schema as it is (the server validates, and its refusal comes back as a readable result), time out after `AGENT_MCP_TIMEOUT_SECONDS`, never send loopback traffic through a proxy, and turn any failure -- server down, timeout, a tool error -- into a result saying nothing was read, because an exception would end the agent run. Tool names that are reserved, already served by an earlier server, or breaking the service prefix rule are ignored with an error log.
++**The client (`src/tools/mcp_client.py`).** One catalog -- the listing of every configured server -- is shared by every agent built from it. A server that cannot be listed is left out and the catalog marked incomplete; an incomplete catalog is fetched again after `AGENT_MCP_RETRY_SECONDS`, and `get_agent()`/`get_dlt_agent()` rebuild their graphs from it (`is_stale`), so a tool server that is down when the first packet arrives costs the packets that met the outage their tools, not every packet until a restart. A role gets the tools the pack its agent is built for lists for it, by exact name, whichever server serves them; `AGENT_TOOLS_<ROLE>` replaces that list (a list, or `none`) within the pack's scope (section 3.2.3). Nothing in a listing's `_meta` gives a tool to anybody. `selection(role, service)`, `tools_for`, `prompt_section` and `fingerprint_material` all take the pack. Each tool becomes a LangChain tool whose sync and async implementations open their own MCP session (a couple of requests), use the listing's JSON schema as it is (the server validates, and its refusal comes back as a readable result), time out after `AGENT_MCP_TIMEOUT_SECONDS`, never send loopback traffic through a proxy, and turn any failure -- server down, timeout, a tool error -- into a result saying nothing was read, because an exception would end the agent run. Tool names that are reserved, or already served by an earlier server, are ignored with an error log.
+ 
+-**Servers, and documentation servers.** `AGENT_MCP_SERVERS` is a JSON object of named servers, each with a `url`, optional `headers` and an optional `kind`: `{"agent_tools": {"url": "http://127.0.0.1:8765/mcp"}, "droa_docs": {"url": "http://docs.<ns>.svc.cluster.local:8080/mcp", "kind": "docs"}}`. `${NAME}` in a url or header value is read from the environment, so a token (`"Authorization": "Bearer ${UIDAI_MCP_TOKEN}"`) need not sit in the JSON. Once the variable is set the bundled server is no longer added implicitly: list it too when both are wanted. A `tools` server (the default kind) reads live systems, and what its tools return is evidence about the packet. A `docs` server serves the DROA service documentation corpus and publishes none of this repository's `_meta`, so its tools are catalogued for every service and for the roles `AGENT_DOCS_ROLES` names (default: every role; `none` for none). `AGENT_TOOLS_<ROLE>` does not govern them -- naming one there is refused -- but a pack's `tools.exclude` still removes one. They differ from the other tools in two ways. The prompt lists them in a section of their own, `### SERVICE DOCUMENTATION TOOLS`, with the docs guidance and the packet's documentation service (its pack's `droa_corpus_dir`). And their results are not evidence about the packet, so they are never recorded into `tool_evidence` and never reach the Reviewer. When every docs server a role would read from failed to list, the section says instead that the documentation could not be reached and that the answer must say it was not consulted: on 2026-09-29 the docs server was down all day, every Investigator made no tool call, and every Reviewer approved findings never checked against the documentation.
++**Servers, and documentation servers.** `AGENT_MCP_SERVERS` is a JSON object of named servers, each with a `url`, optional `headers` and an optional `kind`: `{"agent_tools": {"url": "http://127.0.0.1:8765/mcp"}, "droa_docs": {"url": "http://docs.<ns>.svc.cluster.local:8080/mcp", "kind": "docs"}}`. `${NAME}` in a url or header value is read from the environment, so a token (`"Authorization": "Bearer ${UIDAI_MCP_TOKEN}"`) need not sit in the JSON. Once the variable is set the bundled server is no longer added implicitly: list it too when both are wanted. A `tools` server (the default kind) reads live systems, and what its tools return is evidence about the packet. A `docs` server serves the DROA service documentation corpus. Its tools are for every service, so no pack lists them: they go to the roles `AGENT_DOCS_ROLES` names (default: every role; `none` for none). `AGENT_TOOLS_<ROLE>` does not govern them -- naming one there is refused -- but a pack's `tools.exclude` still removes one. They differ from the other tools in two ways. The prompt lists them in a section of their own, `### SERVICE DOCUMENTATION TOOLS`, with the docs guidance and the packet's documentation service (its pack's `droa_corpus_dir`). And their results are not evidence about the packet, so they are never recorded into `tool_evidence` and never reach the Reviewer. When every docs server a role would read from failed to list, the section says instead that the documentation could not be reached and that the answer must say it was not consulted: on 2026-09-29 the docs server was down all day, every Investigator made no tool call, and every Reviewer approved findings never checked against the documentation.
+ 
+-**Adding a tool.** A tool is a plain function decorated with `@agent_tool(TOOLSET)` in any module of `src/tools/agent_tools` -- in its service's subpackage (`enu_biometric/`), or `common/` for a tool for every service -- whose name does not start with `_`. The next time the server starts it serves the tool, and every role in the toolset's `agents` gets it for the packets of the services in its `services` -- with no other file changed. A tool scoped to one service is named with that service's `tool_prefix`. A `Toolset` also carries `guidance` (added to the AVAILABLE TOOLS section of every agent that gets one of its tools), `enabled` (checked at server start; a disabled toolset is not served) and `read_only` (published as the MCP hint; defaults to false). The decorator turns the docstring and signature into the description and schema, and an exception inside the tool into a result saying it failed and read nothing. `validate_config()` imports every tool module at boot. `python3 -m src.tools.agent_tools list|call` inspects and runs the registered tools in-process; `python3 -m src.tools.mcp_client list|prompt <role>|call` shows and calls what the agents actually get through MCP; `python3 -m src.tools.mcp_server` runs a server by itself.
++**Adding a tool.** A tool is a plain function decorated with `@agent_tool(TOOLSET)` in any module of `src/tools/agent_tools` -- in its service's subpackage (`enu_biometric/`), or `common/` for a tool for every service -- whose name does not start with `_`. The next time the server starts it serves the tool. No agent has it until a service pack lists its name under a role, `tools.<role>` in `service.json` (section 3.2.3); until then start-up warns that no pack lists it. A tool that reads one service's own data is named with that service's `tool_prefix`. A `Toolset` carries its `name`, `guidance` (added to the AVAILABLE TOOLS section of every agent that gets one of its tools), `enabled` (checked at server start; a disabled toolset is not served) and `read_only` (published as the MCP hint; defaults to false). The decorator turns the docstring and signature into the description and schema, and an exception inside the tool into a result saying it failed and read nothing. `validate_config()` imports every tool module at boot. `python3 -m src.tools.agent_tools list|call` inspects and runs the registered tools in-process; `python3 -m src.tools.mcp_client list|prompt <role>|call` shows and calls what the agents actually get through MCP; `python3 -m src.tools.mcp_server` runs a server by itself.
+ 
+ **Tool evidence.** Recording uses a `ContextVar` holding the node's list, and the MCP client's tool wrapper appends to it; LangGraph and the tool node copy the context into the threads they run tools on, so a call -- including one inside a `task` subagent -- lands in the list of the node that started the run. The Investigator nodes of both lanes merge their calls into `tool_evidence` ({tool, args, result}, one record per tool and arguments, at most 30), and `mcp_client.render_evidence` bounds what a prompt carries to `AGENT_TOOL_EVIDENCE_MAX_CHARS` (40000), keeping the most recent. The rejection Reviewer gets it through `rejection_context.build_review_prompt`, and a retry through `build_retry_prompt`; the DLT lane appends it to `_evidence_block`, which its Reviewer and its retries already read. With no tool calls every prompt is byte-for-byte what it was without tools. The prompt fingerprint covers `mcp_client.fingerprint_material(pack)` -- each role's tool names, descriptions, schemas and prompt section for the pack -- and the operating note, so a change to what is served moves it like a prompt edit, for the packs whose scope includes it.
+ 
+-**Process DB toolset (`process_db`, `agent_tools/enu_biometric/`).** Served when `PROCESS_DB_ENABLED=true`, for the `investigator` role of enu-biometric packets only (`services=("enu-biometric",)`). The Reviewer gets its results as evidence instead of querying again, and the DLT roles get none: the DLT narrative is stored per error code and re-served to every record with the same failure signature (section 4.4), so one packet's rows must not reach it. Nine tools, all keyed by `refid`:
++**Process DB toolset (`process_db`, `agent_tools/enu_biometric/`).** Served when `PROCESS_DB_ENABLED=true`, and listed by enu-biometric's pack for its `investigator` alone. The Reviewer gets its results as evidence instead of querying again, and the DLT roles get none: the DLT narrative is stored per error code and re-served to every record with the same failure signature (section 4.4), so one packet's rows must not reach it. Nine tools, all keyed by `refid`:
+ 
+ | Question | Tool | Table |
+ |---|---|---|
+@@ -1966,7 +1984,7 @@ The general-purpose subagent behind `task` is configured by the factory: it gets
+ 
+ The stage summary applies the table's rules rather than returning rows: per writer (`created_by`, so canary rows stay apart), substage and attempt (`stage_resubmission_count`) it reports IN PROGRESS/COMPLETED times and the duration between them; a latest attempt that is IN PROGRESS with no COMPLETED row is listed in `open_substages`, an earlier one is `superseded_by_replay`, and `<NAME>_RESUBMISSION` request copies -- IN PROGRESS by design -- are listed apart and never counted as open. `bio_get_parking_status` derives `parked_now` by the service's rule (the APPLICANT map still has InProcess entries and the tracker has no `BIO_CANDIDATE_DEPARTING` COMPLETED row), matching `record_category` case-insensitively. The helper-record tools return the documented fields rather than the blob, tolerate the wrapper and key-casing variations the documentation leaves open, and report a record of unexpected shape as such instead of as empty. Guarantees, all in the shared database layer (`agent_tools/_database.py`, the `process` key): every connection runs `SET SESSION TRANSACTION READ ONLY` (and is refused if that fails -- the service's configured account can write) and `max_execution_time` (`PROCESS_DB_QUERY_TIMEOUT_MS`); every statement is fixed SQL filtered on the indexed `refid`, with JSON paths checked against a strict grammar before they reach the server; rows are capped at `PROCESS_DB_MAX_ROWS` and output at `PROCESS_DB_MAX_OUTPUT_CHARS` by dropping whole list entries so the JSON stays valid; values from the JSON blobs pass through the log pipeline's PII redaction with refIds (UUIDs) shielded and `uid` masked outright; and a disabled, refused or failed lookup returns a message saying nothing was read, never something that reads like an empty table -- which for the `*_DATA_NOT_FOUND` codes would itself be evidence.
+ 
+-**Dedup verdict toolset (`process_v1_db`, `agent_tools/enu_biometric/`).** enu-biometric's dedup verdicts live in a second schema, `uidprocessv1_1`, which this toolset reads as a database key of its own, `process_v1`: `AGENT_DB_PROCESS_V1_*` settings (default name `uidprocessv1_1`, port 6446), its own pool and its own `agent_db_process_v1_breaker`. It is served when `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says, to the same audience as the process DB toolset -- the `investigator` role of enu-biometric packets -- with the same guarantees from the shared layer. Three tools, keyed by the applicant's refId (the dispositions also by a candidate's):
++**Dedup verdict toolset (`process_v1_db`, `agent_tools/enu_biometric/`).** enu-biometric's dedup verdicts live in a second schema, `uidprocessv1_1`, which this toolset reads as a database key of its own, `process_v1`: `AGENT_DB_PROCESS_V1_*` settings (default name `uidprocessv1_1`, port 6446), its own pool and its own `agent_db_process_v1_breaker`. It is served when `AGENT_DB_PROCESS_V1_ENABLED=true`, whatever `PROCESS_DB_ENABLED` says, and listed, like the process DB toolset, for enu-biometric's `investigator` alone, with the same guarantees from the shared layer. Three tools, keyed by the applicant's refId (the dispositions also by a candidate's):
+ 
+ | Question | Tool | Table |
+ |---|---|---|
+@@ -1976,7 +1994,7 @@ The stage summary applies the table's rules rather than returning rows: per writ
+ 
+ The tools apply the tables' rules rather than return rows. The match verdict, which the service spreads over `true_duplicate` (positiveIdent), `false_positive` (negativeIdent), `is_anomalous` and the `remarks` string, is read as one `verdict` (from remarks, else the flags), and `selected_for_reject_interceptor` applies that flow's filter (remarks True Duplicate or Anomalous Match, or either flag). `reason_key` is decoded into its face-capture combination, `disposition_status` into SUSPEND (8), CANCEL (9) or UNSUSPEND (12), and `created_by` into the mode: a canary-mode case (`BIOMETRIC_CANARY_MODE`) records candidate dispositions but not the applicant's, and publishes no CSD event. A verdict row is written once and never updated, and a second write for the same candidate is dropped, so it holds the first verdict reached. Every statement filters on an indexed refId column: `reference_code` (the unique key's leading column, with `candidate_ref_code` for one candidate), `res_ref_code`, or `res_ref_id` and `can_ref_id`, each by a statement of its own so that both indexes are used. `match_result` and `match_quality_details`, free text of undocumented shape, are only sized in the list, and returned -- parsed when they hold JSON, cut at 4000 characters -- for one candidate at a time. `probe_flag`, 0 on every row, is not returned; columns whose meaning is undocumented (`expected_ref_code`, `is_all_demo_match`, `STATUS`, `appId`) are returned as stored, uninterpreted; EIDs come back as stored, as in the helper records.
+ 
+-**Master data toolsets (`index_master_db`, `uid_v2_db`, `reject_master_db`, `agent_tools/enu_biometric/`).** The master data the ENU services share -- the refId index, the UID master and origin tracker, the reject master -- is sharded, each family its own way, and each is read as a database key of its own, with its own `AGENT_DB_<KEY>_*` settings, pool, breaker and switch, for the `investigator` role of enu-biometric packets. Every tool takes a refId; none takes or returns a UID.
++**Master data toolsets (`index_master_db`, `uid_v2_db`, `reject_master_db`, `agent_tools/enu_biometric/`).** The master data the ENU services share -- the refId index, the UID master and origin tracker, the reject master -- is sharded, each family its own way, and each is read as a database key of its own, with its own `AGENT_DB_<KEY>_*` settings, pool, breaker and switch, and listed for enu-biometric's `investigator`. Every tool takes a refId; none takes or returns a UID.
+ 
+ | Question | Tool | Table | Sharding |
+ |---|---|---|---|
+@@ -1989,7 +2007,7 @@ The shard is worked out as the service's own statements show it (`from ref_index
+ 
+ The tools apply the service's rules rather than return rows. The rejection filter (`filterRejectedOrAadhaarCancelledCandidates`, and its applicant twin in the parking flow) drops a packet when it is rejected -- by a shard hint starting with `R` when it has no UID or is a NEW enrolment, otherwise by its own origin-tracker status REJECTED -- when its UID status is in `BIO.DEDUP.UID.STATUS.FILTER.CANDIDATES` (as shipped 3, 4, 5, 6, 7, 11, 30) and not in `..._IGNORE` (as shipped empty), or when it has a reject-master row; `rejected`, `filtered_by_uid_status` and `found` give each part. The origin tracker's `master_packets` are its NEW + COMPLETED rows, from which a candidate's master refId, EID and creation date come; `abis_gallery` is COMPLETED, not CORRECTION, `available_in_abis` "1", the gallery a BIOUPDATE or VERIFY applicant is matched against; `oldest_bio_update` is the NEW + COMPLETED row in ABIS updated earliest, which CSD dispatch compares across candidates. `csd_suspended` is a UID status among the twelve CSD dispatch hard-codes. `enr_type` and `enr_status` are one-letter codes of enums kept in a shared library: N (NEW) and C (COMPLETED) are confirmed by the service's logs, C for CORRECTION and R for REJECTED are assumed, and the raw codes are always returned. Of `uid_master` and `eid_reject_master`, whose rows are the resident's details, only status, issue and audit columns are selected; of `uid_origin_tracker`, no operator, supervisor, registrar or agency codes, storage paths, application or AWB numbers.
+ 
+-**Request tracker toolset (`request_tracker`, `agent_tools/common/`).** The first tool for every service (`services=("*",)`, so no prefix): `get_request_tracker_status` reads RSMS's `request_tracker` table, the pipeline-wide progress row every ENU stage service updates when it picks a packet up (`InProcess`) and when it finishes with it (`Completed`, with a reason code when it rejected the packet). It is offered to the `investigator` role of every pack, `_default` included, and to no DLT role, for the same reason as the process DB tools. The table lives in `uidprocessv2_2`, so the module declares the same `process` key -- one pool, one `process_db_breaker`, one `PROCESS_DB_ENABLED` switch -- with the same settings, which `declare` checks. One fixed `SELECT` by `refid` or, failing that, `sid` (both uniquely indexed). `sid` and `refid` are each unique, so the table holds one row per packet, overwritten at every stage report: it says where the packet is now, not where it has been. The tool applies the table's rules rather than returning the row: the status is matched however a writer spells it (`InProcess`, `IN_PROCESS`), Completed with a code in `stage_reject_reason_code` or `stage_reason_code` is a rejection at that stage (which column RSMS uses is not documented), `RejectInterceptor` means an earlier stage rejected it, the stage's position in enu-esb's routing order is given with the stages before it, and the time since `stage_status_date` is measured on the database server's clock. Most of the row is the resident's (name, mobile, email, PIN, GPS, HOF and introducer UIDs, payment and appointment details); none of it is selected, and the UID comes back only as `uid_assigned`.
++**Request tracker toolset (`request_tracker`, `agent_tools/common/`).** The first tool for every service, so it has no prefix: `get_request_tracker_status` reads RSMS's `request_tracker` table, the pipeline-wide progress row every ENU stage service updates when it picks a packet up (`InProcess`) and when it finishes with it (`Completed`, with a reason code when it rejected the packet). Every pack, `_default` included, lists it for its `investigator`, and none for a DLT role, for the same reason as the process DB tools. The table lives in `uidprocessv2_2`, so the module declares the same `process` key -- one pool, one `process_db_breaker`, one `PROCESS_DB_ENABLED` switch -- with the same settings, which `declare` checks. One fixed `SELECT` by `refid` or, failing that, `sid` (both uniquely indexed). `sid` and `refid` are each unique, so the table holds one row per packet, overwritten at every stage report: it says where the packet is now, not where it has been. The tool applies the table's rules rather than returning the row: the status is matched however a writer spells it (`InProcess`, `IN_PROCESS`), Completed with a code in `stage_reject_reason_code` or `stage_reason_code` is a rejection at that stage (which column RSMS uses is not documented), `RejectInterceptor` means an earlier stage rejected it, the stage's position in enu-esb's routing order is given with the stages before it, and the time since `stage_status_date` is measured on the database server's clock. Most of the row is the resident's (name, mobile, email, PIN, GPS, HOF and introducer UIDs, payment and appointment details); none of it is selected, and the UID comes back only as `uid_assigned`.
+ 
+ ### 3.5.2 Database access: read-only, and the query is the code's
+ 
+@@ -2069,11 +2087,12 @@ not run per packet as a matter of course, and a runbook-served packet
+   switch (`AGENT_DB_INDEX_MASTER_ENABLED`, `AGENT_DB_UID_V2_ENABLED`,
+   `AGENT_DB_REJECT_MASTER_ENABLED`) is true; each switch serves only the
+   tools of its own database, and the UID tools need the index master's too.
+-- Offered to the `investigator` role only. The Reviewer receives the
+-  Investigator's results as evidence rather than querying again, and the DLT
+-  lane has no database tools.
+-- The `bio_*` tools are offered only for enu-biometric packets; the request
+-  tracker tool for every service.
++- Given to the `investigator` only, by exact name, in each service pack's
++  `service.json`: a tool added later reaches no agent until it is listed there.
++  The Reviewer receives the Investigator's results as evidence rather than
++  querying again, and the DLT lane has no database tools.
++- Only enu-biometric's pack lists the `bio_*` tools; every pack lists the
++  request tracker tool.
+ - Columns holding resident details (name, mobile, email, address, payment)
+   are not selected; values that do come back pass through the log pipeline's
+   PII redaction, and a `uid` is masked outright. A UID the master data tools
+@@ -3383,6 +3402,33 @@ first means group state is not accumulating.
+ This section records where the running code diverges from the design intent above.
+ It is maintained deliberately so the document stays a truthful source of truth.
+ 
++**Update 2026-12-03:** A toolset no longer says who its tools are for
++(`agents` and `services` are gone from `Toolset` and from the listing's
++`_meta`). The server serves; the service packs list, per role, the tools each
++agent is given (section 3.2.3, "Tools per service"). What to know:
++
++1. **No agent's tools changed.** The shipped packs list for each investigator
++   exactly what it was given before, and the AVAILABLE TOOLS sections are the
++   same text.
++2. **A pack's `tools` has a new form.** `{"include": [...], "exclude": [...]}`
++   became `{"<role>": [...], "exclude": [...]}`. The packs' `include` lists were
++   empty until now: the toolsets decided. A `SERVICE_PACKS_DIR` of your own must
++   be changed with this deploy: a pack that still says `include` fails the boot,
++   and one with no `tools` section gives its agents no tools.
++3. **Adding a tool takes a second step**: listing it in the packs. Start-up
++   warns of a tool no pack lists, and of a listed name nothing here serves.
++4. **Another team's server cannot give its tools to an agent.** Its
++   `uidai.crm/agents` and `uidai.crm/services` are ignored; list its tools in
++   the packs, or name them in `AGENT_TOOLS_COMMON` and `AGENT_TOOLS_<ROLE>`.
++5. **`AGENT_TOOLS_COMMON` is now for any tool**, not only ones whose listing
++   named no services.
++6. **The prefix (D8) warns instead of refusing**, since the packs decide: a
++   pack listing another service's `<prefix>_` tool is remarked on at start-up.
++   `_default` doing so still fails the boot.
++7. **The prompt fingerprint moves once for every pack** under
++   `PROMPT_SOURCE=files`, since it hashes `service.json`. The prompts did not
++   change.
++
+ **Update 2026-10-21:** Document audited against the code at `6ecbb27`. No
+ code changed; the corrections below are all places this document had drifted.
+ Most date from two commits of 2026-09-30 that never reached it: the
+diff --git a/MULTI_SERVICE_PLAN.md b/MULTI_SERVICE_PLAN.md
+index 5801a28..8869e06 100644
+--- a/MULTI_SERVICE_PLAN.md
++++ b/MULTI_SERVICE_PLAN.md
+@@ -58,6 +58,13 @@
+     named `default`**, so D7's "only the `*` tools" and 5.6's opencode names
+     both hold by construction.
+ 
++  **On 2026-12-03 D7's mechanism was replaced**, and D8's enforcement with it:
++  a tool no longer says which roles and services it is for; the service packs
++  list the tools each agent is given. D7, D8, D9 and 5.6 carry a dated note,
++  and sections 7 and 8 are up to date; the rest of this plan, Phase 4 included,
++  describes what was built then. `ARCHITECTURE.md` section 3.2.3 describes what
++  runs now.
++
+   Phase 5 was implemented on 2026-09-28 too; see its own "As built" section.
+   It settled four points the plan left open:
+   - **Runbooks are looked up under the packet's pack**, not its service, so
+@@ -612,6 +619,12 @@ the rule cache key gains the service.
+ 
+ **D7. Tools are scoped by (role, service), and the scope is enforced when the
+ agent is built.**
++- **Changed 2026-12-03.** The decision stands; who states the scope changed.
++  `Toolset` has no `services` and no `agents`, and the server publishes
++  neither: it serves every client the same tools. Each pack lists the exact
++  tool names its agents are given, `tools.<role>` in `service.json`, so a tool
++  added to a server reaches no agent until a pack lists it. The points below
++  are as first decided.
+ - `Toolset` gains `services`: a tuple of service names, or `("*",)` for a tool
+   whose meaning holds for every service. It is published in the tool's MCP
+   `_meta` as `uidai.crm/services`.
+@@ -627,6 +640,10 @@ agent is built.**
+ 
+ **D8. Service-specific tool names carry the service's prefix, and the prefix
+ is enforced.**
++- **Changed 2026-12-03.** The naming rule stands, for this repository's tools
++  as a test. With no declared scope to check a name against, start-up instead
++  warns of a pack that lists another service's `<prefix>_` tool, since the
++  packs decide, and refuses one in `_default`.
+ - Each service declares a `tool_prefix`, for example `bio`. Prefixes are unique
+   across the registry.
+ - A toolset scoped to exactly one service must name every tool
+@@ -661,7 +678,8 @@ database it reads.**
+   schema.
+ - Service teams may run their own MCP servers (already supported through
+   `AGENT_MCP_SERVERS`), publishing `uidai.crm/agents` and `uidai.crm/services`
+-  in each tool's metadata. The prefix rule applies to them too.
++  in each tool's metadata. The prefix rule applies to them too. (Changed
++  2026-12-03: neither key is read any more; the packs list their tools too.)
+ 
+ **D10. The reason-code documentation lookup reads the packet's own service
+ first.**
+@@ -905,6 +923,11 @@ As built in Phase 2 (`src/core/prompt_composer.py`):
+ 
+ ### 5.6 Selecting tools
+ 
++Changed 2026-12-03: the candidates are the tools the pack lists for the role
++(or the `AGENT_TOOLS_<ROLE>` list when set), and a tool is in scope when the
++pack lists it for any role, or `AGENT_TOOLS_COMMON` names it, or it is a
++documentation tool. As first built:
++
+ ```
+ selection(role, service):
+   candidates = tools whose agents include role      (or the AGENT_TOOLS_<ROLE> list when set)
+@@ -1987,9 +2010,10 @@ exception and the stack trace. Section 10 lists what the lane needed.
+    - The service's catalog is built.
+    - The redaction audit passes on its sample logs.
+ 7. **Tools** (optional).
+-   - A toolset under `agent_tools/<service_slug>/` with `services=(service,)`
+-     and prefixed names, or a team-owned MCP server that publishes the same
+-     metadata.
++   - A toolset under `agent_tools/<service_slug>/` with prefixed names, or a
++     team-owned MCP server.
++   - Every tool its agents are to have listed by name under `tools.<role>` in
++     `service.json`, the tools for every service included.
+    - A read-only database account, and indexed predicates.
+ 8. **Runbooks.** None at first. They are mined from casebooks later.
+ 9. **Pilot.** Add the service to `REJECTION_SERVICES_PILOT`, collect verdicts,
+@@ -2012,7 +2036,7 @@ exception and the stack trace. Section 10 lists what the lane needed.
+ | `REASON_CODE_DOCS_S3_PREFIX` | `nalanda/reason-codes` (exists) | 3 | Now actually used |
+ | `REASON_CODE_DOCS_S3_DOWNLOAD` | `false` | 3 | Fetch the documentation store from that prefix at start-up. Needs `REASON_CODE_DOCS_DIR` set and a bucket, or the API refuses to boot |
+ | `REASON_CODE_DOCS_REFRESH_SECONDS` | `0` (start-up only) | 3 | Periodic refresh of the documentation |
+-| `AGENT_TOOLS_COMMON` | empty | 4 | Undeclared tools from other teams' servers to treat as common |
++| `AGENT_TOOLS_COMMON` | empty | 4 | Tools to put in every service's scope beside what its pack lists, for example those of another team's server |
+ | `AGENT_DB_<KEY>_*` | -- | 4 | Per-database settings. `PROCESS_DB_*` remain the settings of key `process` |
+ | `RUNBOOK_SERVE_ALLOWLIST` | unchanged | 5 | Entries become `service:CODE`; a bare `CODE` means enu-biometric |
+ | `REDACT_JSON_KEYS` | the default list | 6 | JSON keys whose values are redacted |
+diff --git a/src/core/agent_factory.py b/src/core/agent_factory.py
+index f77971d..f8831f7 100644
+--- a/src/core/agent_factory.py
++++ b/src/core/agent_factory.py
+@@ -3,12 +3,11 @@ Every agent in the pipeline is a deep agent (`deepagents.create_deep_agent`).
+ 
+ One builder for both lanes, so every agent gets the same things:
+ 
+-- the tools its role gets from the MCP tool servers (src/tools/mcp_client.py;
+-  src/tools/mcp_config.py says which servers) -- for a rejection role, only
+-  those in scope for the service pack the agent is built for
+-  (MULTI_SERVICE_PLAN.md D7) -- with the system-prompt section describing
+-  them, beside any tools the orchestrator passes itself (queue_for_replay,
+-  add_learning_rule);
++- the MCP tools the service pack it is built for lists for its role
++  (MULTI_SERVICE_PLAN.md D7; src/tools/mcp_client.py selects them, and
++  src/tools/mcp_config.py says which servers serve them), with the
++  system-prompt section describing them, beside any tools the orchestrator
++  passes itself (queue_for_replay, add_learning_rule);
+ - when a docs server is configured (mcp_config, kind "docs"), the service
+   documentation tools, for the AGENT_DOCS_ROLES roles, with a SERVICE
+   DOCUMENTATION TOOLS section of their own after AVAILABLE TOOLS that names
+@@ -225,13 +224,13 @@ def system_prompt_for(role: str, system_prompt: str, pack: Optional[str] = None)
+ 
+ def build_agent(role: str, model, system_prompt: str, tools: Sequence = (), *,
+                 pack: Optional[str] = None):
+-    """Build the deep agent for `role` (one of agent_tools.AGENT_ROLES).
++    """Build the deep agent for `role` (one of agent_roles.AGENT_ROLES).
+ 
+-    `pack` is the service pack the agent is built for: a rejection role's MCP
+-    tools are the ones in scope for it, and it is required for those roles;
+-    a DLT role takes none (mcp_client.selection). `tools` are the role's
+-    explicit tools; its MCP tools are added here. Returns a compiled graph to
+-    invoke with {"messages": [...]}.
++    `pack` is the service pack the agent is built for, which lists its MCP
++    tools (mcp_client.selection). It is required for a rejection role; a DLT
++    role has one when its record was placed in a service. `tools` are the
++    role's explicit tools; its MCP tools are added here. Returns a compiled
++    graph to invoke with {"messages": [...]}.
+     """
+     registered = mcp_client.tools_for(role, pack)
+     explicit = list(tools)
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index 586b751..92d349b 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -1179,8 +1179,9 @@ def _build_agent():
+ 
+     for pack in prebuilt_packs:
+         agent_for("investigator", pack)
+-    # One LogFilter serves every service's packets, so it is scoped as an
+-    # unresolved packet is: to the tools for every service, and no other.
++    # One LogFilter serves every service's packets, so it is built for the
++    # pack an unresolved packet is analysed with, and gets the tools that pack
++    # lists for it.
+     log_filter_agent = build_agent("log_filter", llm, log_filter_prompt,
+                                    pack=service_registry.DEFAULT_PACK)
+     queue_tool = get_tool_by_name("queue_for_replay")
+diff --git a/src/core/agent_roles.py b/src/core/agent_roles.py
+new file mode 100644
+index 0000000..926feb3
+--- /dev/null
++++ b/src/core/agent_roles.py
+@@ -0,0 +1,20 @@
++"""
++The agents the pipeline builds, by role.
++
++The agent side's own names: a tool server knows none of them. Which tools each
++role is given is listed in the service packs (src/service_packs/README.md) and
++applied by src/tools/mcp_client.py.
++"""
++
++#: The roles that investigate one rejection packet. Their tools are scoped by
++#: the packet's service (MULTI_SERVICE_PLAN.md D7).
++SERVICE_ROLES = ("investigator", "reviewer", "synthesis", "log_filter")
++
++#: The DLT lane's roles. Scoped by service when a record is analysed with its
++#: service's pack, and by role alone when it is analysed with none
++#: (MULTI_SERVICE_PLAN.md Phase 8).
++DLT_ROLES = ("dlt_investigator", "dlt_reviewer", "dlt_synthesis")
++
++#: Every agent the pipeline builds: the rejection lane's four, then the DLT
++#: lane's three. These are also the `node` labels on the LLM metrics.
++AGENT_ROLES = SERVICE_ROLES + DLT_ROLES
+diff --git a/src/dlt/orchestrator.py b/src/dlt/orchestrator.py
+index a48fa7a..3beb708 100644
+--- a/src/dlt/orchestrator.py
++++ b/src/dlt/orchestrator.py
+@@ -18,13 +18,13 @@ The three agents are deep agents built by `core/agent_factory.py`, which
+ gives each the tools its role gets from the MCP tool servers. They are built
+ per service pack (MULTI_SERVICE_PLAN.md Phase 8): a record the DLT gate lets
+ through is analysed by agents built for its service -- that pack's `dlt.md` in
+-their system prompts, and the tools in its scope -- and any other record by
+-agents built for no pack, exactly as before. No tool is
+-meant for the dlt_* roles: the narrative here is stored per error code and
+-re-served to every record with the same failure signature, and a tool that
+-reads one packet's data would put that packet's facts into it. Should a tool
+-be given to them, what it returns joins the evidence block below, so the
+-Reviewer checks against it like any other evidence.
++their system prompts, and the tools it lists for them -- and any other record
++by agents built for no pack, exactly as before. No pack lists a tool for the
++dlt_* roles: the narrative here is stored per error code and re-served to
++every record with the same failure signature, and a tool that reads one
++packet's data would put that packet's facts into it. Should a pack give them
++one, what it returns joins the evidence block below, so the Reviewer checks
++against it like any other evidence.
+ """
+ import functools
+ import json
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 6772ce9..daad8ba 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -67,7 +67,7 @@ case, digits and hyphens, starting with a letter: `enu-biometric`.
+   "logs": {"app_names": ["enu-biometric"],
+            "k8s_match": {"name_contains": "enu-biometric"},
+            "also_search": [], "decision_vocabulary": "MAN_DEDUP"},
+-  "tools": {"include": [], "exclude": []},
++  "tools": {"investigator": ["get_request_tracker_status", "bio_get_parking_status"]},
+   "dlt": {"consumer_groups": [], "original_topics": [], "java_packages": []}
+ }
+ ```
+@@ -79,7 +79,7 @@ nothing.
+ 
+ | Field | Meaning |
+ |---|---|
+-| `tool_prefix` | Unique across the registry, `^[a-z][a-z0-9]{1,11}$`. Every tool scoped to this service alone is named `<prefix>_...`, and no other tool may start with it (Phase 4) |
++| `tool_prefix` | Unique across the registry, `^[a-z][a-z0-9]{1,11}$`. A tool that reads this service's own data is named `<prefix>_...`, and no other tool is (Phase 4). It gives no agent a tool; start-up uses it to remark on a pack listing another service's |
+ | `match.stages` | Values of `flowMetaData.stage`, compared case-insensitively |
+ | `match.sub_stages` | Values of `flowMetaData.subStage`. Empty means any. Non-empty narrows `stages`, so it needs at least one stage |
+ | `match.source_topics` | Regular expressions, each matched against the whole `sourceTopic`. Consulted only when the stage decides nothing |
+@@ -92,7 +92,8 @@ nothing.
+ | `logs.app_names`, `logs.k8s_match` | The service's Elasticsearch `application_name` values, which are also its Kubernetes app names, and how its pods are found (`name_contains` or `label_selector`, not both). A packet of the service searches these apps and nothing else of its own. `app_names` defaults to the service name. A `K8S_SERVICE_MAP` entry for an app overrides `k8s_match`, and namespaces stay in the environment |
+ | `logs.also_search` | Other registered services whose apps are searched too for this service's packets. Their own `also_search` is not followed |
+ | `logs.decision_vocabulary` | A regular expression, matched case-insensitively, OR-ed with the generic decision vocabulary for this service's packets and its catalog |
+-| `tools.include`, `tools.exclude` | Widen or narrow the service's tool scope by tool name (Phase 4). Never widen the roles a tool is for; `_default` takes no `include` |
++| `tools.<role>` | The exact names of the tools this service's agent of that role is given: `investigator`, `reviewer`, `synthesis`, `dlt_investigator`, `dlt_reviewer` or `dlt_synthesis`. A role not listed is given none (below) |
++| `tools.exclude` | Tools this service's agents are never given, whatever else would: how to take away a documentation tool, which no pack lists |
+ | `dlt.consumer_groups` | Kafka consumer groups whose dead-lettered records are this service's, compared exactly. Unique across services |
+ | `dlt.original_topics` | Anchored regexes over a dead-lettered record's original topic |
+ | `dlt.java_packages` | Java package prefixes of this service's code. The failure site's first frame a pack claims places the record, longest prefix first. Unique across services |
+@@ -192,20 +193,48 @@ to `REJECTION_SERVICES_ENABLED`. A name in both lists is a boot error.
+ 
+ ## Which tools a packet's agents get
+ 
+-A tool's toolset names the services it is for (`services`, published as
+-`uidai.crm/services`), or `"*"` for every service. An agent built for a pack
+-is offered a tool its role gets only when the tool names `"*"` or the pack's
+-service, or names no services and `AGENT_TOOLS_COMMON` lists it, or the pack's
+-`tools.include` lists it -- and never when its `tools.exclude` does. A
+-service's own tools live in `src/tools/agent_tools/<service_slug>/` (the
+-service name with non-alphanumerics as `_`); `enu-biometric`'s are the
+-`bio_*` process DB tools.
++The ones its pack lists, and no others. `tools.<role>` is the whole list for
++that role: the tool server serves every client the same tools and says nothing
++about who may use them, so a tool added to a server reaches no agent until a
++pack lists it here.
++
++To give an agent a tool, add its exact name (`python3 -m src.tools.agent_tools
++list` shows the ones this repository has) under the role, in each pack whose
++packets it is for, and check with `python3 -m src.tools.mcp_client list`. A new
++pack should list the tools for every service too, such as
++`get_request_tracker_status`: nothing is inherited. A listed tool whose
++database is switched off is not served, and the agent does without it.
++
++Why the shipped packs list tools for the `investigator` alone:
++
++- the Reviewer is given the Investigator's results as evidence, rather than
++  querying again, and the Synthesis works from the approved investigation;
++- the DLT agents' narrative is stored per error code and re-served to every
++  record with the same failure signature, so a tool that reads one packet's
++  data does not belong on a `dlt_*` role without a prompt change.
++
++The start-up check refuses a key that is not a role built for the pack, and
++`tools.include`, the form before 2026-12-03. It warns of a listed name this
++repository does not have, of a tool no pack lists, and of a tool named for
++another service (`bio_...` in another service's pack): on that service's
++packets its "no row" may mean nothing. That last one can be meant, and the
++agents then do get the tool.
++
++A deployment can narrow a role's list with `AGENT_TOOLS_<ROLE>`, or put another
++server's tools in every service's scope with `AGENT_TOOLS_COMMON`
++(`.env.example`).
++
++A service's own tools live in `src/tools/agent_tools/<service_slug>/` (the
++service name with non-alphanumerics as `_`); `enu-biometric`'s are the `bio_*`
++tools.
+ 
+ ## `_default`
+ 
+-It matches nothing, serves no tools of its own (`tool_prefix` is not allowed,
+-nor is `tools.include`: its agents get the `"*"` tools alone) and has
+-`rule_source.type` `none`. Its `policy.md` tells the agents that no
++It matches nothing, has no data of its own (`tool_prefix` is not allowed) and
++has `rule_source.type` `none`. Its `tools` lists the tools that mean the same
++for every service, and may list no tool named for one. The LogFilter is one
++agent for every packet and is built with this pack, so `log_filter` is a role
++only here; no DLT agent is. Its `policy.md` tells the agents that no
+ service-specific policy applies. It is used only when
+ `REJECTION_UNRESOLVED_SERVICE=default_pack` lets an unresolved packet through.
+ 
+@@ -259,6 +288,7 @@ records are acknowledged without analysis. Its agents then get:
+ - the pack's optional `dlt.md` as their SERVICE CONTEXT: what its crashes
+   usually mean, where its code and data live. It is checked like the other
+   markdown files.
+-- the tools in its scope.
++- the tools its `tools.dlt_investigator`, `tools.dlt_reviewer` and
++  `tools.dlt_synthesis` list: none in the shipped packs.
+ 
+ `policy.md` is not given to the DLT agents: it is written for rejections.
+diff --git a/src/service_packs/_default/service.json b/src/service_packs/_default/service.json
+index ee5d89e..84c4446 100644
+--- a/src/service_packs/_default/service.json
++++ b/src/service_packs/_default/service.json
+@@ -8,5 +8,7 @@
+     "source_topics": []
+   },
+   "rule_source": {"type": "none"},
+-  "tools": {"include": [], "exclude": []}
++  "tools": {
++    "investigator": ["get_request_tracker_status"]
++  }
+ }
+diff --git a/src/service_packs/enu-biometric/service.json b/src/service_packs/enu-biometric/service.json
+index 17af40b..eec8257 100644
+--- a/src/service_packs/enu-biometric/service.json
++++ b/src/service_packs/enu-biometric/service.json
+@@ -31,6 +31,26 @@
+     "also_search": [],
+     "decision_vocabulary": "biometric.*match|MAN_DEDUP|dedup.*reject|quality.*check.*fail"
+   },
+-  "tools": {"include": [], "exclude": []},
++  "tools": {
++    "investigator": [
++      "get_request_tracker_status",
++      "bio_get_packet_stage_summary",
++      "bio_get_packet_stage_timeline",
++      "bio_get_parking_status",
++      "bio_list_helper_records",
++      "bio_get_abis_candidates",
++      "bio_get_candidate_facts",
++      "bio_get_parking_match_verdicts",
++      "bio_get_update_checker_result",
++      "bio_get_helper_record_fields",
++      "bio_get_candidate_match_analysis",
++      "bio_get_demo_duplicate_verdicts",
++      "bio_get_candidate_dispositions",
++      "bio_get_refid_index",
++      "bio_get_uid_status",
++      "bio_get_enrolment_history",
++      "bio_get_reject_master_entry"
++    ]
++  },
+   "dlt": {"consumer_groups": [], "original_topics": [], "java_packages": ["com.uidai.enu.biometric"]}
+ }
+diff --git a/src/service_packs/enu-demographic/service.json b/src/service_packs/enu-demographic/service.json
+index 8cb445a..e07b50e 100644
+--- a/src/service_packs/enu-demographic/service.json
++++ b/src/service_packs/enu-demographic/service.json
+@@ -30,7 +30,9 @@
+     "also_search": [],
+     "decision_vocabulary": "Demographic Validations? (Passed|Failed)|same as (the )?master data|Same Dob day|UidMasterData data not found|Document provided is not (valid|active)|Address-PinCode Mapping|(RESIDENT|HOF|NRI|PKT)_[A-Z0-9_]*(INVALID|LIMIT_EXCEED|NOT_FOUND|MISMATCH|SAME_AS_MASTER_DATA|NOT_VALID_FOR|SAME_AS_RESIDENT_UID|AGE_GROUP_CHANGE|ABSENT_FOR|NOT_AVAILABLE|UPDATE_REQUIRED|FRAUD_ENROLMENT)|EXT_PKT_[A-Z_]+_(MISSING|EMPTY)"
+   },
+-  "tools": {"include": [], "exclude": []},
++  "tools": {
++    "investigator": ["get_request_tracker_status"]
++  },
+   "dlt": {
+     "consumer_groups": ["enu-demographic-cg"],
+     "original_topics": [
+diff --git a/src/tools/agent_tools/__init__.py b/src/tools/agent_tools/__init__.py
+index 66d9c1c..cce176a 100644
+--- a/src/tools/agent_tools/__init__.py
++++ b/src/tools/agent_tools/__init__.py
+@@ -1,21 +1,24 @@
+ """
+-The tools this repository serves to agents, discovered from this package.
++The tools this repository serves, discovered from this package.
+ 
+ Every tool here is served over MCP by `src/tools/mcp_server.py`, and every
+ agent -- the deep agents in both lanes -- reaches it only through MCP
+ (`src/tools/mcp_client.py`). This package is therefore the *server side*: it
+-declares tools. Which agent gets which tool, how the tools are described in a
+-prompt, and how their results are kept as evidence are decided by the client,
+-from what the server lists.
++declares tools, and names no agent and no service. Which agent gets which
++tool, for which service's packets, is decided on the agent side, by the exact
++tool names each service pack lists (`src/service_packs/README.md`); so are how
++the tools are described in a prompt and how their results are kept as
++evidence.
+ 
+ Adding a tool
+ -------------
+ Create a module -- any name that does not start with "_" -- in the
+-subpackage of the service it is for, `agent_tools/<service_slug>/` (the
+-service name with every character outside [a-z0-9] turned into "_", since a
+-Python package name cannot hold a hyphen: enu-biometric's tools live in
+-`agent_tools/enu_biometric/`), or in `agent_tools/common/` for a tool whose
+-meaning holds for every service. Then decorate plain functions:
++subpackage of the service whose own data it reads,
++`agent_tools/<service_slug>/` (the service name with every character outside
++[a-z0-9] turned into "_", since a Python package name cannot hold a hyphen:
++enu-biometric's tools live in `agent_tools/enu_biometric/`), or in
++`agent_tools/common/` for a tool whose meaning holds for every service. Then
++decorate plain functions:
+ 
+     import json
+ 
+@@ -23,8 +26,6 @@ meaning holds for every service. Then decorate plain functions:
+ 
+     MY_TOOLS = Toolset(
+         name="my_tools",
+-        agents=("investigator",),
+-        services=("enu-biometric",),
+         guidance="When to use these tools and how to read their results. "
+                  "Added to the system prompt of every agent that gets one.",
+         read_only=True,
+@@ -35,30 +36,22 @@ meaning holds for every service. Then decorate plain functions:
+         '''What this returns and when to use it. The model reads this.'''
+         return json.dumps({"refid": refid})
+ 
+-That is the whole change. The next time the tool server starts it serves the
+-new tool, and every role in `agents` gets it for a packet of a service in
+-`services`. A toolset's `enabled` callable (default: always on) is checked
+-when the server starts; a disabled toolset is not served at all. Several
+-modules can share one toolset by importing it; a module whose name starts
+-with "_" is a helper, never scanned, and so is a subpackage whose name does.
+-
+-Which services a tool is for (MULTI_SERVICE_PLAN.md D7, D8)
+-------------------------------------------------------------
+-`services` names the services whose packets may be investigated with the
+-toolset's tools, or is `("*",)` for a tool whose meaning holds for every
+-service. The scope is enforced when an agent is built, never left to a tool's
+-description. A toolset that names no services reaches no service's agents
+-unless AGENT_TOOLS_COMMON or a pack's `tools.include` names its tools; it
+-still reaches the DLT roles, which are not scoped by service.
+-
+-A toolset scoped to exactly one service names every tool with that service's
+-`tool_prefix` and an underscore (`bio_...` for enu-biometric); any other
+-toolset's tool names carry no registered service's prefix. Tool names are
+-global across servers, so the prefix is what keeps one service's tool from
+-silently replacing another's. Boot validation (`scope_problems`, run by
+-main_api) refuses a toolset naming an unregistered service and a tool
+-breaking the prefix rule; two modules registering one tool name fail
+-discovery itself.
++The next time the tool server starts it serves the new tool. No agent has it
++yet: list its name in the packs whose agents are to have it, under the role
++(`tools.investigator` in `src/service_packs/<service>/service.json`). A
++toolset's `enabled` callable (default: always on) is checked when the server
++starts; a disabled toolset is not served at all. Several modules can share one
++toolset by importing it; a module whose name starts with "_" is a helper,
++never scanned, and so is a subpackage whose name does.
++
++Naming a tool (MULTI_SERVICE_PLAN.md D8)
++-----------------------------------------
++A tool that reads one service's own data is named with that service's
++`tool_prefix` and an underscore (`bio_...` for enu-biometric), and any other
++tool's name carries no service's prefix. Tool names are global across
++servers, so the prefix keeps one service's tool from silently replacing
++another's; and no other service's pack can list a tool that carries it. Two
++modules registering one tool name fail discovery.
+ 
+ `python3 -m src.tools.agent_tools list` shows what is registered here, and
+ `... call <tool> '<json>'` runs one tool in-process, without a server, which
+@@ -71,14 +64,10 @@ What the decorator gives every tool
+   argument schema, so both are written for the model.
+ - An exception inside the tool becomes a result saying the tool failed and
+   read nothing, rather than an error that could fail a whole agent run.
+-- The toolset's roles, services, guidance and read-only flag travel with the
+-  tool in its MCP listing (`_meta` and annotations), which is how a client
+-  that has none of this code still knows who the tool is for.
++- The toolset's name, guidance and read-only flag travel with the tool in its
++  MCP listing (`_meta` and annotations), which is how a client that has none
++  of this code still knows how to use it.
+ - The decorated function is returned unchanged, for Python callers and tests.
+-
+-The DLT roles' prompts forbid per-packet evidence (their narrative is served
+-to every record with the same failure signature), so a tool that reads one
+-packet's data does not belong on a dlt_* role without a prompt change.
+ """
+ import functools
+ import importlib
+@@ -93,24 +82,9 @@ from typing import Callable, Optional
+ from langchain_core.tools import BaseTool, StructuredTool
+ 
+ from src.utils.logging_config import get_logger
+-from src.utils.service_registry import ALL_SERVICES, is_service_name
+ 
+ logger = get_logger(__name__)
+ 
+-#: The roles that investigate one rejection packet. Their tools are scoped by
+-#: the packet's service (MULTI_SERVICE_PLAN.md D7).
+-SERVICE_ROLES = ("investigator", "reviewer", "synthesis", "log_filter")
+-
+-#: The DLT lane's roles. Scoped by service when a record is analysed with its
+-#: service's pack, and by role alone when it is analysed with none
+-#: (MULTI_SERVICE_PLAN.md Phase 8).
+-DLT_ROLES = ("dlt_investigator", "dlt_reviewer", "dlt_synthesis")
+-
+-#: Every agent the pipeline builds: the rejection lane's four, then the DLT
+-#: lane's three. These are also the `node` labels on the LLM metrics, and the
+-#: roles a tool's listing names in its `_meta`.
+-AGENT_ROLES = SERVICE_ROLES + DLT_ROLES
+-
+ #: Names a tool may not take: the deep-agent built-ins every agent already
+ #: has, and the two tools the orchestrator passes explicitly. A clash would
+ #: silently shadow one of them.
+@@ -130,46 +104,24 @@ def _always() -> bool:
+ 
+ @dataclass(frozen=True)
+ class Toolset:
+-    """A group of tools that share a default audience, a switch and guidance.
+-
+-    `agents` are the roles that get the tools by default. `services` are the
+-    services whose packets they are for, or `("*",)` for every service; empty
+-    means undeclared (see the module docstring). `guidance` is added to the
+-    system prompt of every agent that gets at least one of them. `enabled` is
+-    checked when the server starts. `read_only` is published to clients as
+-    the MCP read-only hint; it defaults to False, because claiming a tool
+-    cannot change anything is the one mistake a client may act on.
++    """A group of tools that share a switch and guidance.
++
++    It says nothing of who may use them (see the module docstring).
++    `guidance` is added to the system prompt of every agent that gets at
++    least one of them. `enabled` is checked when the server starts.
++    `read_only` is published to clients as the MCP read-only hint; it
++    defaults to False, because claiming a tool cannot change anything is the
++    one mistake a client may act on.
+     """
+ 
+     name: str
+-    agents: tuple
+     guidance: str = ""
+     enabled: Callable[[], bool] = _always
+     read_only: bool = False
+-    services: tuple = ()
+ 
+     def __post_init__(self):
+         if not isinstance(self.name, str) or not _NAME.match(self.name):
+             raise ValueError(f"Toolset name {self.name!r} must match {_NAME.pattern}.")
+-        agents = (self.agents,) if isinstance(self.agents, str) else tuple(self.agents)
+-        unknown = [role for role in agents if role not in AGENT_ROLES]
+-        if unknown:
+-            raise ValueError(f"Toolset {self.name!r} names unknown agent role(s) "
+-                             f"{unknown}; the roles are {list(AGENT_ROLES)}.")
+-        object.__setattr__(self, "agents", agents)
+-
+-        services = (self.services,) if isinstance(self.services, str) \
+-            else tuple(self.services)
+-        malformed = [service for service in services
+-                     if service != ALL_SERVICES and not is_service_name(service)]
+-        if malformed:
+-            raise ValueError(f"Toolset {self.name!r} names malformed service(s) "
+-                             f"{malformed}; name services as their packs do, or "
+-                             f"{ALL_SERVICES!r} for every service.")
+-        if ALL_SERVICES in services and len(services) > 1:
+-            raise ValueError(f"Toolset {self.name!r}: {ALL_SERVICES!r} already means "
+-                             f"every service, so it stands alone.")
+-        object.__setattr__(self, "services", tuple(dict.fromkeys(services)))
+ 
+ 
+ @dataclass(frozen=True)
+@@ -340,8 +292,6 @@ def describe() -> list:
+         "name": entry.tool.name,
+         "toolset": entry.toolset.name,
+         "enabled": is_enabled(entry.toolset),
+-        "default_agents": list(entry.toolset.agents),
+-        "services": list(entry.toolset.services),
+         "read_only": entry.toolset.read_only,
+         "module": entry.module,
+         "summary": entry.tool.description.splitlines()[0],
+@@ -355,47 +305,3 @@ def validate() -> list:
+     except Exception as e:
+         return [str(e)]
+     return []
+-
+-
+-def scope_problems(registry=None) -> tuple:
+-    """(errors, warnings) in the local tools' service scopes, for
+-    `service_registry.validate()` -- which main_api runs at boot -- since they
+-    can only be judged against the registry (MULTI_SERVICE_PLAN.md 5.7).
+-
+-    Every registered tool is checked, enabled or not: a scope that is wrong
+-    must fail the deploy that ships it, not the later one that switches the
+-    toolset on. Errors: a toolset names a service with no valid pack; a tool
+-    breaks the prefix rule (D8); two modules register one tool name (which
+-    fails discovery). Warning: a toolset for a service-scoped role declares no
+-    services, so it reaches no service unless configured to.
+-    """
+-    from src.utils import service_registry
+-
+-    registry = registry or service_registry.load()
+-    try:
+-        discover()
+-    except Exception as e:
+-        return [str(e)], []
+-
+-    errors, warnings, checked = [], [], set()
+-    for entry in entries():
+-        toolset = entry.toolset
+-        if toolset not in checked:
+-            checked.add(toolset)
+-            for service in toolset.services:
+-                if service != ALL_SERVICES and not registry.is_registered(service):
+-                    errors.append(f"Toolset {toolset.name!r} ({entry.module}) names "
+-                                  f"service {service!r}, which has no valid pack "
+-                                  f"in {registry.root}.")
+-            scoped_roles = [role for role in toolset.agents if role in SERVICE_ROLES]
+-            if not toolset.services and scoped_roles:
+-                warnings.append(f"Toolset {toolset.name!r} ({entry.module}) is for "
+-                                f"{scoped_roles} but names no services, so it "
+-                                f"reaches no service's packets unless "
+-                                f"AGENT_TOOLS_COMMON or a pack's tools.include "
+-                                f"names its tools.")
+-        problem = service_registry.tool_prefix_error(entry.tool.name,
+-                                                     toolset.services, registry)
+-        if problem:
+-            errors.append(f"{problem} ({entry.module})")
+-    return errors, warnings
+diff --git a/src/tools/agent_tools/__main__.py b/src/tools/agent_tools/__main__.py
+index ae9d83b..3d9f207 100644
+--- a/src/tools/agent_tools/__main__.py
++++ b/src/tools/agent_tools/__main__.py
+@@ -4,12 +4,11 @@ Operator CLI for the tools registered in this package, in-process.
+     python3 -m src.tools.agent_tools list
+     python3 -m src.tools.agent_tools call bio_get_packet_stage_summary '{"refid": "<refId>"}'
+ 
+-`list` shows every registered tool, its toolset, whether that toolset is
+-switched on, and the roles and services it names. `call` runs one tool in
+-this process -- same argument validation, same output as the server -- which
+-is the quickest way to develop a tool against a real system. No MCP server is
+-involved; to see what the agents actually get through MCP, use
+-`python3 -m src.tools.mcp_client`.
++`list` shows every registered tool, its toolset and whether that toolset is
++switched on. `call` runs one tool in this process -- same argument validation,
++same output as the server -- which is the quickest way to develop a tool
++against a real system. No MCP server is involved; to see what each agent is
++actually given through MCP, use `python3 -m src.tools.mcp_client`.
+ 
+ Exit codes:
+     0  done
+diff --git a/src/tools/agent_tools/common/__init__.py b/src/tools/agent_tools/common/__init__.py
+index 39d6bdd..504580e 100644
+--- a/src/tools/agent_tools/common/__init__.py
++++ b/src/tools/agent_tools/common/__init__.py
+@@ -1,12 +1,11 @@
+ """
+-Tools whose meaning holds for every service (MULTI_SERVICE_PLAN.md D7).
++Tools whose meaning holds for every service (MULTI_SERVICE_PLAN.md D8).
+ 
+-A toolset here declares `services=("*",)`, and its tool names carry no
+-service's prefix (D8). Such a tool is offered to every service's packets --
+-unresolved ones admitted with the `_default` pack included -- so it must not
+-read, or describe, anything one service alone has. A tool for one service
+-belongs in that service's own package, `agent_tools/<service_slug>/`, even
+-when the database it reads is shared.
++Their names carry no service's prefix, so any service's pack may list them --
++`_default`, for unresolved packets, included -- and such a tool must not read,
++or describe, anything one service alone has. A tool for one service belongs in
++that service's own package, `agent_tools/<service_slug>/`, even when the
++database it reads is shared.
+ 
+ - `request_tracker.py`: RSMS's request_tracker in uidprocessv2_2 -- which
+   pipeline stage a packet is at, whether that stage rejected it, how long it
+diff --git a/src/tools/agent_tools/common/request_tracker.py b/src/tools/agent_tools/common/request_tracker.py
+index dd9d7bd..639f222 100644
+--- a/src/tools/agent_tools/common/request_tracker.py
++++ b/src/tools/agent_tools/common/request_tracker.py
+@@ -9,11 +9,12 @@ checked state machine. `sid` and `refid` are each unique: the table keeps one
+ row per packet, overwritten as the packet moves on, so it says where the
+ packet is now, not where it has been.
+ 
+-The table is pipeline-wide, so the tool is for every service's packets
+-(`services=("*",)`) and its name carries no service prefix. It lives in
+-uidprocessv2_2, the database enu-biometric's tools read: `declare` returns
+-that same `process` database -- one pool, one breaker, one PROCESS_DB_ENABLED
+-switch -- and refuses a declaration that disagrees with theirs.
++The table is pipeline-wide: every stage service reports to it, so the tool
++means the same for any service's packet and its name carries no service
++prefix. The table lives in uidprocessv2_2, the database enu-biometric's tools
++read: `declare` returns that same `process` database -- one pool, one breaker,
++one PROCESS_DB_ENABLED switch -- and refuses a declaration that disagrees with
++theirs.
+ 
+ Most of the row is the resident's (name, mobile, email, PIN, GPS, HOF and
+ introducer UIDs, payment and appointment details). None of it is selected:
+@@ -89,16 +90,10 @@ def is_enabled() -> bool:
+ 
+ REQUEST_TRACKER = Toolset(
+     name="request_tracker",
+-    # The per-packet investigation only, as with the process DB tools: the
+-    # Reviewer gets these results as evidence, and the DLT lane's narrative
+-    # is per error code, which one packet's row must not leak into.
+-    agents=("investigator",),
+     guidance=GUIDANCE,
+     enabled=is_enabled,
+     # One SELECT on a READ ONLY session.
+     read_only=True,
+-    # Every stage service reports here, so it means the same for any packet.
+-    services=("*",),
+ )
+ 
+ 
+diff --git a/src/tools/agent_tools/enu_biometric/__init__.py b/src/tools/agent_tools/enu_biometric/__init__.py
+index 5d38ff9..287e1cb 100644
+--- a/src/tools/agent_tools/enu_biometric/__init__.py
++++ b/src/tools/agent_tools/enu_biometric/__init__.py
+@@ -1,10 +1,11 @@
+ """
+-enu-biometric's own tools (MULTI_SERVICE_PLAN.md D7, D8).
++enu-biometric's own tools (MULTI_SERVICE_PLAN.md D8).
+ 
+-Every toolset here is scoped to `services=("enu-biometric",)`, so no other
+-service's packet is offered these tools, and every tool is named with the
+-service's `tool_prefix`, `bio_`. The package name is the service name with
+-its hyphen turned into an underscore, which a Python package name needs.
++They read the service's own tables, or shared ones by its rules, so every tool
++is named with the service's `tool_prefix`, `bio_`. The package name is the
++service name with its hyphen turned into an underscore, which a Python package
++name needs. Which agents are given them is listed in the service's pack
++(`src/service_packs/enu-biometric/service.json`), not here.
+ 
+ - `_process_db.py`: the `process_db` toolset and the process database
+   (uidprocessv2_2) it reads, through the shared read-only layer.
+diff --git a/src/tools/agent_tools/enu_biometric/_index_master_db.py b/src/tools/agent_tools/enu_biometric/_index_master_db.py
+index e369424..afcc4fd 100644
+--- a/src/tools/agent_tools/enu_biometric/_index_master_db.py
++++ b/src/tools/agent_tools/enu_biometric/_index_master_db.py
+@@ -15,9 +15,9 @@ service's own statements show (`from ref_index_36 ... where
+ refid='363e1a43-...'`). Each table indexes refid uniquely, so a lookup reads
+ one row by its unique key.
+ 
+-Other ENU services read the same index, but the toolset is enu-biometric's
+-(MULTI_SERVICE_PLAN.md D7, D9: a common database does not make a common
+-tool), so its tool carries the `bio_` prefix (D8). Off unless
++Other ENU services read the same index, but the tool applies enu-biometric's
++rules to it (MULTI_SERVICE_PLAN.md D9: a common database does not make a
++common tool), so it carries the `bio_` prefix (D8). Off unless
+ AGENT_DB_INDEX_MASTER_ENABLED=true.
+ """
+ import re
+@@ -60,13 +60,10 @@ def is_enabled() -> bool:
+ 
+ INDEX_MASTER_DB = Toolset(
+     name="index_master_db",
+-    # The per-packet investigation only, as with the process DB tools.
+-    agents=("investigator",),
+     guidance=GUIDANCE,
+     enabled=is_enabled,
+     # Every statement is a SELECT on a READ ONLY session.
+     read_only=True,
+-    services=("enu-biometric",),
+ )
+ 
+ 
+diff --git a/src/tools/agent_tools/enu_biometric/_process_db.py b/src/tools/agent_tools/enu_biometric/_process_db.py
+index e575d7a..2e5b458 100644
+--- a/src/tools/agent_tools/enu_biometric/_process_db.py
++++ b/src/tools/agent_tools/enu_biometric/_process_db.py
+@@ -12,10 +12,9 @@ statement filters on `refid`, which all three tables index; bio_stage_tracker
+ is past a billion rows, so an unindexed predicate on it would be a full scan
+ of a table the pipeline is writing to.
+ 
+-The toolset is scoped to enu-biometric alone (MULTI_SERVICE_PLAN.md D7), so
+-its tools carry that service's prefix, `bio_` (D8), and no other service's
+-packet is ever offered them. Off unless PROCESS_DB_ENABLED=true; while off,
+-the toolset is not offered to any agent at all.
++These are enu-biometric's own tables, so the tools carry that service's
++prefix, `bio_` (MULTI_SERVICE_PLAN.md D8). Off unless PROCESS_DB_ENABLED=true;
++while off, the toolset is not served at all.
+ """
+ from src.tools.agent_tools import Toolset
+ from src.tools.agent_tools._database import (  # noqa: F401 -- re-exported for the tool modules
+@@ -79,16 +78,10 @@ def is_enabled() -> bool:
+ 
+ PROCESS_DB = Toolset(
+     name="process_db",
+-    # The per-packet investigation only. The Reviewer is given these results
+-    # as evidence rather than querying again, and the DLT lane's narrative is
+-    # per error code, which packet rows must not leak into.
+-    agents=("investigator",),
+     guidance=GUIDANCE,
+     enabled=is_enabled,
+     # Every statement is a SELECT on a READ ONLY session.
+     read_only=True,
+-    # enu-biometric's own tables: meaningless for any other service's packet.
+-    services=("enu-biometric",),
+ )
+ 
+ 
+diff --git a/src/tools/agent_tools/enu_biometric/_process_v1_db.py b/src/tools/agent_tools/enu_biometric/_process_v1_db.py
+index 3c34907..8ff6e78 100644
+--- a/src/tools/agent_tools/enu_biometric/_process_v1_db.py
++++ b/src/tools/agent_tools/enu_biometric/_process_v1_db.py
+@@ -10,10 +10,10 @@ own settings (AGENT_DB_PROCESS_V1_*), its own engine and its own circuit
+ breaker (agent_db_process_v1_breaker), so an outage of either database cannot
+ trip the other's breaker. Every statement filters on an indexed refId column.
+ 
+-The toolset is scoped to enu-biometric alone (MULTI_SERVICE_PLAN.md D7), so
+-its tools carry that service's prefix, `bio_` (D8). Off unless
++These are enu-biometric's own tables, so the tools carry that service's
++prefix, `bio_` (MULTI_SERVICE_PLAN.md D8). Off unless
+ AGENT_DB_PROCESS_V1_ENABLED=true, whatever PROCESS_DB_ENABLED says; while off,
+-the toolset is not offered to any agent at all.
++the toolset is not served at all.
+ """
+ from src.tools.agent_tools import Toolset
+ from src.tools.agent_tools._database import (  # noqa: F401 -- re-exported for the tool modules
+@@ -63,17 +63,10 @@ def is_enabled() -> bool:
+ 
+ PROCESS_V1_DB = Toolset(
+     name="process_v1_db",
+-    # The per-packet investigation only, as with the process DB tools: the
+-    # Reviewer is given these results as evidence rather than querying again,
+-    # and the DLT lane's narrative is per error code, which packet rows must
+-    # not leak into.
+-    agents=("investigator",),
+     guidance=GUIDANCE,
+     enabled=is_enabled,
+     # Every statement is a SELECT on a READ ONLY session.
+     read_only=True,
+-    # enu-biometric's own tables: meaningless for any other service's packet.
+-    services=("enu-biometric",),
+ )
+ 
+ 
+diff --git a/src/tools/agent_tools/enu_biometric/_uid_v2_db.py b/src/tools/agent_tools/enu_biometric/_uid_v2_db.py
+index 76ac578..327ab89 100644
+--- a/src/tools/agent_tools/enu_biometric/_uid_v2_db.py
++++ b/src/tools/agent_tools/enu_biometric/_uid_v2_db.py
+@@ -17,10 +17,10 @@ tool must not hand one out. `run_by_refid` resolves the refId on index_master
+ than a bound value and the name of its shard, and since that name is two of
+ its digits, the shard is not returned either.
+ 
+-Scoped to enu-biometric (MULTI_SERVICE_PLAN.md D7), prefix `bio_` (D8).
+-Served only while both this database and index_master are on
+-(AGENT_DB_UID_V2_ENABLED and AGENT_DB_INDEX_MASTER_ENABLED), since every
+-lookup starts at the index.
++The tools apply enu-biometric's rules, hence the prefix `bio_`
++(MULTI_SERVICE_PLAN.md D8). Served only while both this database and
++index_master are on (AGENT_DB_UID_V2_ENABLED and
++AGENT_DB_INDEX_MASTER_ENABLED), since every lookup starts at the index.
+ """
+ import re
+ 
+@@ -78,13 +78,10 @@ def is_enabled() -> bool:
+ 
+ UID_V2_DB = Toolset(
+     name="uid_v2_db",
+-    # The per-packet investigation only, as with the process DB tools.
+-    agents=("investigator",),
+     guidance=GUIDANCE,
+     enabled=is_enabled,
+     # Every statement is a SELECT on a READ ONLY session.
+     read_only=True,
+-    services=("enu-biometric",),
+ )
+ 
+ 
+diff --git a/src/tools/agent_tools/enu_biometric/eid_reject_master.py b/src/tools/agent_tools/enu_biometric/eid_reject_master.py
+index bbe9036..d3b3481 100644
+--- a/src/tools/agent_tools/enu_biometric/eid_reject_master.py
++++ b/src/tools/agent_tools/enu_biometric/eid_reject_master.py
+@@ -16,8 +16,9 @@ schema, and the statement names the refId's shard. Its own settings
+ (AGENT_DB_REJECT_MASTER_*), its own engine and its own circuit breaker
+ (agent_db_reject_master_breaker). The rest of the row is the resident's --
+ name, date of birth, gender, guardian, mobile, email, proofs -- and none of
+-it is selected. Scoped to enu-biometric (MULTI_SERVICE_PLAN.md D7), prefix
+-`bio_` (D8); off unless AGENT_DB_REJECT_MASTER_ENABLED=true.
++it is selected. The tool applies enu-biometric's rule, hence the prefix
++`bio_` (MULTI_SERVICE_PLAN.md D8); off unless
++AGENT_DB_REJECT_MASTER_ENABLED=true.
+ """
+ import re
+ 
+@@ -56,13 +57,10 @@ def is_enabled() -> bool:
+ 
+ REJECT_MASTER_DB = Toolset(
+     name="reject_master_db",
+-    # The per-packet investigation only, as with the process DB tools.
+-    agents=("investigator",),
+     guidance=GUIDANCE,
+     enabled=is_enabled,
+     # Every statement is a SELECT on a READ ONLY session.
+     read_only=True,
+-    services=("enu-biometric",),
+ )
+ 
+ 
+diff --git a/src/tools/mcp_client.py b/src/tools/mcp_client.py
+index e4e0530..f3d9854 100644
+--- a/src/tools/mcp_client.py
++++ b/src/tools/mcp_client.py
+@@ -16,32 +16,28 @@ arrives costs that packet its tools, not every packet until a restart.
+ 
+ Which role gets which tool, for which service
+ ---------------------------------------------
+-By default, the roles a tool's listing names under `_meta` (mcp_config.
+-META_AGENTS) -- what the toolset in src/tools/agent_tools declared. A tool
+-whose listing names no roles, which is any tool from a server that does not
+-know this repository, goes to no role until AGENT_TOOLS_<ROLE> names it.
+-AGENT_TOOLS_<ROLE> replaces a role's selection outright: a comma-separated
+-list of tool names, or `none`.
+-
+-The rejection lane's roles are then scoped by the packet's service
+-(MULTI_SERVICE_PLAN.md D7, 5.6): an agent for service S gets only the tools
+-whose listing names S or "*" (mcp_config.META_SERVICES), the undeclared tools
+-AGENT_TOOLS_COMMON names, and the tools S's pack includes -- less those it
+-excludes. Nothing widens that scope: not AGENT_TOOLS_<ROLE>, and not a tool's
+-description. The `_default` pack, for unresolved packets, gets the "*" tools
+-alone. The DLT roles are not scoped by service yet (Phase 8), so they take
+-none. Tool names are global across servers, and a tool scoped to one service
+-carries that service's prefix (D8): a served tool that breaks the prefix rule
+-is left out of the catalog like a reserved name.
++That is decided here, on the agent side, and by nothing a server publishes:
++the servers serve every client the same tools. The agent of a role built for
++the pack of service S gets the tools that pack's `service.json` lists for the
++role, `tools.<role>`, by exact name (MULTI_SERVICE_PLAN.md D7;
++src/service_packs/README.md) -- as far as a server serves them. So a tool
++added to a server reaches no agent until a pack lists it. The `_default` pack,
++for unresolved packets, has a list of its own.
++
++AGENT_TOOLS_<ROLE> replaces the packs' lists for a role, in this deployment: a
++comma-separated list of tool names, or `none`. For service S it can only
++choose within S's scope (`in_scope`): the tools S's pack lists for any role
++and those AGENT_TOOLS_COMMON names, less the pack's `tools.exclude`. A DLT
++role is scoped the same way when its record is analysed with a pack. With no
++pack there is no list and no scope, so it gets what AGENT_TOOLS_<ROLE> names.
+ 
+ Documentation servers
+ ---------------------
+ A server of kind "docs" (mcp_config) serves the DROA service documentation
+-corpus and publishes none of this repository's `_meta`. Its tools are
+-catalogued as tools for every service ("*") and for the AGENT_DOCS_ROLES
+-roles; AGENT_TOOLS_<ROLE> governs only the other servers' tools, and names a
+-docs tool only as an error. A pack's `tools.exclude` still removes one. They
+-differ from the other tools in two ways:
++corpus. Its tools are for every service and for the AGENT_DOCS_ROLES roles, so
++no pack lists them; AGENT_TOOLS_<ROLE> governs only the other servers' tools,
++and names a docs tool only as an error. A pack's `tools.exclude` still removes
++one. They differ from the other tools in two ways:
+ 
+ - the prompt lists them in a section of their own (DOCS_HEADING, with
+   DOCS_GUIDANCE and the service to read), never under COMMON_RULES, which is
+@@ -76,8 +72,9 @@ from typing import Optional
+ 
+ from langchain_core.tools import BaseTool, StructuredTool
+ 
++from src.core.agent_roles import AGENT_ROLES, DLT_ROLES, SERVICE_ROLES
+ from src.tools import mcp_config
+-from src.tools.agent_tools import AGENT_ROLES, DLT_ROLES, RESERVED_TOOL_NAMES, SERVICE_ROLES
++from src.tools.agent_tools import RESERVED_TOOL_NAMES
+ from src.utils import service_registry
+ from src.utils.logging_config import get_logger
+ 
+@@ -86,9 +83,9 @@ logger = get_logger(__name__)
+ ENV_ROLE_PREFIX = "AGENT_TOOLS_"
+ _NONE = "none"
+ 
+-#: Undeclared tools -- a listing that names no services, as any tool from a
+-#: server that does not know this repository's metadata -- to treat as tools
+-#: for every service. A comma-separated list of tool names.
++#: Tools in every service's scope, whatever its pack lists, for example those of
++#: another team's server. A comma-separated list of tool names. It gives no
++#: role a tool by itself: AGENT_TOOLS_<ROLE> then names it.
+ ENV_COMMON = "AGENT_TOOLS_COMMON"
+ 
+ #: Heading of the system-prompt section listing a role's tools. The agent
+@@ -181,12 +178,8 @@ class RemoteTool:
+     description: str
+     input_schema: dict
+     toolset: Optional[str] = None
+-    agents: tuple = ()
+     guidance: str = ""
+     read_only: Optional[bool] = None
+-    #: The services whose packets the tool is for; ("*",) for every service,
+-    #: () when the listing names none.
+-    services: tuple = ()
+ 
+     @property
+     def is_docs(self) -> bool:
+@@ -269,15 +262,6 @@ def load_catalog() -> Catalog:
+                 logger.error("Ignoring a served tool whose name another server "
+                              "already uses", server=server.name, tool=remote.name)
+                 continue
+-            # The prefix rule holds for every server's tools (D8). This
+-            # repository's own are checked at boot; another team's server can
+-            # only be checked once it lists them.
+-            problem = service_registry.tool_prefix_error(remote.name, remote.services)
+-            if problem:
+-                logger.error("Ignoring a served tool that breaks the tool prefix "
+-                             "rule", server=server.name, tool=remote.name,
+-                             detail=problem)
+-                continue
+             seen.add(remote.name)
+             tools.append(remote)
+     logger.info("Agent tool catalog loaded", servers=[s.name for s in configured],
+@@ -287,21 +271,13 @@ def load_catalog() -> Catalog:
+ 
+ 
+ def _remote_tool(server: mcp_config.ServerConfig, tool) -> RemoteTool:
++    """A listed tool as the catalog keeps it. How to use it is read from the
++    listing; who may use it never is, whatever its `_meta` says."""
+     meta = tool.meta or {}
+-    agents = meta.get(mcp_config.META_AGENTS)
+-    agents = tuple(role for role in agents if role in AGENT_ROLES) \
+-        if isinstance(agents, list) else ()
+-    services = meta.get(mcp_config.META_SERVICES)
+-    services = tuple(dict.fromkeys(service.strip() for service in services
+-                                   if isinstance(service, str) and service.strip())) \
+-        if isinstance(services, list) else ()
+     toolset = meta.get(mcp_config.META_TOOLSET)
+     guidance = meta.get(mcp_config.META_GUIDANCE)
+     if server.kind == mcp_config.KIND_DOCS:
+-        # A docs server knows nothing of this repository: its tools are for
+-        # every service, and the roles are this deployment's choice.
+-        agents = mcp_config.docs_roles()
+-        services = (service_registry.ALL_SERVICES,)
++        # A docs server knows nothing of this repository.
+         toolset = toolset if isinstance(toolset, str) and toolset.strip() else DOCS_TOOLSET
+         guidance = guidance if isinstance(guidance, str) and guidance.strip() \
+             else DOCS_GUIDANCE
+@@ -312,10 +288,8 @@ def _remote_tool(server: mcp_config.ServerConfig, tool) -> RemoteTool:
+         description=tool.description or "",
+         input_schema=dict(tool.input_schema or {"type": "object", "properties": {}}),
+         toolset=toolset if isinstance(toolset, str) else None,
+-        agents=agents,
+         guidance=guidance if isinstance(guidance, str) else "",
+         read_only=annotations.read_only_hint if annotations is not None else None,
+-        services=services,
+     )
+ 
+ 
+@@ -480,9 +454,8 @@ def _common_names() -> frozenset:
+ 
+ def _check_scope(role: str, service: Optional[str]) -> None:
+     """A rejection role is always scoped by a service. A DLT role is scoped by
+-    one when its record was analysed with its service's pack, and keeps the
+-    role-only selection otherwise (MULTI_SERVICE_PLAN.md Phase 8); it has no
+-    `_default` pack."""
++    one when its record was analysed with its service's pack, and by none
++    otherwise (MULTI_SERVICE_PLAN.md Phase 8); it has no `_default` pack."""
+     if role not in AGENT_ROLES:
+         raise ValueError(f"Unknown agent role {role!r}; the roles are {list(AGENT_ROLES)}.")
+     if role in SERVICE_ROLES and not service:
+@@ -498,20 +471,14 @@ def in_scope(tool: RemoteTool, service: str) -> bool:
+     """Whether `tool` may be offered for a packet analysed with the pack
+     `service` (MULTI_SERVICE_PLAN.md 5.6).
+ 
+-    Yes when its listing names every service ("*") or this one, or it names
+-    none and AGENT_TOOLS_COMMON lists it, or the pack's `tools.include` lists
+-    it; never when the pack's `tools.exclude` does. The `_default` pack is no
+-    service a tool can name, so an unresolved packet gets the tools for every
+-    service alone.
++    Yes when the pack lists it, for whichever role, or AGENT_TOOLS_COMMON
++    does, or it is a documentation tool; never when the pack's
++    `tools.exclude` names it.
+     """
+-    include, exclude = service_registry.tool_scope(service)
+-    if tool.name in exclude:
++    listed, excluded = service_registry.tool_scope(service)
++    if tool.name in excluded:
+         return False
+-    if tool.name in include or service_registry.ALL_SERVICES in tool.services:
+-        return True
+-    if service != service_registry.DEFAULT_PACK and service in tool.services:
+-        return True
+-    return not tool.services and tool.name in _common_names()
++    return tool.is_docs or tool.name in listed or tool.name in _common_names()
+ 
+ 
+ def selection(role: str, service: Optional[str] = None, *,
+@@ -521,11 +488,12 @@ def selection(role: str, service: Optional[str] = None, *,
+ 
+     `service` is required for the rejection roles (MULTI_SERVICE_PLAN.md
+     5.6). For the DLT roles it is optional: with one they are scoped the same
+-    way; with none they keep the role-only selection (Phase 8).
++    way; with none they get what AGENT_TOOLS_<ROLE> names alone (Phase 8).
+ 
+-    The tools servers' tools come first, chosen as AGENT_TOOLS_<ROLE> says;
+-    then the docs servers' tools the role gets (AGENT_DOCS_ROLES), which that
+-    variable neither adds nor removes. The scope applies to both.
++    The tools servers' tools come first: the ones the pack lists for the role,
++    or the ones AGENT_TOOLS_<ROLE> names instead. Then, whatever those say,
++    the docs servers' tools when the role is one of AGENT_DOCS_ROLES. The
++    scope applies to both.
+     """
+     _check_scope(role, service)
+     catalog = catalog or current_catalog()
+@@ -533,7 +501,8 @@ def selection(role: str, service: Optional[str] = None, *,
+     served = [tool for tool in catalog.tools if not tool.is_docs]
+     chosen_names = _override(role)
+     if chosen_names is None:
+-        chosen = [tool for tool in served if role in tool.agents]
++        listed = service_registry.role_tools(service, role)
++        chosen = [tool for tool in served if tool.name in listed]
+     else:
+         named_docs = [name for name in chosen_names
+                       if name in {tool.name for tool in docs}]
+@@ -553,8 +522,9 @@ def selection(role: str, service: Optional[str] = None, *,
+                            "unreachable", role=role, tools=unknown,
+                            failed=sorted(catalog.failures))
+         chosen = [known[name] for name in chosen_names if name in known]
+-    chosen = sorted(chosen, key=_order) + sorted(
+-        (tool for tool in docs if role in tool.agents), key=_order)
++    chosen = sorted(chosen, key=_order)
++    if role in mcp_config.docs_roles():
++        chosen += sorted(docs, key=_order)
+     if service is not None:
+         # After the override, never before it: AGENT_TOOLS_<ROLE> can narrow
+         # or replace a role's list, but not add a tool outside the scope.
+@@ -698,20 +668,19 @@ def scopes() -> tuple:
+ 
+ def describe() -> dict:
+     """The catalog and the selections, for the CLI and diagnostics: per pack
+-    for the rejection roles, per role for the DLT roles."""
++    for every role built for it, and per DLT role with no pack."""
+     catalog = current_catalog()
+     return {
+         "servers": [{"name": server.name, "url": server.url, "kind": server.kind}
+                     for server in catalog.servers],
+         "failed": dict(catalog.failures),
+         "tools": [{"name": tool.name, "server": tool.server.name, "toolset": tool.toolset,
+-                   "default_agents": list(tool.agents), "services": list(tool.services),
+                    "read_only": tool.read_only,
+                    "summary": tool.description.splitlines()[0] if tool.description else ""}
+                   for tool in catalog.tools],
+         "services": {service: {role: [tool.name
+                                       for tool in selection(role, service, catalog=catalog)]
+-                               for role in SERVICE_ROLES}
++                               for role in service_registry.roles_for(service)}
+                      for service in scopes()},
+         "roles": {role: [tool.name for tool in selection(role, catalog=catalog)]
+                   for role in DLT_ROLES},
+@@ -732,7 +701,7 @@ def validate() -> list:
+                 and variable != ENV_COMMON:
+             errors.append(f"{variable} is not a known setting; per-role tool "
+                           f"selections are {sorted(known)}, and {ENV_COMMON} "
+-                          f"lists undeclared tools for every service.")
++                          f"lists tools for every service.")
+     return errors
+ 
+ 
+diff --git a/src/tools/mcp_config.py b/src/tools/mcp_config.py
+index 0247181..db5900b 100644
+--- a/src/tools/mcp_config.py
++++ b/src/tools/mcp_config.py
+@@ -74,14 +74,11 @@ KINDS = (KIND_TOOLS, KIND_DOCS)
+ _NONE = "none"
+ 
+ #: Keys of a tool listing's `_meta` that this repository's server publishes
+-#: and its client reads. Reverse-DNS style, as MCP asks of custom keys.
++#: and its client reads. Reverse-DNS style, as MCP asks of custom keys. They
++#: say how to use a tool, never who may: that is the agent side's to decide
++#: (mcp_client), and nothing a server lists has a say in it.
+ META_TOOLSET = "uidai.crm/toolset"
+-META_AGENTS = "uidai.crm/agents"
+ META_GUIDANCE = "uidai.crm/guidance"
+-#: The services whose packets the tool is for, or ["*"] for every service
+-#: (MULTI_SERVICE_PLAN.md D7). A tool whose listing has none reaches no
+-#: service until AGENT_TOOLS_COMMON or a pack's tools.include names it.
+-META_SERVICES = "uidai.crm/services"
+ 
+ #: A server name: a lower-case identifier of at most 32 characters.
+ _SERVER_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+@@ -233,7 +230,7 @@ def docs_roles() -> tuple:
+     Raises ValueError on an unknown role; `validate()` reports the same at
+     boot, so a running process never meets it.
+     """
+-    from src.tools.agent_tools import AGENT_ROLES
++    from src.core.agent_roles import AGENT_ROLES
+ 
+     raw = os.environ.get(ENV_DOCS_ROLES, "").strip()
+     if not raw:
+diff --git a/src/tools/mcp_server.py b/src/tools/mcp_server.py
+index 1656f6c..023ec16 100644
+--- a/src/tools/mcp_server.py
++++ b/src/tools/mcp_server.py
+@@ -13,10 +13,13 @@ are synchronous and the SDK runs them on worker threads, so a slow lookup
+ never holds up another request.
+ 
+ Besides its name, description and argument schema, each tool's listing
+-carries the MCP read-only hint (from its toolset) and, under `_meta`, the
+-roles that get it by default, the services whose packets it is for, and the
+-guidance their prompts include (mcp_config.META_*). A client needs none of
+-this repository's code to act on them.
++carries the MCP read-only hint (from its toolset) and, under `_meta`, its
++toolset and the guidance for using it (mcp_config.META_*). A client needs none
++of this repository's code to act on them.
++
++The server serves. It knows no agent and no service, and lists the same tools
++to every client: which agent is given which tool is the client's decision
++(src/tools/mcp_client.py), made from the service packs.
+ 
+ Run it on its own:
+     python3 -m src.tools.mcp_server [--host 127.0.0.1] [--port 8765]
+@@ -48,10 +51,9 @@ INSTRUCTIONS = (
+     "Tools for the Agentic Resident CRM investigation agents. Every tool is "
+     "keyed by a packet's refId. A result saying a lookup was switched off or "
+     "failed means nothing was read; a lookup that ran and found nothing is a "
+-    "finding. Each tool's _meta names the agent roles it is meant for "
+-    f"({mcp_config.META_AGENTS}), the services whose packets it is for "
+-    f"({mcp_config.META_SERVICES}; \"*\" is every service) and the guidance "
+-    f"for using it ({mcp_config.META_GUIDANCE})."
++    "finding. Each tool's _meta names its toolset "
++    f"({mcp_config.META_TOOLSET}) and the guidance for using it "
++    f"({mcp_config.META_GUIDANCE})."
+ )
+ 
+ 
+@@ -74,8 +76,6 @@ def build_server():
+             annotations=ToolAnnotations(read_only_hint=entry.toolset.read_only),
+             meta={
+                 mcp_config.META_TOOLSET: entry.toolset.name,
+-                mcp_config.META_AGENTS: list(entry.toolset.agents),
+-                mcp_config.META_SERVICES: list(entry.toolset.services),
+                 mcp_config.META_GUIDANCE: entry.toolset.guidance,
+             },
+             # The tools return text; a structured copy of it would only
+diff --git a/src/utils/config_validator.py b/src/utils/config_validator.py
+index f8d7a49..b3254c2 100644
+--- a/src/utils/config_validator.py
++++ b/src/utils/config_validator.py
+@@ -186,9 +186,9 @@ def validate_config():
+     # and every AGENT_TOOLS_<ROLE> variable names a real role. Checked here
+     # because the agents are built lazily: a broken tool module or a typo in a
+     # setting would otherwise surface as every packet failing, not as a failed
+-    # boot. (The tool names a selection lists are checked against the servers'
+-    # listings when the first agent is built; the servers are not up yet. The
+-    # tools' service scopes are checked against the registry by main_api.)
++    # boot. (The tool names AGENT_TOOLS_<ROLE> lists are checked against the
++    # servers' listings when the first agent is built; the servers are not up
++    # yet. The ones the service packs list are checked by main_api.)
+     from src.tools import agent_tools, mcp_client
+     tool_module_errors = agent_tools.validate()
+     errors.extend(tool_module_errors)
+diff --git a/src/utils/service_registry.py b/src/utils/service_registry.py
+index d6bc9cd..a2e4013 100644
+--- a/src/utils/service_registry.py
++++ b/src/utils/service_registry.py
+@@ -50,6 +50,7 @@ from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ from typing import Optional
+ 
++from src.core.agent_roles import AGENT_ROLES, SERVICE_ROLES
+ from src.utils import paths
+ from src.utils.logging_config import get_logger
+ 
+@@ -66,10 +67,6 @@ DEFAULT_PACK = "_default"
+ #: The service of a packet no rule could place.
+ UNRESOLVED = "_unresolved"
+ 
+-#: In a tool's `services`, every service: the tool's meaning holds whatever
+-#: the packet's service (MULTI_SERVICE_PLAN.md D7).
+-ALL_SERVICES = "*"
+-
+ #: The pack every packet was analysed with before packs existed. In `record`
+ #: mode a packet the gate would skip is analysed with it -- exactly as it was
+ #: before -- so that `record` changes how nothing is analysed, only what is
+@@ -163,7 +160,9 @@ _ENROLMENT_ENTRY_KEYS = {"family", "label"}
+ _RULE_SOURCE_KEYS = {"type", "enrolment_type_filter"}
+ _LOGS_KEYS = {"app_names", "k8s_match", "also_search", "decision_vocabulary"}
+ _K8S_MATCH_KEYS = {"name_contains", "label_selector"}
+-_TOOLS_KEYS = {"include", "exclude"}
++#: In a pack's `tools`, beside the roles (`roles_for`): the tools its agents
++#: are never given.
++_TOOLS_EXCLUDE = "exclude"
+ _DLT_KEYS = {"consumer_groups", "original_topics", "java_packages"}
+ 
+ 
+@@ -268,6 +267,12 @@ class Registry:
+                 return [name for name, length in lengths.items() if length == best], frame
+         return [], None
+ 
++    def tool_owner(self, tool_name: str) -> Optional[str]:
++        """The service whose `tool_prefix` the tool is named with, or None
++        (MULTI_SERVICE_PLAN.md D8). Such a tool reads that service's own data."""
++        return next((name for name in self.services()
++                     if tool_name.startswith(f"{self.packs[name].tool_prefix}_")), None)
++
+     def service_for_docs_file(self, stem: str) -> str:
+         """The service whose documentation file is `stem`.
+ 
+@@ -464,15 +469,8 @@ def _parse_pack(dir_name: str, label: str, document, errors: list,
+     rule_source_type = _parse_rule_source(label, document.get("rule_source"),
+                                           errors)
+     _parse_logs(label, document.get("logs"), errors)
+-    _parse_lists(f"{label} tools", document.get("tools"), _TOOLS_KEYS, errors)
+-    if is_default and isinstance(document.get("tools"), dict) \
+-            and document["tools"].get("include"):
+-        # An unresolved packet gets the tools every service may use and no
+-        # other (MULTI_SERVICE_PLAN.md D7): which service's tool would fit a
+-        # packet nobody could place is exactly what is not known.
+-        errors.append(f"{label}: the default pack takes no tools.include; an "
+-                      f"unresolved packet gets only the tools for every "
+-                      f"service ({ALL_SERVICES!r}).")
++    _parse_lists(f"{label} tools", document.get("tools"),
++                 {*roles_for(name), _TOOLS_EXCLUDE}, errors)
+     consumer_groups, original_topics, java_packages = _parse_dlt(
+         label, document.get("dlt"), errors)
+     if is_default and (consumer_groups or original_topics or java_packages):
+@@ -1294,9 +1292,13 @@ def log_options(name: Optional[str], registry: Optional[Registry] = None) -> dic
+ 
+ 
+ # ======================================================================
+-# Tools per service (MULTI_SERVICE_PLAN.md D7, D8)
++# Tools per service and role (MULTI_SERVICE_PLAN.md D7, D8)
+ # ======================================================================
+ 
++# A pack lists, by exact name, the tools each of its agents is given. Nothing
++# a tool server publishes adds to that, so a tool added to a server reaches no
++# agent until a pack lists it.
++
+ def is_service_name(name) -> bool:
+     """Whether `name` has the shape of a service name. Says nothing about
+     whether such a service is registered."""
+@@ -1312,48 +1314,79 @@ def service_slug(name: str) -> str:
+     return _SLUG_UNSAFE.sub("_", name)
+ 
+ 
++def roles_for(name: str) -> tuple:
++    """The roles an agent is built in for the pack `name`, which are the ones
++    its `tools` may list.
++
++    The LogFilter is one agent for every packet, built for `_default`. A
++    dead-lettered record is analysed with its service's pack or with none,
++    never with `_default`.
++    """
++    if name == DEFAULT_PACK:
++        return SERVICE_ROLES
++    return tuple(role for role in AGENT_ROLES if role != "log_filter")
++
++
++def _tools_section(found: Optional[ServicePack]) -> dict:
++    return (found.document.get("tools") or {}) if found else {}
++
++
++def _listed_tools(found: Optional[ServicePack]) -> frozenset:
++    """Every tool name the pack lists, whichever role it is for."""
++    return frozenset(tool for key, names in _tools_section(found).items()
++                     if key != _TOOLS_EXCLUDE for tool in names or ())
++
++
++def role_tools(name: Optional[str], role: str, registry: Optional[Registry] = None) -> frozenset:
++    """The tool names the pack lists for `role`. Empty for a name with no
++    pack, and for no pack at all."""
++    return frozenset(_tools_section(pack(name, registry)).get(role) or ())
++
++
+ def tool_scope(name: Optional[str], registry: Optional[Registry] = None) -> tuple:
+-    """(include, exclude): the tool names the pack's `tools` section adds to
+-    and removes from its scope, as frozensets. Empty for a name with no pack."""
++    """(listed, excluded): the tool names the pack lists, whichever role each
++    is for, and the ones it excludes, as frozensets. Empty for a name with no
++    pack."""
+     found = pack(name, registry)
+-    tools = (found.document.get("tools") or {}) if found else {}
+-    return (frozenset(tools.get("include") or ()),
+-            frozenset(tools.get("exclude") or ()))
+-
+-
+-def tool_prefix_error(tool_name: str, services, registry: Optional[Registry] = None) -> Optional[str]:
+-    """Why a tool's name breaks the prefix rule (D8), or None.
+-
+-    A tool scoped to exactly one registered service is named
+-    `<that service's tool_prefix>_...`. A tool that declares a scope and is
+-    not scoped to one service alone -- every service, or several -- carries
+-    no registered service's prefix: the name would claim a service the scope
+-    does not. A tool that declares no services is not judged: it reaches no
+-    service unless configured to, and it may come from a server that knows
+-    nothing of this registry. A scope naming an unregistered service is
+-    reported where the scope is checked, not here.
++    return (_listed_tools(found),
++            frozenset(_tools_section(found).get(_TOOLS_EXCLUDE) or ()))
++
++
++def _check_tool_lists(registry: Registry, known: set, errors: list,
++                      warnings: list) -> None:
++    """The tools the packs list, against `known` -- the tools this repository
++    has, enabled or not -- and against each other's prefixes.
++
++    Warnings, since the packs decide and each of these can be meant: another
++    server may serve a listed tool, and a tool may be served for clients
++    other than these agents. But a misspelt name, a list copied with another
++    service's pack and a new tool no pack lists yet look the same, and are
++    otherwise silent.
+     """
+-    registry = registry or load()
+-    services = tuple(services or ())
+-    if not services:
+-        return None
+-    named = [service for service in services if service != ALL_SERVICES]
+-    if ALL_SERVICES not in services and len(named) == 1:
+-        owner = named[0]
+-        if not registry.is_registered(owner):
+-            return None
+-        prefix = registry.packs[owner].tool_prefix
+-        if not tool_name.startswith(f"{prefix}_"):
+-            return (f"Tool {tool_name!r} is scoped to {owner} alone, so its name "
+-                    f"must start with {owner}'s tool prefix, '{prefix}_'.")
+-        return None
+-    for service in registry.services():
+-        prefix = registry.packs[service].tool_prefix
+-        if prefix and tool_name.startswith(f"{prefix}_"):
+-            return (f"Tool {tool_name!r} carries {service}'s tool prefix "
+-                    f"'{prefix}_' but is not scoped to {service} alone "
+-                    f"(services {list(services)}).")
+-    return None
++    listed: set = set()
++    for name in sorted(registry.packs):
++        where = f"{name}/{SERVICE_FILE}: tools lists"
++        names, _excluded = tool_scope(name, registry)
++        listed |= names
++        unknown = sorted(names - known)
++        if unknown:
++            warnings.append(f"{where} {unknown}, which this repository does not have; "
++                            f"its agents get them only if another MCP server serves "
++                            f"them.")
++        borrowed = sorted(tool for tool in names
++                          if registry.tool_owner(tool) not in (None, name))
++        if borrowed and name == DEFAULT_PACK:
++            # Which service's tool would fit a packet nobody could place is
++            # exactly what is not known.
++            errors.append(f"{where} {borrowed}, named for one service's data; an "
++                          f"unresolved packet gets only tools for every service.")
++        elif borrowed:
++            warnings.append(f"{where} {borrowed}, named for another service's data; on "
++                            f"{name}'s packets, \"no row\" from them may mean nothing.")
++    unlisted = sorted(known - listed)
++    if unlisted:
++        warnings.append(f"No service pack lists the tool(s) {unlisted}, so no agent "
++                        f"gets them unless the AGENT_TOOLS_* settings name them.")
+ 
+ 
+ # ======================================================================
+@@ -1474,14 +1507,15 @@ def validate(root=None, docs_root=None) -> tuple:
+     errors.extend(map_errors)
+     warnings.extend(map_warnings)
+ 
+-    # The local tools' service scopes and names (MULTI_SERVICE_PLAN.md 5.7,
+-    # Phase 4). Judged here because only the registry can say whether a
+-    # service is registered and what its prefix is.
++    # Checked here rather than with the packs: what the tools are called is
++    # only known once every tool module has been imported.
+     from src.tools import agent_tools
+ 
+-    tool_errors, tool_warnings = agent_tools.scope_problems(registry)
++    tool_errors = agent_tools.validate()
+     errors.extend(tool_errors)
+-    warnings.extend(tool_warnings)
++    if not tool_errors:
++        _check_tool_lists(registry, {entry.tool.name for entry in agent_tools.entries()},
++                          errors, warnings)
+ 
+     return errors, warnings
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 89abd7a..c2d1df8 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -150,8 +150,8 @@ ISOLATED_ENV_VARS = (
+     "AGENT_TOOLS_DLT_INVESTIGATOR",
+     "AGENT_TOOLS_DLT_REVIEWER",
+     "AGENT_TOOLS_DLT_SYNTHESIS",
+-    # Undeclared tools treated as tools for every service: widens what every
+-    # service's agents are offered.
++    # Tools in every service's scope: widens what every service's agents can
++    # be offered.
+     "AGENT_TOOLS_COMMON",
+     # The service registry and the intake gate. The directory selects which
+     # packs exist; the other four decide whether a packet is analysed at all,
+@@ -295,6 +295,33 @@ def tool_server(monkeypatch):
+     _stop_servers(started)
+ 
+ 
++@pytest.fixture
++def list_tools(tmp_path_factory, monkeypatch):
++    """List tools in the service packs: what gives an agent a served tool.
++
++    Yields a function: `list_tools("reviewer", "probe")` adds the name to
++    enu-biometric's `tools.reviewer` (or another `pack`'s), in a copy of the
++    packs that the rest of the test reads.
++    """
++    import json
++    import shutil
++
++    from src.utils import paths, service_registry
++
++    root = tmp_path_factory.mktemp("service_packs") / "packs"
++    shutil.copytree(paths.SERVICE_PACKS_DIR, root)
++    monkeypatch.setattr(paths, "SERVICE_PACKS_DIR", root)
++
++    def add(role: str, *names, pack: str = "enu-biometric") -> None:
++        path = root / pack / service_registry.SERVICE_FILE
++        document = json.loads(path.read_text(encoding="utf-8"))
++        document.setdefault("tools", {}).setdefault(role, []).extend(names)
++        path.write_text(json.dumps(document), encoding="utf-8")
++        service_registry.reset()
++
++    return add
++
++
+ #: The tools the fake documentation server serves.
+ DOCS_TOOLS = ("docs_list_services", "docs_read", "docs_search")
+ 
+diff --git a/tests/test_agent_factory.py b/tests/test_agent_factory.py
+index c1b904d..1a317df 100644
+--- a/tests/test_agent_factory.py
++++ b/tests/test_agent_factory.py
+@@ -22,8 +22,8 @@ from src.tools import agent_tools, mcp_client
+ from src.tools.agent_tools import Toolset, agent_tool
+ from conftest import DOCS_TOOLS
+ 
+-#: The pack every rejection agent here is built for; the probe tool is for
+-#: every service, so any pack would do.
++#: The pack every rejection agent here is built for, and the one that lists the
++#: probe tool for the reviewer.
+ PACK = "enu-biometric"
+ 
+ 
+@@ -55,18 +55,18 @@ def calls_tool(name, arguments, call_id):
+ 
+ 
+ @pytest.fixture
+-def probe_tool(tool_server):
+-    """A throwaway tool for the reviewer role, served over MCP; removed after."""
++def probe_tool(tool_server, list_tools):
++    """A throwaway tool the reviewer is given, served over MCP; removed after."""
+     agent_tools.discover()
+     saved = dict(agent_tools._registry)
+-    toolset = Toolset(name="factory_probe", agents=("reviewer",),
+-                      guidance="Probe guidance for the reviewer.", services=("*",))
++    toolset = Toolset(name="factory_probe", guidance="Probe guidance for the reviewer.")
+ 
+     @agent_tool(toolset)
+     def probe_lookup(refid: str) -> str:
+         """Look a refId up."""
+         return f"probe:{refid}"
+ 
++    list_tools("reviewer", "probe_lookup", pack=PACK)
+     tool_server()
+     yield "probe_lookup"
+     agent_tools._registry.clear()
+diff --git a/tests/test_agent_tool_evidence.py b/tests/test_agent_tool_evidence.py
+index 8d496d0..164c233 100644
+--- a/tests/test_agent_tool_evidence.py
++++ b/tests/test_agent_tool_evidence.py
+@@ -25,19 +25,19 @@ REFID = "3f2b9c1e-0d4a-4a8e-9b1f-6c7d8e9f0a1b"
+ 
+ 
+ @pytest.fixture
+-def probe(tool_server):
+-    """A tool served over MCP to the investigator roles, removed afterwards.
+-    Returns its name."""
++def probe(tool_server, list_tools):
++    """A tool served over MCP and given to enu-biometric's investigator,
++    removed afterwards. Returns its name."""
+     agent_tools.discover()
+     saved = dict(agent_tools._registry)
+-    toolset = Toolset(name="evidence_probe", agents=("investigator", "dlt_investigator"),
+-                      services=("*",))
++    toolset = Toolset(name="evidence_probe")
+ 
+     @agent_tool(toolset)
+     def evidence_probe(refid: str) -> str:
+         """Probe."""
+         return json.dumps({"refid": refid, "parked_now": False})
+ 
++    list_tools("investigator", "evidence_probe")
+     tool_server()
+     yield "evidence_probe"
+     agent_tools._registry.clear()
+@@ -232,8 +232,8 @@ def test_the_agents_are_built_with_their_roles_and_explicit_tools(monkeypatch):
+     assert [(role, tools) for role, tools, _, _ in built] == [
+         ("investigator", []), ("log_filter", []),
+         ("synthesis", ["queue_for_replay"]), ("reviewer", ["add_learning_rule"])]
+-    # Each pooled agent is scoped to its pack; the one LogFilter, which serves
+-    # every service, to the tools for every service.
++    # Each pooled agent is built for its pack; the one LogFilter, which serves
++    # every service, for the pack of an unresolved packet.
+     assert [(role, pack) for role, _, _, pack in built] == [
+         ("investigator", "enu-biometric"), ("log_filter", "_default"),
+         ("synthesis", "enu-biometric"), ("reviewer", "enu-biometric")]
+@@ -266,6 +266,8 @@ def test_dlt_evidence_block_carries_tool_results_to_the_reviewer(monkeypatch):
+ 
+ 
+ def test_dlt_investigator_records_tool_calls(monkeypatch, probe):
++    # A record with no pack has no list, so only the setting gives it a tool.
++    monkeypatch.setenv("AGENT_TOOLS_DLT_INVESTIGATOR", probe)
+     node = dlt_node(monkeypatch, "investigate",
+                     ToolUsingAgent(probe, role="dlt_investigator", service=None))
+     out = node(dict(DLT_STATE))
+diff --git a/tests/test_agent_tools_registry.py b/tests/test_agent_tools_registry.py
+index 7ebbdc2..84249c7 100644
+--- a/tests/test_agent_tools_registry.py
++++ b/tests/test_agent_tools_registry.py
+@@ -4,8 +4,8 @@ The tool registry (src/tools/agent_tools/__init__.py) -- the server side.
+ What a developer relies on when adding a tool: a module dropped into the
+ package is discovered and served with no other change, a toolset switch
+ removes its tools from the server, mistakes fail loudly, and a tool's own
+-failure becomes a result instead of an exception. Which agent gets which tool
+-is the MCP client's business (tests/test_mcp_client.py).
++failure becomes a result instead of an exception. Which agent is given which
++tool is the agent side's business (tests/test_service_tools.py).
+ """
+ import json
+ import sys
+@@ -42,13 +42,12 @@ def _enabled_names():
+ # What is served
+ # ----------------------------------------------------------------------
+ 
+-def test_process_db_tools_are_registered_for_the_investigator():
++def test_the_process_db_tools_are_registered():
+     entries = {entry.tool.name: entry for entry in agent_tools.entries()}
+     assert PROCESS_DB_TOOLS <= set(entries)
+     for name in PROCESS_DB_TOOLS:
+         toolset = entries[name].toolset
+         assert toolset.name == "process_db"
+-        assert toolset.agents == ("investigator",)
+         assert toolset.read_only is True
+ 
+ 
+@@ -79,21 +78,20 @@ def test_validate_is_clean_by_default():
+ # Declaring tools
+ # ----------------------------------------------------------------------
+ 
+-def test_toolset_rejects_an_unknown_role():
+-    with pytest.raises(ValueError, match="unknown agent role"):
+-        Toolset(name="bad", agents=("investgator",))
+-
+-
+-def test_toolset_accepts_a_single_role_string():
+-    assert Toolset(name="single", agents="reviewer").agents == ("reviewer",)
++@pytest.mark.parametrize("audience", [{"agents": ("investigator",)},
++                                      {"services": ("enu-biometric",)}])
++def test_a_toolset_cannot_say_who_it_is_for(audience):
++    """That is the agent side's to decide: the service packs list the tools."""
++    with pytest.raises(TypeError, match="unexpected keyword argument"):
++        Toolset(name="scoped", **audience)
+ 
+ 
+ def test_a_toolset_is_not_read_only_unless_it_says_so():
+-    assert Toolset(name="plain", agents=()).read_only is False
++    assert Toolset(name="plain").read_only is False
+ 
+ 
+ def test_a_tool_needs_a_docstring(registry_snapshot):
+-    toolset = Toolset(name="t_doc", agents=("reviewer",))
++    toolset = Toolset(name="t_doc")
+     with pytest.raises(ValueError, match="docstring"):
+         @agent_tool(toolset)
+         def undocumented(x: str) -> str:
+@@ -101,7 +99,7 @@ def test_a_tool_needs_a_docstring(registry_snapshot):
+ 
+ 
+ def test_reserved_names_are_refused(registry_snapshot):
+-    toolset = Toolset(name="t_reserved", agents=("reviewer",))
++    toolset = Toolset(name="t_reserved")
+     with pytest.raises(ValueError, match="reserved"):
+         @agent_tool(toolset)
+         def task(x: str) -> str:
+@@ -110,7 +108,7 @@ def test_reserved_names_are_refused(registry_snapshot):
+ 
+ 
+ def test_one_name_from_two_modules_is_refused(registry_snapshot):
+-    toolset = Toolset(name="t_dupe", agents=("reviewer",))
++    toolset = Toolset(name="t_dupe")
+ 
+     def lookup(x: str) -> str:
+         """A lookup."""
+@@ -124,7 +122,7 @@ def test_one_name_from_two_modules_is_refused(registry_snapshot):
+ 
+ 
+ def test_decorator_returns_the_function_and_registers_a_schema(registry_snapshot):
+-    toolset = Toolset(name="t_schema", agents=("reviewer",))
++    toolset = Toolset(name="t_schema")
+ 
+     @agent_tool(toolset)
+     def schema_probe(refid: str, limit: int = 5, paths: list[str] = None) -> str:
+@@ -139,7 +137,7 @@ def test_decorator_returns_the_function_and_registers_a_schema(registry_snapshot
+ 
+ 
+ def test_an_exception_becomes_an_evidence_gap_message(registry_snapshot):
+-    toolset = Toolset(name="t_raise", agents=("reviewer",))
++    toolset = Toolset(name="t_raise")
+ 
+     @agent_tool(toolset)
+     def exploding(refid: str) -> str:
+@@ -152,7 +150,7 @@ def test_an_exception_becomes_an_evidence_gap_message(registry_snapshot):
+ 
+ 
+ def test_a_non_string_result_is_returned_as_json(registry_snapshot):
+-    toolset = Toolset(name="t_json", agents=("reviewer",))
++    toolset = Toolset(name="t_json")
+ 
+     @agent_tool(toolset)
+     def structured(refid: str) -> dict:
+@@ -167,7 +165,7 @@ def test_a_raising_switch_counts_as_disabled(registry_snapshot):
+     def broken():
+         raise RuntimeError("cannot read the flag")
+ 
+-    toolset = Toolset(name="t_switch", agents=("reviewer",), enabled=broken)
++    toolset = Toolset(name="t_switch", enabled=broken)
+ 
+     @agent_tool(toolset)
+     def switched(refid: str) -> str:
+@@ -187,8 +185,7 @@ def test_a_module_dropped_into_the_package_is_registered(tmp_path, monkeypatch,
+     (tmp_path / "extra_lookup.py").write_text(textwrap.dedent('''
+         from src.tools.agent_tools import Toolset, agent_tool
+ 
+-        EXTRA = Toolset(name="extra", agents=("reviewer",),
+-                        guidance="Use extra_lookup for extra things.")
++        EXTRA = Toolset(name="extra", guidance="Use extra_lookup for extra things.")
+ 
+         @agent_tool(EXTRA)
+         def extra_lookup(refid: str) -> str:
+diff --git a/tests/test_master_data_tools.py b/tests/test_master_data_tools.py
+index c3b566a..8e575fc 100644
+--- a/tests/test_master_data_tools.py
++++ b/tests/test_master_data_tools.py
+@@ -264,12 +264,10 @@ def test_each_family_is_a_database_of_its_own():
+     assert UID.breaker_name == "agent_db_uid_v2_breaker"
+ 
+ 
+-def test_the_tools_are_for_the_biometric_investigator_only():
++def test_the_tools_are_registered_read_only():
+     entries = {entry.tool.name: entry for entry in agent_tools.entries()}
+     for name, toolset in TOOLSETS.items():
+         assert entries[name].toolset is toolset
+-        assert toolset.agents == ("investigator",)
+-        assert toolset.services == (BIO,)
+         assert toolset.read_only is True
+ 
+ 
+diff --git a/tests/test_mcp_client.py b/tests/test_mcp_client.py
+index d16dd29..686c746 100644
+--- a/tests/test_mcp_client.py
++++ b/tests/test_mcp_client.py
+@@ -15,13 +15,15 @@ import pytest
+ from sqlalchemy import create_engine, text
+ from sqlalchemy.pool import StaticPool
+ 
++from src.core import agent_roles
+ from src.tools import agent_tools, mcp_client, mcp_config
+ from src.tools.agent_tools import Toolset, agent_tool
+ from src.tools.agent_tools.enu_biometric import _process_db
++from src.utils import service_registry
+ from src.utils.resilience import process_db_breaker
+ from conftest import DOCS_TOOLS
+ 
+-#: The service the process DB tools are for, and the pack its agents use.
++#: The service whose pack lists the process DB tools.
+ BIO = "enu-biometric"
+ 
+ PROCESS_DB_TOOLS = {
+@@ -31,7 +33,7 @@ PROCESS_DB_TOOLS = {
+     "bio_get_helper_record_fields",
+ }
+ 
+-#: The tool for every service's packets, on the same switch.
++#: The tool every pack lists, on the same switch.
+ REQUEST_TRACKER_TOOLS = {"get_request_tracker_status"}
+ 
+ #: What the server serves, and an enu-biometric investigator gets.
+@@ -136,8 +138,8 @@ def test_a_server_kind_is_read_and_defaults_to_tools(monkeypatch):
+ 
+ 
+ @pytest.mark.parametrize("value, roles", [
+-    (None, agent_tools.AGENT_ROLES),
+-    ("", agent_tools.AGENT_ROLES),
++    (None, agent_roles.AGENT_ROLES),
++    ("", agent_roles.AGENT_ROLES),
+     ("none", ()),
+     ("NONE", ()),
+     ("reviewer, investigator,dlt_reviewer", ("investigator", "reviewer", "dlt_reviewer")),
+@@ -185,37 +187,35 @@ def test_a_server_bound_everywhere_is_reached_on_loopback(monkeypatch):
+ # The catalog, over real HTTP
+ # ======================================================================
+ 
+-def test_the_catalog_lists_the_served_tools_with_their_roles(served):
++def test_the_catalog_lists_the_served_tools(served):
+     catalog = mcp_client.current_catalog()
+     assert catalog.complete
+     assert {tool.name for tool in catalog.tools} == SERVED_TOOLS
+     summary = next(tool for tool in catalog.tools if tool.name == "bio_get_packet_stage_summary")
+-    assert summary.agents == ("investigator",)
+-    assert summary.services == (BIO,)
+     assert summary.toolset == "process_db"
+     assert summary.read_only is True
+     assert "None of these tables holds the final approve/reject verdict" in summary.guidance
+     assert summary.input_schema["required"] == ["refid"]
+ 
+ 
+-def test_only_the_investigator_gets_them_by_default(served):
++def test_only_the_investigator_is_given_them(served):
+     assert {tool.name for tool in mcp_client.tools_for("investigator", BIO)} == SERVED_TOOLS
+-    for role in agent_tools.SERVICE_ROLES:
++    for role in agent_roles.SERVICE_ROLES:
+         if role != "investigator":
+             assert mcp_client.tools_for(role, BIO) == [], role
+-    for role in agent_tools.DLT_ROLES:
++    for role in agent_roles.DLT_ROLES:
+         assert mcp_client.tools_for(role) == [], role
+ 
+ 
+ def test_only_enu_biometric_packets_get_the_bio_tools(served):
+-    """The bio_ tools are scoped to enu-biometric: an unresolved packet's
+-    agents get only the tool for every service."""
+-    assert {tool.name for tool in mcp_client.tools_for("investigator", "_default")} == \
+-        REQUEST_TRACKER_TOOLS
++    """Only enu-biometric's pack lists the bio_ tools: another service's
++    agents, and an unresolved packet's, get only the tool every pack lists."""
++    for service in ("enu-demographic", "_default"):
++        assert {tool.name for tool in mcp_client.tools_for("investigator", service)} == \
++            REQUEST_TRACKER_TOOLS, service
+     tracker = next(tool for tool in mcp_client.current_catalog().tools
+                    if tool.name == "get_request_tracker_status")
+-    assert tracker.services == ("*",) and tracker.toolset == "request_tracker"
+-    assert tracker.agents == ("investigator",) and tracker.read_only is True
++    assert tracker.toolset == "request_tracker" and tracker.read_only is True
+ 
+ 
+ def test_a_tool_call_goes_over_mcp_and_is_recorded(served):
+@@ -339,21 +339,20 @@ def test_a_call_to_a_server_that_went_away_is_an_evidence_gap(stage_db, monkeypa
+ 
+ 
+ # ======================================================================
+-# Tools a server lists without this repository's metadata
++# Who is given a tool is decided here, never by what a server lists
+ # ======================================================================
+ 
+ def _catalog_of(*tools):
+     return mcp_client.Catalog(servers=(), tools=tuple(tools))
+ 
+ 
+-def _remote(name, agents=(), toolset=None):
++def _remote(name):
+     return mcp_client.RemoteTool(
+         server=mcp_config.ServerConfig(name="org_tools", url="https://mcp.example/mcp"),
+-        name=name, description=f"{name} description", input_schema={"type": "object"},
+-        agents=agents, toolset=toolset)
++        name=name, description=f"{name} description", input_schema={"type": "object"})
+ 
+ 
+-def test_a_tool_that_names_no_roles_goes_to_none_until_configured(monkeypatch):
++def test_a_dlt_agent_with_no_pack_gets_only_what_its_setting_names(monkeypatch):
+     catalog = _catalog_of(_remote("org_lookup"))
+     assert mcp_client.selection("dlt_investigator", catalog=catalog) == []
+     monkeypatch.setenv("AGENT_TOOLS_DLT_INVESTIGATOR", "org_lookup")
+@@ -361,9 +360,9 @@ def test_a_tool_that_names_no_roles_goes_to_none_until_configured(monkeypatch):
+         == ["org_lookup"]
+ 
+ 
+-def test_an_undeclared_tool_reaches_a_service_only_once_named_common(monkeypatch):
+-    """It names no services, so a role override alone cannot add it to a
+-    service's scope; AGENT_TOOLS_COMMON makes it a tool for every service."""
++def test_a_tool_no_pack_lists_reaches_a_service_only_once_named_common(monkeypatch):
++    """A role override alone cannot add it to a service's scope;
++    AGENT_TOOLS_COMMON makes it a tool for every service."""
+     catalog = _catalog_of(_remote("org_lookup"))
+     monkeypatch.setenv("AGENT_TOOLS_INVESTIGATOR", "org_lookup")
+     assert mcp_client.selection("investigator", BIO, catalog=catalog) == []
+@@ -378,13 +377,27 @@ def test_listing_metadata_is_read_defensively():
+     import mcp_types
+ 
+     tool = mcp_types.Tool(name="t", description="d", input_schema={"type": "object"},
+-                          _meta={mcp_config.META_AGENTS: ["investigator", "no_such_role"],
++                          _meta={mcp_config.META_GUIDANCE: ["no"],
+                                  mcp_config.META_TOOLSET: 7})
+     remote = mcp_client._remote_tool(mcp_config.ServerConfig(name="s", url="http://x/mcp"), tool)
+-    assert remote.agents == ("investigator",)
+     assert remote.toolset is None
++    assert remote.guidance == ""
+     assert remote.read_only is None
+-    assert remote.services == ()
++
++
++def test_a_listing_cannot_give_its_tool_to_an_agent():
++    """A server used to name the roles and services a tool was for. Whatever
++    one publishes now, no agent has a tool no pack lists."""
++    remote = mcp_client._remote_tool(
++        mcp_config.ServerConfig(name="s", url="http://x/mcp"),
++        _listed("org_lookup", {"uidai.crm/agents": list(agent_roles.AGENT_ROLES),
++                               "uidai.crm/services": ["*"]}))
++    catalog = _catalog_of(remote)
++    for service in mcp_client.scopes():
++        for role in service_registry.roles_for(service):
++            assert mcp_client.selection(role, service, catalog=catalog) == [], (role, service)
++    for role in agent_roles.DLT_ROLES:
++        assert mcp_client.selection(role, catalog=catalog) == [], role
+ 
+ 
+ def test_unknown_roles_are_refused():
+@@ -451,16 +464,16 @@ def test_render_budget_falls_back_on_a_bad_setting(monkeypatch):
+ 
+ 
+ # ======================================================================
+-# A tool added to the package reaches the agents with no other change
++# A tool added to the package is served, and reaches an agent once listed
+ # ======================================================================
+ 
+-def test_a_new_registered_tool_is_served_and_offered_to_its_role(tool_server):
++def test_a_new_registered_tool_is_served_and_given_to_the_role_a_pack_lists_it_for(
++        tool_server, list_tools):
+     agent_tools.discover()
+     saved = dict(agent_tools._registry)
+     try:
+-        toolset = Toolset(name="late_addition", agents=("reviewer",),
+-                          guidance="Use echo_refid to echo.", read_only=True,
+-                          services=("*",))
++        toolset = Toolset(name="late_addition", guidance="Use echo_refid to echo.",
++                          read_only=True)
+ 
+         @agent_tool(toolset)
+         def echo_refid(refid: str) -> str:
+@@ -468,6 +481,10 @@ def test_a_new_registered_tool_is_served_and_offered_to_its_role(tool_server):
+             return f"echo:{refid}"
+ 
+         tool_server()
++        assert "echo_refid" in {tool.name for tool in mcp_client.current_catalog().tools}
++        assert mcp_client.tools_for("reviewer", BIO) == []
++
++        list_tools("reviewer", "echo_refid")
+         tools = mcp_client.tools_for("reviewer", BIO)
+         assert [tool.name for tool in tools] == ["echo_refid"]
+         assert tools[0].invoke({"refid": "R7"}) == "echo:R7"
+@@ -486,6 +503,9 @@ def test_cli_lists_prompts_and_calls(served, capsys):
+     listed = json.loads(capsys.readouterr().out)
+     assert set(listed["services"][BIO]["investigator"]) == SERVED_TOOLS
+     assert listed["services"]["_default"]["investigator"] == sorted(REQUEST_TRACKER_TOOLS)
++    # Every role built for a pack: the DLT ones, too, for a service's.
++    assert listed["services"][BIO]["dlt_investigator"] == []
++    assert "dlt_investigator" not in listed["services"]["_default"]
+     assert listed["roles"] == {"dlt_investigator": [], "dlt_reviewer": [],
+                                "dlt_synthesis": []}
+     assert listed["failed"] == {}
+@@ -570,34 +590,22 @@ def log(monkeypatch):
+ 
+ # ---------------------------------------------------------------- catalog
+ 
+-def test_a_docs_listing_without_metadata_is_for_every_service_and_the_docs_roles(both):
++def test_a_docs_listing_without_metadata_gets_the_docs_toolset_and_guidance(both):
+     catalog = mcp_client.current_catalog()
+     assert catalog.complete
+     docs = [tool for tool in catalog.tools if tool.is_docs]
+     assert sorted(_names(docs)) == sorted(DOCS_TOOLS)
+     for tool in docs:
+-        assert tool.services == ("*",)
+-        assert tool.agents == agent_tools.AGENT_ROLES
+         assert tool.toolset == mcp_client.DOCS_TOOLSET
+         assert tool.guidance == mcp_client.DOCS_GUIDANCE
+     # The tools server's tools are catalogued as before.
+     assert {tool.name for tool in catalog.tools if not tool.is_docs} == SERVED_TOOLS
+ 
+ 
+-def test_a_docs_listing_may_name_its_toolset_and_guidance_but_not_its_audience(monkeypatch):
+-    monkeypatch.setenv("AGENT_DOCS_ROLES", "reviewer")
++def test_a_docs_listing_may_name_its_toolset_and_guidance():
+     tool = mcp_client._remote_tool(DOCS, _listed("docs_search", {
+-        mcp_config.META_TOOLSET: "DROA corpus", mcp_config.META_GUIDANCE: "Read it.",
+-        mcp_config.META_AGENTS: ["investigator"], mcp_config.META_SERVICES: [BIO]}))
++        mcp_config.META_TOOLSET: "DROA corpus", mcp_config.META_GUIDANCE: "Read it."}))
+     assert (tool.toolset, tool.guidance) == ("DROA corpus", "Read it.")
+-    assert (tool.agents, tool.services) == (("reviewer",), ("*",))
+-
+-
+-def test_the_prefix_rule_accepts_a_tool_for_every_service_without_a_prefix():
+-    from src.utils import service_registry
+-
+-    assert service_registry.tool_prefix_error("docs_search", ("*",)) is None
+-    assert service_registry.tool_prefix_error("bio_docs_search", ("*",)) is not None
+ 
+ 
+ # -------------------------------------------------------------- selection
+@@ -606,7 +614,7 @@ def test_docs_tools_follow_every_tools_server_tool(both):
+     assert _names(mcp_client.tools_for("investigator", BIO)) == \
+         sorted(SERVED_TOOLS) + sorted(DOCS_TOOLS)
+     # Every role, every scope, including the unresolved pack.
+-    for role in agent_tools.SERVICE_ROLES:
++    for role in agent_roles.SERVICE_ROLES:
+         for service in (BIO, "_default"):
+             assert set(DOCS_TOOLS) <= set(_names(mcp_client.tools_for(role, service)))
+ 
+@@ -638,7 +646,7 @@ def test_a_role_outside_the_docs_roles_gets_no_docs_tool(monkeypatch):
+ 
+ def test_dlt_roles_get_docs_tools_with_and_without_a_service():
+     catalog = _catalog_of(_docs_tool("docs_search"))
+-    for role in agent_tools.DLT_ROLES:
++    for role in agent_roles.DLT_ROLES:
+         assert _names(mcp_client.selection(role, catalog=catalog)) == ["docs_search"]
+         assert _names(mcp_client.selection(role, BIO, catalog=catalog)) == ["docs_search"]
+ 
+@@ -704,10 +712,10 @@ def test_an_unreachable_tools_server_says_nothing_about_documentation(monkeypatc
+ 
+ def _every_section():
+     sections = {}
+-    for role in agent_tools.SERVICE_ROLES:
++    for role in agent_roles.SERVICE_ROLES:
+         for service in (BIO, "_default"):
+             sections[role, service] = mcp_client.prompt_section(role, service)
+-    for role in agent_tools.DLT_ROLES:
++    for role in agent_roles.DLT_ROLES:
+         for service in (None, BIO):
+             sections[role, service] = mcp_client.prompt_section(role, service)
+     return sections
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 9269485..071510d 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -6,6 +6,8 @@ import asyncio
+ import os
+ import signal
+ import socket
++import subprocess
++import sys
+ from unittest.mock import MagicMock
+ 
+ import pytest
+@@ -19,10 +21,8 @@ def probe_tools():
+     """Two throwaway tools, removed afterwards."""
+     agent_tools.discover()
+     saved = dict(agent_tools._registry)
+-    toolset = Toolset(name="server_probe", agents=("investigator", "reviewer"),
+-                      guidance="Probe guidance.", read_only=True,
+-                      services=("enu-biometric",))
+-    off = Toolset(name="server_probe_off", agents=("reviewer",), enabled=lambda: False)
++    toolset = Toolset(name="server_probe", guidance="Probe guidance.", read_only=True)
++    off = Toolset(name="server_probe_off", enabled=lambda: False)
+ 
+     @agent_tool(toolset)
+     def probe_echo(refid: str, times: int = 1) -> str:
+@@ -65,12 +65,10 @@ def test_the_server_lists_only_enabled_tools(probe_tools, monkeypatch):
+     assert "bio_get_parking_status" not in names
+ 
+ 
+-def test_a_listing_carries_roles_guidance_and_the_read_only_hint(probe_tools):
++def test_a_listing_carries_its_toolset_guidance_and_the_read_only_hint(probe_tools):
+     tool = next(tool for tool in _run(_listing()) if tool.name == "probe_echo")
+     assert tool.description == "Echo a refId."
+     assert tool.meta == {mcp_config.META_TOOLSET: "server_probe",
+-                         mcp_config.META_AGENTS: ["investigator", "reviewer"],
+-                         mcp_config.META_SERVICES: ["enu-biometric"],
+                          mcp_config.META_GUIDANCE: "Probe guidance."}
+     assert tool.annotations.read_only_hint is True
+     assert tool.input_schema["required"] == ["refid"]
+@@ -92,11 +90,30 @@ def test_bad_arguments_are_an_error_result_not_a_protocol_failure(probe_tools):
+ 
+ def test_the_process_db_tools_are_served_when_switched_on(monkeypatch):
+     monkeypatch.setenv("PROCESS_DB_ENABLED", "true")
+-    listed = {tool.name: tool for tool in _run(_listing())}
++    listed = {tool.name for tool in _run(_listing())}
+     assert {"bio_get_packet_stage_summary", "bio_get_parking_status",
+-            "bio_get_helper_record_fields"} <= set(listed)
+-    assert listed["bio_get_parking_status"].meta[mcp_config.META_SERVICES] == \
+-        ["enu-biometric"]
++            "bio_get_helper_record_fields"} <= listed
++
++
++def test_the_server_names_no_agent_and_no_service(monkeypatch):
++    """Who may use a tool is decided on the agent side, so nothing the server
++    publishes about one -- and nothing it imports to serve it -- says so."""
++    for switch in ("PROCESS_DB_ENABLED", "AGENT_DB_PROCESS_V1_ENABLED",
++                   "AGENT_DB_INDEX_MASTER_ENABLED", "AGENT_DB_UID_V2_ENABLED",
++                   "AGENT_DB_REJECT_MASTER_ENABLED"):
++        monkeypatch.setenv(switch, "true")
++    listed = _run(_listing())
++    assert len(listed) == len(agent_tools.entries())
++    for tool in listed:
++        assert set(tool.meta) == {mcp_config.META_TOOLSET, mcp_config.META_GUIDANCE}, \
++            tool.name
++
++    subprocess.run(
++        [sys.executable, "-c",
++         "import sys; from src.tools import mcp_server; mcp_server.build_server(); "
++         "assert not {'src.core.agent_roles', 'src.utils.service_registry'} "
++         "& set(sys.modules)"],
++        cwd=mcp_server.REPO_ROOT, check=True)
+ 
+ 
+ def test_health_answers_over_http(tool_server):
+diff --git a/tests/test_process_v1_db_tools.py b/tests/test_process_v1_db_tools.py
+index 9d5023a..dac1598 100644
+--- a/tests/test_process_v1_db_tools.py
++++ b/tests/test_process_v1_db_tools.py
+@@ -142,14 +142,12 @@ def test_uidprocessv1_1_is_a_database_of_its_own():
+     assert DATABASE.breaker_name == "agent_db_process_v1_breaker"
+ 
+ 
+-def test_the_tools_are_for_the_biometric_investigator_only():
++def test_the_tools_are_registered_read_only():
+     entries = {entry.tool.name: entry for entry in agent_tools.entries()}
+     assert TOOLS <= set(entries)
+     for name in TOOLS:
+         toolset = entries[name].toolset
+         assert toolset is _process_v1_db.PROCESS_V1_DB
+-        assert toolset.agents == ("investigator",)
+-        assert toolset.services == (BIO,)
+         assert toolset.read_only is True
+ 
+ 
+diff --git a/tests/test_request_tracker_tool.py b/tests/test_request_tracker_tool.py
+index 9bc8ae1..b62d52e 100644
+--- a/tests/test_request_tracker_tool.py
++++ b/tests/test_request_tracker_tool.py
+@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
+ from src.tools import agent_tools
+ from src.tools.agent_tools.common import request_tracker
+ from src.tools.agent_tools.enu_biometric import _process_db
++from src.utils import service_registry
+ from src.utils.resilience import process_db_breaker
+ 
+ REFID = "3f2b9c1e-0d4a-4a8e-9b1f-6c7d8e9f0a1b"
+@@ -98,7 +99,7 @@ def tracker(conn, stage, status, *, refid=REFID, sid=SID, reason=None, reject=No
+ 
+ 
+ # ======================================================================
+-# Scope and declaration
++# Declaration, and who is given it
+ # ======================================================================
+ 
+ def test_it_reads_the_process_database_enu_biometric_reads():
+@@ -107,11 +108,15 @@ def test_it_reads_the_process_database_enu_biometric_reads():
+     assert request_tracker.PROCESS.breaker is process_db_breaker
+ 
+ 
+-def test_it_is_for_every_services_investigator_only():
+-    toolset = request_tracker.REQUEST_TRACKER
+-    assert toolset.services == ("*",)
+-    assert toolset.agents == ("investigator",)
+-    assert toolset.read_only is True
++def test_every_packs_investigator_is_given_it_and_no_other_agent():
++    """The table is pipeline-wide, so every shipped pack lists the tool --
++    `_default`, for an unresolved packet, included."""
++    assert request_tracker.REQUEST_TRACKER.read_only is True
++    registry = service_registry.load()
++    for name in registry.packs:
++        for role in service_registry.roles_for(name):
++            assert (TOOL in service_registry.role_tools(name, role)) \
++                is (role == "investigator"), (name, role)
+ 
+ 
+ # ======================================================================
+diff --git a/tests/test_service_dlt.py b/tests/test_service_dlt.py
+index 56d4a26..11cd63f 100644
+--- a/tests/test_service_dlt.py
++++ b/tests/test_service_dlt.py
+@@ -368,26 +368,33 @@ def test_the_service_note(packs):
+ # Tools
+ # ======================================================================
+ 
+-def _remote(name, services, agents=("dlt_investigator",)):
++def _remote(name):
+     return mcp_client.RemoteTool(
+         server=mcp_client.mcp_config.ServerConfig(name="agent_tools", url="http://x/mcp"),
+-        name=name, description=name, input_schema={}, agents=tuple(agents),
+-        services=tuple(services), toolset=None, guidance="", read_only=True)
++        name=name, description=name, input_schema={}, read_only=True)
+ 
+ 
+-def test_a_dlt_role_is_scoped_by_service_only_when_given_one(packs):
++def test_a_dlt_role_gets_its_records_packs_list_and_none_without_a_pack(packs, monkeypatch):
++    path = packs / DEMO / "service.json"
++    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")),
++                                "tools": {"dlt_investigator": ["demo_dlt"]}}),
++                    encoding="utf-8")
++    sr.reset()
+     catalog = mcp_client.Catalog(
+-        servers=(), tools=(_remote("dlt_common", ["*"]), _remote("demo_dlt", [DEMO]),
+-                           _remote("dlt_undeclared", [])),
+-        failures={})
++        servers=(), tools=(_remote("demo_dlt"), _remote("dlt_unlisted")), failures={})
+ 
+     def names(service=None):
+         return {tool.name for tool in mcp_client.selection("dlt_investigator", service,
+                                                            catalog=catalog)}
+ 
+-    assert names() == {"dlt_common", "demo_dlt", "dlt_undeclared"}
+-    assert names(DEMO) == {"dlt_common", "demo_dlt"}
+-    assert names(BIO) == {"dlt_common"}
++    assert names(DEMO) == {"demo_dlt"}
++    assert names(BIO) == set()
++    # A record with no pack has neither a list nor a scope: its setting alone
++    # decides, and is held to the pack's scope where there is one.
++    assert names() == set()
++    monkeypatch.setenv("AGENT_TOOLS_DLT_INVESTIGATOR", "demo_dlt,dlt_unlisted")
++    assert names() == {"demo_dlt", "dlt_unlisted"}
++    assert names(DEMO) == {"demo_dlt"}
+     with pytest.raises(ValueError):
+         names(sr.DEFAULT_PACK)
+ 
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index 651abf6..6495de6 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -94,8 +94,9 @@ def test_the_pack_describes_the_service():
+                                 "synthesis.md", "dlt.md"}
+ 
+ 
+-def test_the_pack_offers_no_tools_of_its_own():
+-    assert sr.tool_scope(DEMO) == (frozenset(), frozenset())
++def test_the_pack_lists_the_tool_for_every_service_and_none_of_its_own():
++    assert sr.tool_scope(DEMO) == (frozenset({"get_request_tracker_status"}), frozenset())
++    assert sr.role_tools(DEMO, "investigator") == {"get_request_tracker_status"}
+ 
+ 
+ # ======================================================================
+diff --git a/tests/test_service_registry.py b/tests/test_service_registry.py
+index fee3120..8756dfa 100644
+--- a/tests/test_service_registry.py
++++ b/tests/test_service_registry.py
+@@ -238,7 +238,7 @@ def test_two_services_may_share_a_stage_only_on_disjoint_sub_stages(
+     ({"logs": {"decision_vocabulary": "("}}, "decision_vocabulary is not a valid"),
+     ({"enrolment_types": {"payload": {"U": {"family": "U"}}}},
+      "payload['U'].label must be a non-empty string"),
+-    ({"tools": {"include": "x"}}, "tools.include must be a list"),
++    ({"tools": {"investigator": "x"}}, "tools.investigator must be a list"),
+     ({"reason_code_docs_file": "../elsewhere"}, "'reason_code_docs_file' must match"),
+ ])
+ def test_a_malformed_pack_is_reported_and_left_out(tmp_path, change, expected):
+@@ -319,7 +319,7 @@ def test_the_default_pack_is_required(tmp_path):
+     ({"match": {"stages": ["A"]}}, "the default pack must match nothing"),
+     ({"tool_prefix": "dflt"}, "takes no 'tool_prefix'"),
+ ])
+-def test_the_default_pack_matches_nothing_and_serves_no_tools(tmp_path, change, expected):
++def test_the_default_pack_matches_nothing_and_has_no_tool_prefix(tmp_path, change, expected):
+     root = _write_packs(tmp_path, default=False)
+     document = dict(DEFAULT_PACK)
+     document.update(change)
+diff --git a/tests/test_service_tools.py b/tests/test_service_tools.py
+index ed18061..c2506cf 100644
+--- a/tests/test_service_tools.py
++++ b/tests/test_service_tools.py
+@@ -1,25 +1,30 @@
+ """
+-Tools per service (MULTI_SERVICE_PLAN.md Phase 4, D7-D9).
+-
+-- The selection matrix: role x service x (common, specific, undeclared,
+-  include, exclude, AGENT_TOOLS_<ROLE> override), over a catalog built here.
+-- The prefix rule and the scope checks: what fails start-up, and what a
+-  served tool breaking the rule costs (it is left out of the catalog).
++Tools per service and role (MULTI_SERVICE_PLAN.md D7-D9): the packs list the
++tools each agent is given, and nothing a tool server publishes does.
++
++- The selection matrix: role x service x (listed, not listed, listed but not
++  served, excluded, AGENT_TOOLS_COMMON, AGENT_TOOLS_<ROLE> override), over a
++  catalog built here.
++- What a pack's `tools` may say, and what the start-up checks say of a list
++  that looks wrong.
++- The shipped packs and tools agree.
+ - A fixture service's Investigator -- and its `task` subagent -- is offered no
+   `bio_` tool, with real deep agents over the real tool server.
+ - The fingerprint moves per service.
+ 
+-Every test builds its own registry under tmp_path: enu-biometric (prefix
+-`bio`), a fixture service `svc-demo` (prefix `demo`) whose pack includes and
+-excludes tools by name, and `_default`.
++Every test but the shipped ones builds its own registry under tmp_path:
++enu-biometric (prefix `bio`), a fixture service `svc-demo` (prefix `demo`), and
++`_default`, each listing tools for its agents.
+ """
+ import json
++from types import SimpleNamespace
+ 
+ import pytest
+ from langchain_core.language_models.chat_models import BaseChatModel
+ from langchain_core.messages import AIMessage, HumanMessage
+ from langchain_core.outputs import ChatGeneration, ChatResult
+ 
++from src.core import agent_roles
+ from src.core.agent_factory import build_agent
+ from src.tools import agent_tools, mcp_client, mcp_config
+ from src.tools.agent_tools import Toolset, agent_tool
+@@ -48,15 +53,33 @@ def _pack(name, prefix, stages, **extra):
+ DEFAULT_PACK = {"schema_version": 1, "service": "_default", "display_name": "Default",
+                 "match": {}, "rule_source": {"type": "none"}}
+ 
++#: What each fixture pack lists. `common_*` are tools for every service,
++#: `off_lookup` is served by nobody, and the `*_probe` tools are the ones
++#: `served` serves.
++TOOLS = {
++    "_default": {"investigator": ["common_lookup", "common_probe"],
++                 "log_filter": ["common_lookup"]},
++    BIO: {"investigator": ["common_lookup", "bio_lookup", "off_lookup",
++                           "common_probe", "bio_probe"],
++          "reviewer": ["common_lookup"]},
++    DEMO: {"investigator": ["common_lookup", "demo_lookup", "common_probe", "demo_probe"],
++           "dlt_investigator": ["demo_lookup"],
++           "exclude": ["docs_noisy", "org_noisy"]},
++}
++
++#: Every name a fixture pack lists for an agent.
++LISTED = {name for tools in TOOLS.values() for key, names in tools.items()
++          if key != "exclude" for name in names}
++
+ 
+ @pytest.fixture
+ def estate(tmp_path, monkeypatch):
+     """The registry every test here reads."""
+     root = tmp_path / "packs"
+-    _write_pack(root, DEFAULT_PACK)
+-    _write_pack(root, _pack(BIO, "bio", ["Biometric"], rule_source={"type": "rules_db"}))
+-    _write_pack(root, _pack(DEMO, "demo", ["Demographic"],
+-                            tools={"include": ["org_extra"], "exclude": ["common_noisy"]}))
++    _write_pack(root, {**DEFAULT_PACK, "tools": TOOLS["_default"]})
++    _write_pack(root, _pack(BIO, "bio", ["Biometric"], rule_source={"type": "rules_db"},
++                            tools=TOOLS[BIO]))
++    _write_pack(root, _pack(DEMO, "demo", ["Demographic"], tools=TOOLS[DEMO]))
+     monkeypatch.setattr(paths, "SERVICE_PACKS_DIR", root)
+     assert not sr.load().errors
+     return root
+@@ -76,58 +99,52 @@ def registry_snapshot():
+ # The selection matrix
+ # ======================================================================
+ 
+-def _remote(name, services=(), agents=("investigator",)):
++def _remote(name):
+     return mcp_client.RemoteTool(
+         server=mcp_config.ServerConfig(name="org_tools", url="https://mcp.example/mcp"),
+-        name=name, description=f"{name} description", input_schema={"type": "object"},
+-        agents=agents, services=tuple(services), toolset=None)
++        name=name, description=f"{name} description", input_schema={"type": "object"})
+ 
+ 
+-CATALOG = mcp_client.Catalog(servers=(), tools=(
+-    _remote("common_lookup", ["*"], agents=("investigator", "reviewer")),
+-    _remote("common_noisy", ["*"]),
+-    _remote("bio_lookup", [BIO]),
+-    _remote("demo_lookup", [DEMO]),
+-    _remote("org_lookup"),
+-    _remote("org_extra"),
+-    # Naming the default pack reaches nobody: it is no service.
+-    _remote("odd_lookup", ["_default"]),
+-    _remote("dlt_lookup", ["*"], agents=("dlt_investigator",)),
+-))
++#: What the servers serve: not `off_lookup`, and two tools no pack lists.
++CATALOG = mcp_client.Catalog(servers=(), tools=tuple(_remote(name) for name in (
++    "common_lookup", "bio_lookup", "demo_lookup", "org_lookup", "org_noisy")))
+ 
+ 
+-def _names(role, service):
++def _names(role, service=None):
+     return {tool.name for tool in mcp_client.selection(role, service, catalog=CATALOG)}
+ 
+ 
+ @pytest.mark.parametrize("role, service, expected", [
+-    # Common tools, the service's own, and the pack's include; less its exclude.
+-    ("investigator", BIO, {"common_lookup", "common_noisy", "bio_lookup"}),
+-    ("investigator", DEMO, {"common_lookup", "demo_lookup", "org_extra"}),
+-    # An unresolved packet: the tools for every service, and no other.
+-    ("investigator", "_default", {"common_lookup", "common_noisy"}),
+-    # The scope never widens the roles: only common_lookup names the reviewer,
+-    # and org_extra, included for svc-demo, is the investigator's alone.
++    # Exactly what the pack lists for the role, as far as a server serves it.
++    ("investigator", BIO, {"common_lookup", "bio_lookup"}),
++    ("investigator", DEMO, {"common_lookup", "demo_lookup"}),
++    ("investigator", "_default", {"common_lookup"}),
++    # A role the pack lists nothing for gets nothing, whatever another role or
++    # another pack's same role has.
+     ("reviewer", BIO, {"common_lookup"}),
+-    ("reviewer", DEMO, {"common_lookup"}),
++    ("reviewer", DEMO, set()),
+     ("synthesis", BIO, set()),
+-    ("log_filter", "_default", set()),
++    ("log_filter", "_default", {"common_lookup"}),
++    # The DLT roles likewise, by the pack their record was analysed with.
++    ("dlt_investigator", DEMO, {"demo_lookup"}),
++    ("dlt_investigator", BIO, set()),
++    # No pack, no list.
++    ("dlt_investigator", None, set()),
++    ("investigator", "svc-unregistered", set()),
+ ])
+-def test_the_selection_is_scoped_by_role_and_service(estate, role, service, expected):
++def test_an_agent_gets_the_tools_its_pack_lists_for_its_role(estate, role, service, expected):
+     assert _names(role, service) == expected
+ 
+ 
+-def test_a_dlt_role_keeps_the_role_only_selection(estate):
+-    assert {tool.name for tool in mcp_client.selection("dlt_investigator",
+-                                                       catalog=CATALOG)} == {"dlt_lookup"}
+-
+-
+-def test_agent_tools_common_makes_an_undeclared_tool_common(estate, monkeypatch):
+-    monkeypatch.setenv(mcp_client.ENV_COMMON, "org_lookup, bio_lookup")
+-    for service in (BIO, DEMO, "_default"):
+-        assert "org_lookup" in _names("investigator", service), service
+-    # It names undeclared tools only: a tool scoped to a service stays there.
+-    assert "bio_lookup" not in _names("investigator", DEMO)
++def test_agent_tools_common_puts_a_tool_in_every_services_scope(estate, monkeypatch):
++    monkeypatch.setenv(mcp_client.ENV_COMMON, "org_lookup, org_noisy")
++    # By itself it gives no role a tool.
++    assert _names("investigator", BIO) == {"common_lookup", "bio_lookup"}
++    monkeypatch.setenv("AGENT_TOOLS_INVESTIGATOR", "common_lookup,org_lookup,org_noisy")
++    for service in (BIO, "_default"):
++        assert _names("investigator", service) == {"common_lookup", "org_lookup", "org_noisy"}
++    # A pack's exclude still removes one.
++    assert _names("investigator", DEMO) == {"common_lookup", "org_lookup"}
+ 
+ 
+ def test_the_role_override_narrows_but_never_widens_the_scope(estate, monkeypatch):
+@@ -135,20 +152,20 @@ def test_the_role_override_narrows_but_never_widens_the_scope(estate, monkeypatc
+     assert _names("investigator", BIO) == {"bio_lookup"}
+     assert _names("investigator", DEMO) == {"demo_lookup"}
+     assert _names("investigator", "_default") == set()
+-    # An override can hand a role a tool it does not name -- as always -- but
+-    # only inside the scope.
++    # An override can hand a role a tool the pack lists for another role, but
++    # only for that pack.
+     monkeypatch.setenv("AGENT_TOOLS_REVIEWER", "bio_lookup")
+     assert _names("reviewer", BIO) == {"bio_lookup"}
+     assert _names("reviewer", DEMO) == set()
+-
+-
+-def test_a_service_with_no_pack_gets_only_what_names_it(estate):
+-    assert _names("investigator", "svc-unregistered") == {"common_lookup", "common_noisy"}
++    # A DLT role with no pack has no scope to stay in.
++    monkeypatch.setenv("AGENT_TOOLS_DLT_INVESTIGATOR", "org_lookup")
++    assert _names("dlt_investigator") == {"org_lookup"}
++    assert _names("dlt_investigator", DEMO) == set()
+ 
+ 
+ def test_a_packs_exclude_removes_a_docs_tool(estate):
+-    """A docs tool is for every service, whatever its listing says, and a
+-    pack's tools.exclude still removes it for that pack."""
++    """A docs tool is for every service, so no pack lists it, and a pack's
++    tools.exclude still removes it for that pack."""
+     import mcp_types
+ 
+     docs = mcp_config.ServerConfig(name="droa_docs", url="http://docs.example/mcp",
+@@ -156,10 +173,10 @@ def test_a_packs_exclude_removes_a_docs_tool(estate):
+     catalog = mcp_client.Catalog(servers=(docs,), tools=tuple(
+         mcp_client._remote_tool(docs, mcp_types.Tool(
+             name=name, description="d", input_schema={"type": "object"}))
+-        for name in ("common_noisy", "docs_search")))
++        for name in ("docs_noisy", "docs_search")))
+     for role in ("investigator", "reviewer"):
+         assert {tool.name for tool in mcp_client.selection(role, BIO, catalog=catalog)} \
+-            == {"common_noisy", "docs_search"}
++            == {"docs_noisy", "docs_search"}
+         assert {tool.name for tool in mcp_client.selection(role, DEMO, catalog=catalog)} \
+             == {"docs_search"}
+ 
+@@ -172,92 +189,145 @@ def test_the_prompt_section_lists_the_scoped_tools(estate, monkeypatch):
+ 
+ 
+ # ======================================================================
+-# Declaring a scope
++# What a pack's `tools` may say
+ # ======================================================================
+ 
+-@pytest.mark.parametrize("services, message", [
+-    (("Svc_Bad",), "malformed service"),
+-    # The default pack is no service a tool can be for.
+-    (("_default",), "malformed service"),
+-    (("*", BIO), "stands alone"),
++@pytest.mark.parametrize("service, tools, expected", [
++    # A misspelt role would otherwise give nobody anything.
++    (DEMO, {"investigater": ["demo_lookup"]}, "unknown key(s) ['investigater']"),
++    # The form from before the lists: the pack would otherwise load, and its
++    # agents would have no tools.
++    (DEMO, {"include": [], "exclude": []}, "unknown key(s) ['include']"),
++    (DEMO, {"investigator": "demo_lookup"}, "tools.investigator must be a list"),
++    (DEMO, {"investigator": ["demo_lookup", ""]}, "must be a list of non-empty strings"),
++    # Roles no agent is built in for that pack.
++    (DEMO, {"log_filter": ["common_lookup"]}, "unknown key(s) ['log_filter']"),
++    ("_default", {"dlt_investigator": ["common_lookup"]},
++     "unknown key(s) ['dlt_investigator']"),
+ ])
+-def test_a_malformed_scope_is_refused_when_declared(services, message):
+-    with pytest.raises(ValueError, match=message):
+-        Toolset(name="scoped", agents=("investigator",), services=services)
++def test_a_malformed_tools_section_is_an_error(tmp_path, service, tools, expected):
++    root = tmp_path / "packs"
++    document = DEFAULT_PACK if service == "_default" else _pack(DEMO, "demo", ["Demographic"])
++    _write_pack(root, DEFAULT_PACK)
++    _write_pack(root, {**document, "tools": tools})
++    assert expected in "\n".join(sr.load(root).errors)
+ 
+ 
+-def test_a_scope_is_normalised():
+-    assert Toolset(name="one", agents=(), services=BIO).services == (BIO,)
+-    assert Toolset(name="two", agents=(), services=(BIO, DEMO, BIO)).services == (BIO, DEMO)
+-    assert Toolset(name="none", agents=()).services == ()
++def test_the_roles_a_pack_lists_tools_for_are_the_ones_built_for_it():
++    assert sr.roles_for("_default") == agent_roles.SERVICE_ROLES
++    assert set(sr.roles_for(BIO)) == set(agent_roles.AGENT_ROLES) - {"log_filter"}
+ 
+ 
+ # ======================================================================
+-# The prefix rule and the scope checks at start-up (5.7, D8)
++# The start-up checks on the lists
+ # ======================================================================
+ 
+-@pytest.mark.parametrize("name, services, expected", [
+-    ("bio_lookup", [BIO], None),
+-    ("lookup", [BIO], "must start with enu-biometric's tool prefix, 'bio_'"),
+-    ("demo_lookup", [BIO], "must start with enu-biometric's tool prefix, 'bio_'"),
+-    ("lookup", ["*"], None),
+-    ("bio_lookup", ["*"], "carries enu-biometric's tool prefix 'bio_'"),
+-    ("demo_lookup", [BIO, DEMO], "carries svc-demo's tool prefix 'demo_'"),
+-    ("shared_lookup", [BIO, DEMO], None),
+-    # Undeclared: not judged. Unregistered: reported by the scope check.
+-    ("bio_lookup", [], None),
+-    ("lookup", ["svc-ghost"], None),
++@pytest.mark.parametrize("name, owner", [
++    ("bio_lookup", BIO),
++    ("demo_lookup", DEMO),
++    ("lookup", None),
+     # The prefix is the prefix and an underscore, not any shared start.
+-    ("biometric_lookup", ["*"], None),
++    ("biometric_lookup", None),
++    ("bio", None),
+ ])
+-def test_the_prefix_rule(estate, name, services, expected):
+-    problem = sr.tool_prefix_error(name, services)
+-    if expected is None:
+-        assert problem is None
+-    else:
+-        assert expected in problem
++def test_a_tools_prefix_names_the_service_whose_data_it_reads(estate, name, owner):
++    assert sr.load().tool_owner(name) == owner
+ 
+ 
+-def test_the_shipped_tools_pass_the_scope_checks():
+-    assert agent_tools.scope_problems() == ([], [])
+-    # enu-biometric's own tools carry its prefix; the rest are for every service.
+-    for entry in agent_tools.entries():
+-        if entry.tool.name.startswith("bio_"):
+-            assert entry.toolset.services == (BIO,), entry.tool.name
+-        else:
+-            assert entry.toolset.services == ("*",), entry.tool.name
++def _known(monkeypatch, *names):
++    """Have the start-up checks see these as this repository's tools."""
++    monkeypatch.setattr(agent_tools, "entries", lambda: [
++        SimpleNamespace(tool=SimpleNamespace(name=name)) for name in names])
+ 
+ 
+-def _register(toolset, name, module="probe.module"):
+-    def lookup(refid: str) -> str:
+-        """A probe."""
+-        return refid
++def test_lists_that_match_the_tools_are_not_remarked_on(estate, monkeypatch):
++    _known(monkeypatch, *LISTED)
++    errors, warnings = sr.validate()
++    assert errors == []
++    assert not [warning for warning in warnings if "tools" in warning or "tool(s)" in warning]
+ 
+-    lookup.__module__ = module
+-    agent_tool(toolset, name=name)(lookup)
+ 
++def test_a_listed_name_this_repository_does_not_have_is_a_warning(estate, monkeypatch):
++    """Misspelt, or another server's: either way somebody should look."""
++    _known(monkeypatch, *(LISTED - {"demo_probe"}))
++    errors, warnings = sr.validate()
++    assert errors == []
++    assert [warning for warning in warnings
++            if warning.startswith(f"{DEMO}/service.json: tools lists ['demo_probe'], which "
++                                  "this repository does not have")]
+ 
+-@pytest.mark.parametrize("toolset, name, expected", [
+-    (Toolset(name="p1", agents=("investigator",), services=(DEMO,)), "unprefixed",
+-     "must start with svc-demo's tool prefix, 'demo_'"),
+-    (Toolset(name="p2", agents=("investigator",), services=("*",)), "bio_common",
+-     "carries enu-biometric's tool prefix 'bio_'"),
+-    (Toolset(name="p3", agents=("investigator",), services=("svc-ghost",)), "ghost_lookup",
+-     "names service 'svc-ghost', which has no valid pack"),
+-])
+-def test_a_scope_error_fails_start_up(estate, registry_snapshot, monkeypatch,
+-                                      toolset, name, expected):
++
++def test_a_tool_no_pack_lists_is_a_warning(estate, monkeypatch):
++    """The step a new tool needs, which nothing else would say is missing."""
++    _known(monkeypatch, "common_lookup", "brand_new_lookup")
++    errors, warnings = sr.validate()
++    assert errors == []
++    assert [warning for warning in warnings
++            if warning.startswith("No service pack lists the tool(s) ['brand_new_lookup']")]
++
++
++def _with_tools(root, service, tools):
++    path = root / service / "service.json"
++    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")),
++                                "tools": tools}), encoding="utf-8")
++    sr.reset()
++
++
++def test_a_list_naming_another_services_tool_is_a_warning(estate):
++    """As a pack copied from another brings its list along. It can be meant,
++    so the pack decides: the agents do get the tool."""
++    _with_tools(estate, DEMO, {"investigator": ["bio_lookup"]})
++    errors, warnings = sr.validate()
++    assert errors == []
++    assert [warning for warning in warnings
++            if warning.startswith(f"{DEMO}/service.json: tools lists ['bio_lookup'], named "
++                                  "for another service's data")]
++    assert _names("investigator", DEMO) == {"bio_lookup"}
++
++
++def test_the_default_pack_listing_one_services_tool_fails_start_up(estate):
++    """Which service's tool would fit a packet nobody could place is exactly
++    what is not known."""
+     # Imported first: importing it runs the boot checks, which pass here.
+     from src import main_api
+ 
+-    _register(toolset, name)
+-
++    _with_tools(estate, "_default", {"investigator": ["common_lookup", "bio_lookup"]})
+     errors, _warnings = sr.validate()
+-    assert any(expected in error for error in errors), errors
++    assert [error for error in errors
++            if error.startswith("_default/service.json: tools lists ['bio_lookup']")]
+     with pytest.raises(SystemExit):
+         main_api.validate_service_registry()
+ 
+ 
++# ======================================================================
++# The shipped packs and the shipped tools
++# ======================================================================
++
++def test_the_shipped_packs_list_every_shipped_tool_and_no_other():
++    errors, warnings = sr.validate()
++    assert errors == []
++    assert not [warning for warning in warnings if "tools lists" in warning
++                or "tool(s)" in warning]
++
++
++def test_only_the_investigator_is_given_the_shipped_tools():
++    """The Reviewer is given the results as evidence rather than querying
++    again, and the DLT lane's narrative is per error code, which one packet's
++    rows must not leak into."""
++    for name in sr.load().packs:
++        for role in sr.roles_for(name):
++            assert bool(sr.role_tools(name, role)) is (role == "investigator"), (name, role)
++
++
++def test_the_shipped_tools_are_named_for_the_service_whose_package_they_are_in():
++    """D8: a service's own tools carry its prefix, and the rest carry none."""
++    registry = sr.load()
++    packages = {sr.service_slug(name): name for name in registry.services()}
++    for entry in agent_tools.entries():
++        package = entry.module.removeprefix("src.tools.agent_tools.").split(".")[0]
++        assert registry.tool_owner(entry.tool.name) == packages.get(package), entry.tool.name
++
++
+ def test_a_local_name_clash_fails_start_up(estate, registry_snapshot, tmp_path, monkeypatch):
+     """Two modules registering one name fail discovery, which the start-up
+     checks report with the module's name."""
+@@ -265,14 +335,14 @@ def test_a_local_name_clash_fails_start_up(estate, registry_snapshot, tmp_path,
+ 
+     (tmp_path / "clash_one.py").write_text(
+         "from src.tools.agent_tools import Toolset, agent_tool\n"
+-        "T = Toolset(name='clash', agents=('investigator',), services=('*',))\n"
++        "T = Toolset(name='clash')\n"
+         "@agent_tool(T)\n"
+         "def clashing_lookup(refid: str) -> str:\n"
+         "    '''One.'''\n"
+         "    return refid\n", encoding="utf-8")
+     (tmp_path / "clash_two.py").write_text(
+         "from src.tools.agent_tools import Toolset, agent_tool\n"
+-        "T = Toolset(name='clash2', agents=('investigator',), services=('*',))\n"
++        "T = Toolset(name='clash2')\n"
+         "@agent_tool(T)\n"
+         "def clashing_lookup(refid: str) -> str:\n"
+         "    '''Two.'''\n"
+@@ -288,17 +358,6 @@ def test_a_local_name_clash_fails_start_up(estate, registry_snapshot, tmp_path,
+             sys.modules.pop(f"src.tools.agent_tools.{name}", None)
+ 
+ 
+-def test_an_undeclared_toolset_for_a_rejection_role_is_a_warning(estate, registry_snapshot):
+-    _register(Toolset(name="undeclared", agents=("reviewer",)), "plain_lookup")
+-    _register(Toolset(name="dlt_only", agents=("dlt_investigator",)), "dlt_plain_lookup")
+-
+-    errors, warnings = sr.validate()
+-    assert errors == []
+-    joined = "\n".join(warnings)
+-    assert "Toolset 'undeclared'" in joined
+-    assert "Toolset 'dlt_only'" not in joined
+-
+-
+ def test_subpackages_are_discovered(registry_snapshot):
+     modules = {entry.module for entry in agent_tools.entries()}
+     assert "src.tools.agent_tools.enu_biometric.stage_tracker" in modules
+@@ -311,17 +370,6 @@ def test_subpackages_are_discovered(registry_snapshot):
+         < found.index("src.tools.agent_tools.enu_biometric.stage_tracker")
+ 
+ 
+-@pytest.mark.parametrize("change, expected", [
+-    ({"tools": {"include": ["org_lookup"]}}, "the default pack takes no tools.include"),
+-])
+-def test_the_default_pack_includes_no_tools(tmp_path, change, expected):
+-    root = tmp_path / "packs"
+-    document = dict(DEFAULT_PACK)
+-    document.update(change)
+-    _write_pack(root, document)
+-    assert any(expected in error for error in sr.load(root).errors)
+-
+-
+ def test_service_slugs():
+     assert sr.service_slug(BIO) == "enu_biometric"
+ 
+@@ -332,13 +380,11 @@ def test_service_slugs():
+ 
+ @pytest.fixture
+ def served(estate, registry_snapshot, tool_server):
+-    """Four tools served over MCP: one for every service, one for each of the
+-    two services, and one breaking the prefix rule."""
+-    common = Toolset(name="common_probe", agents=("investigator", "reviewer"),
+-                     services=("*",), guidance="Common guidance.")
+-    bio = Toolset(name="bio_probe", agents=("investigator",), services=(BIO,),
+-                  guidance="Biometric guidance.")
+-    demo = Toolset(name="demo_probe", agents=("investigator",), services=(DEMO,))
++    """Four tools served over MCP: one every pack lists, one for each of the
++    two services, and one no pack lists."""
++    common = Toolset(name="common_probe", guidance="Common guidance.")
++    bio = Toolset(name="bio_probe", guidance="Biometric guidance.")
++    demo = Toolset(name="demo_probe")
+ 
+     @agent_tool(common)
+     def common_probe(refid: str) -> str:
+@@ -356,20 +402,22 @@ def served(estate, registry_snapshot, tool_server):
+         return f"demo:{refid}"
+ 
+     @agent_tool(common)
+-    def bio_misnamed(refid: str) -> str:
+-        """For every service, but named for one."""
++    def unlisted_probe(refid: str) -> str:
++        """Served, in a toolset the packs use, and listed by none of them."""
+         return refid
+ 
+     return tool_server()
+ 
+ 
+-def test_a_served_tool_breaking_the_prefix_rule_is_left_out(served):
++def test_a_served_tool_no_pack_lists_reaches_no_agent(served):
++    """Adding a tool gives nobody access to it, even in a toolset whose other
++    tools they have."""
+     names = {tool.name for tool in mcp_client.current_catalog().tools}
+-    assert {"common_probe", "bio_probe", "demo_probe"} <= names
+-    assert "bio_misnamed" not in names
+-    listed = next(tool for tool in mcp_client.current_catalog().tools
+-                  if tool.name == "demo_probe")
+-    assert listed.services == (DEMO,)
++    assert {"common_probe", "bio_probe", "demo_probe", "unlisted_probe"} <= names
++    for service in mcp_client.scopes():
++        for role in sr.roles_for(service):
++            offered = {tool.name for tool in mcp_client.tools_for(role, service)}
++            assert "unlisted_probe" not in offered, (role, service)
+ 
+ 
+ class ScriptedModel(BaseChatModel):
+@@ -426,7 +474,7 @@ def test_the_biometric_investigator_and_its_subagent_get_the_bio_tools(served):
+         assert "demo_probe" not in tools
+ 
+ 
+-def test_an_unresolved_packets_investigator_gets_the_common_tools_alone(served):
++def test_an_unresolved_packets_investigator_gets_the_default_packs_tools_alone(served):
+     parent, subagent = _through_the_subagent("_default")
+ 
+     for tools in (parent, subagent):
+@@ -471,26 +519,30 @@ def test_the_orchestrator_scopes_a_packets_agents_to_its_pack(served, monkeypatc
+ 
+ 
+ def test_the_fingerprint_of_one_service_moves_only_with_its_tools(estate, registry_snapshot,
+-                                                                   tool_server, monkeypatch):
+-    common = Toolset(name="fp_common", agents=("investigator",), services=("*",))
++                                                                   tool_server):
++    toolset = Toolset(name="fp_probe")
+ 
+-    @agent_tool(common)
+-    def fp_common(refid: str) -> str:
++    @agent_tool(toolset)
++    def common_probe(refid: str) -> str:
+         """Common."""
+         return refid
+ 
+-    tool_server()
+-    before = {pack: mcp_client.fingerprint_material(pack) for pack in (BIO, DEMO)}
++    def material():
++        tool_server()
++        return {pack: mcp_client.fingerprint_material(pack) for pack in (BIO, DEMO)}
+ 
+-    demo = Toolset(name="fp_demo", agents=("investigator",), services=(DEMO,))
++    before = material()
+ 
+-    @agent_tool(demo)
++    @agent_tool(toolset)
+     def demo_fp_lookup(refid: str) -> str:
+         """Demographic only."""
+         return refid
+ 
+-    tool_server()
+-    after = {pack: mcp_client.fingerprint_material(pack) for pack in (BIO, DEMO)}
++    # Served, but no agent has it yet.
++    assert material() == before
+ 
++    _with_tools(estate, DEMO, {"investigator": [*TOOLS[DEMO]["investigator"],
++                                                "demo_fp_lookup"]})
++    after = material()
+     assert after[BIO] == before[BIO]
+     assert after[DEMO] != before[DEMO]
