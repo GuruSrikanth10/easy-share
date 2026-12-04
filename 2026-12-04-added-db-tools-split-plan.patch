@@ -1,0 +1,618 @@
+diff --git a/DB_TOOLS_SPLIT_PLAN.md b/DB_TOOLS_SPLIT_PLAN.md
+new file mode 100644
+index 0000000..f3652bd
+--- /dev/null
++++ b/DB_TOOLS_SPLIT_PLAN.md
+@@ -0,0 +1,612 @@
++# DB Read Tools Split -- Implementation Plan
++
++- **Date:** 2026-12-03
++- **Status:** Proposed. Nothing implemented.
++- **Scope:** Move the agents' database read tools and their MCP server out of
++  this repository into a new project, and make this repository a pure MCP
++  client. The rules-table read stays here, unchanged, until the new project
++  is in production. The new project serves the rules from its first release.
++  When the new repository is created, copy section 6 into it as its plan.
++
++## 1. Summary
++
++Today the API runs `src/tools/mcp_server.py` as a supervised child process on
++127.0.0.1:8765. It serves the 17 tools in `src/tools/agent_tools/` over MCP.
++The agents reach them only through `src/tools/mcp_client.py`, which already
++works with any server listed in `AGENT_MCP_SERVERS`. The rules table is not
++one of these tools. The orchestrator reads it in-process
++(`tool_registry.lookup_rule_text` and `lookup_rule_for`, settings `DB_*`) and
++puts the rule in the Investigator's prompt. Runbook staleness checks and
++`build_runbooks` read it the same way.
++
++After this plan:
++
++- **The new project, `enu-db-mcp` (D1), is the only place DB read tools are
++  built, configured and run.** It has its own repository, image, Deployment
++  and Service, with authentication, an audit log and metrics. It also serves
++  the rules table as `get_rules_by_reason_code`.
++- **This repository holds no tool code and runs no tool server.** Agents reach
++  enu-db-mcp, and the docs server, through `AGENT_MCP_SERVERS`. The service
++  packs still decide which agent gets which tool.
++- **The rules read stays in-process here until enu-db-mcp is in production.**
++  It then moves to `get_rules_by_reason_code` behind a switch, and the
++  database code here is deleted.
++
++Production uses no DB tool today, only the rules read. With
++`AGENT_MCP_SERVE=auto` and no toolset switched on, it runs no tool server
++either. So nothing changes in production until Phase 4, and the rules read
++does not change before Phase 5.
++
++## 2. Decisions
++
++**D1. Name.** Use `enu-db-mcp` for the repository, image, Deployment and
++Service. Use `enu_db` as its key in `AGENT_MCP_SERVERS`, where a server name
++must match `^[a-z][a-z0-9_]{0,31}$`.
++- Why: every database it reads belongs to the ENU services. These are
++  enu-biometric's process databases, the master data the ENU services share,
++  RSMS's request_tracker and the rule engine's rules.
++- The name names no client, because other services may call it later.
++- Alternatives: `packet-db-mcp`, if it should read as this repository's
++  companion; `enu-data-mcp`, if sources other than databases (Redis, say) may
++  join later.
++
++**D2. The wire contract does not change at the first release** (section 5).
++Tool names, descriptions, argument schemas, `_meta` and failure lines stay
++byte-identical. The packs' lists, the prompts and the prompt fingerprints then
++see no difference except the server's name.
++
++**D3. Access control stays on the agent side**, as decided in 5df5f98.
++- The server serves the same tools to every authenticated caller.
++- The packs' `tools.<role>` lists decide which agent gets which tool.
++- Authentication identifies the caller for the audit log. It does not limit
++  which tools that caller may use.
++- Per-caller tool allowlists can come later, if another caller should see
++  fewer tools.
++
++**D4. The rules read exists in both places for a while.**
++- Here: unchanged until enu-db-mcp is in production (Phases 0 to 4).
++- In enu-db-mcp: from its first release.
++- The orchestrator still fetches the rule and puts it in the prompt, so every
++  packet gets its rule whether or not an agent calls a tool. No pack lists the
++  rules tool. One can list it later if an agent should be able to look up
++  other reason codes.
++
++**D5. Settings keep their names in enu-db-mcp:** `PROCESS_DB_*`,
++`AGENT_DB_<KEY>_*`, `K8S_REDACT_*` and `REDACT_JSON_KEYS`. A deployment's
++setting blocks then move across unchanged. The rules database gets the key
++`rules` (`AGENT_DB_RULES_*`). It does not reuse this repository's `DB_*`,
++because a bare `DB_HOST` is ambiguous in a server that reads six databases.
++
++**D6. From the split commit, tool changes are made in enu-db-mcp only.** The
++copy here is frozen, then deleted in Phase 3. Otherwise a fix could land in
++one copy and not the other.
++
++**D7. This repository's `/ready` does not depend on enu-db-mcp.**
++- An unreachable tools server already costs agents their tools only until the
++  catalog is fetched again, after `AGENT_MCP_RETRY_SECONDS`.
++- Making `/ready` wait for the tool server would take every CRM pod out of
++  service whenever enu-db-mcp is down.
++- Instead, Phase 3 adds a prompt note for when a tools server could not be
++  listed, as the docs server already has.
++
++## 3. Phases at a glance
++
++| Phase | Where | What | After |
++|---|---|---|---|
++| 0 | here | Export the golden tool listing, tag the split commit, freeze tool changes here | -- |
++| 1 | enu-db-mcp | Port the server, layer and 17 tools unchanged; fixes; the rules tool; auth, audit, metrics; image and manifests | 0 |
++| 2 | test env | Run enu-db-mcp and point this repository at it, by configuration only | 1 |
++| 3 | here | Become a pure MCP client: delete the bundled server and the tools | 2 |
++| 4 | both | enu-db-mcp to production; production lists it in `AGENT_MCP_SERVERS` | 1, IS review |
++| 5 | here | Read the rules through enu-db-mcp, behind `RULES_LOOKUP` | 4 |
++| 6 | here | Delete the rules database code here | 5 holds |
++
++Phase 1 can start now. Phase 3 blocks nothing else and can wait.
++
++## 4. What moves and what stays
++
++| Piece | Today | After |
++|---|---|---|
++| The 17 tools: `agent_tools/common/`, `agent_tools/enu_biometric/` | here | enu-db-mcp |
++| Registry and discovery: `Toolset`, `@agent_tool` (`agent_tools/__init__.py`); the CLI (`__main__.py`) | here | enu-db-mcp, without LangChain |
++| DB layer (`agent_tools/_database.py`): read-only sessions, timeouts, caps, redaction, per-database pools and breakers | here | enu-db-mcp |
++| Server (`mcp_server.py`: `build_server`, `build_app`, `main`) | child of the API, 127.0.0.1:8765 | its own process, 0.0.0.0:8080 in a pod |
++| `LocalToolServer`; `AGENT_MCP_SERVE`, `AGENT_MCP_HOST`, `AGENT_MCP_PORT` | here | deleted |
++| `PROCESS_DB_*`, `AGENT_DB_<KEY>_*` and their credentials | this deployment | enu-db-mcp's ConfigMap and Secret |
++| PII redaction of results (`log_pipeline/redaction.py`) | shared with the log pipeline | copied; this repository keeps its own for logs |
++| Agent side (`mcp_client.py`): catalog, selection by pack, prompt sections, evidence, call log | here | stays |
++| `AGENT_MCP_SERVERS`, `AGENT_MCP_TIMEOUT_SECONDS`, `AGENT_MCP_RETRY_SECONDS`, `AGENT_DOCS_ROLES`, `AGENT_TOOLS_*` | here | stays |
++| Which agent gets which tool: the packs' `tools.<role>` | here | stays, unchanged |
++| Rules read: `tool_registry` (`lookup_rule_text`, `lookup_rule_for`, `get_live_db_engine`), `DB_*`, `USE_MOCK_DB`, `RULE_CACHE_TTL_SECONDS`, `db_breaker` | here | stays until Phase 5, deleted in Phase 6 |
++| Rules tool `get_rules_by_reason_code` | -- | enu-db-mcp, from Phase 1 |
++| Tests of the tools and the server (about 140 functions) | here | enu-db-mcp |
++
++Size: about 3,530 lines in `agent_tools/` and 275 in `mcp_server.py`.
++
++## 5. The contract between the two
++
++This repository needs only the following from enu-db-mcp. Except for
++authentication, the bundled server already provides all of it.
++
++1. **Transport.** MCP streamable HTTP at `/mcp`, stateless, with JSON
++   responses (`stateless_http=True`, `json_response=True`). Any replica
++   answers any request. `GET /health` answers 200 without a token.
++2. **Listing.** Each tool lists its name, description (the docstring), input
++   schema, `annotations.readOnlyHint`, and `_meta` with `uidai.crm/toolset`
++   and `uidai.crm/guidance` (`mcp_config.META_*`).
++   - Every AVAILABLE TOOLS prompt section is built from these
++     (`mcp_client.prompt_section`).
++   - The prompt fingerprint hashes the names, descriptions and schemas
++     (`mcp_client.fingerprint_material`). It also hashes the server's name, so
++     switching from `agent_tools` to `enu_db` moves the fingerprint once
++     without changing the prompt text. If that matters, keep the key
++     `agent_tools` in `AGENT_MCP_SERVERS`.
++3. **Results.** Results are text. A lookup that did not run says so in one
++   line that ends "This is an evidence gap, not a finding.". That covers a
++   switched-off database, an open breaker, a failure, and "Invalid argument:
++   ... Nothing was read.".
++   - These come back as ordinary results (`isError` false), so the model reads
++     them. `COMMON_RULES` item 2 tells it how.
++4. **Authentication (new).** `Authorization: Bearer <token>`. This repository
++   already sends per-server headers: `AGENT_MCP_SERVERS` takes `headers`, and
++   `${NAME}` in a value is read from the environment.
++
++A golden listing pins the contract (Phase 0).
++- It is the `tools/list` result of this repository's server at the split
++  commit, with every database switched on.
++- It is committed to enu-db-mcp, and a test compares the live listing against
++  it.
++- Changing a description or schema after that is a deliberate prompt change.
++  It is made in enu-db-mcp, with the golden file updated in the same change.
++
++## 6. enu-db-mcp
++
++### 6.1 Layout and dependencies
++
++```
++enu-db-mcp/
++  pyproject.toml, requirements.txt, .env.example, README.md
++  Dockerfile, entrypoint.sh
++  deploy/k8s/     deployment, service, networkpolicy, pdb, configmap, secret.example
++  src/enu_db_mcp/
++    __main__.py   serve | list | call
++    server.py     build_server(), build_app(), /health, /ready, /metrics
++    auth.py       bearer token -> caller (ASGI middleware)
++    audit.py      one line per tool call
++    registry.py   Toolset, @tool, discovery      (from agent_tools/__init__.py)
++    database.py   declare(), Database            (from agent_tools/_database.py)
++    redaction.py  copied from src/log_pipeline/redaction.py
++    resilience.py CircuitBreaker, retry          (DB subset of src/utils/resilience.py)
++    metrics.py, logging.py, env.py
++    tools/common/request_tracker.py
++    tools/common/rules.py                        new
++    tools/enu_biometric/...                      the 13 modules, as they are
++  tests/
++    contract/tools_listing.json, test_contract.py
++    ported: test_process_db_tools.py, test_process_v1_db_tools.py,
++            test_master_data_tools.py, test_request_tracker_tool.py,
++            test_registry.py, test_server.py
++    new:    test_auth.py, test_audit.py, test_rules_tool.py, test_metrics.py
++```
++
++- **Interpreter:** Python 3.14, as here.
++- **Pins:** the same as here for every package both use: mcp 2.2.0,
++  SQLAlchemy 2.0.51, PyMySQL 1.2.0, pybreaker 1.4.1, tenacity 9.1.4,
++  structlog 26.1.0, prometheus-client 0.26.0, uvicorn 0.46.0 and
++  python-dotenv 1.2.2.
++- **No LangChain:** here it serves only as `StructuredTool` for the CLI and
++  the tests. The MCP SDK already derives each schema from the function
++  signature.
++- **None of the rest:** no pandas, Kafka, Elasticsearch or Kubernetes
++  clients.
++
++### 6.2 Phase 1a: port, with behaviour unchanged
++
++1. **Scaffold** the layout above. Use ruff with this repository's rule set,
++   and CI that runs pytest and ruff on 3.14.
++2. **`registry.py`**, from `agent_tools/__init__.py`. It keeps the same
++   `Toolset`, the same name rules, `RESERVED_TOOL_NAMES` and the same
++   discovery, which skips modules whose names start with `_`. It also keeps
++   the wrapper that turns an exception into the "failed and returned no data"
++   line.
++   - The wrapper keeps `functools.wraps`, so the SDK still reads each
++     original signature and the schemas stay as they are.
++3. **`database.py`**, from `_database.py`, with only the imports changed.
++   - The `process` key keeps its `PROCESS_DB_*` settings and its breaker name,
++     `process_db_breaker`.
++   - Here that breaker comes from `resilience.process_db_breaker`. In
++     enu-db-mcp it is simply that key's own breaker.
++4. **`resilience.py`**: the lock-free `CircuitBreaker` subclass, and a retry
++   on SQLAlchemy `OperationalError` and `TimeoutError` (3 attempts, 2 to 10 s
++   backoff). This is the database part of `retry_transient`.
++5. **`redaction.py`, `logging.py` and `env.py`**, copied. If the planned
++   `redaction.toml` lands, both repositories read the same list.
++6. **The 14 tool modules**, with only the imports changed
++   (`src.tools.agent_tools...` becomes `enu_db_mcp...`).
++7. **`server.py`**, from `mcp_server.build_server`, `build_app` and `main`.
++   The server is named `enu_db`.
++8. **The CLI.** `list` works as today. `call` goes through an in-memory MCP
++   client (`mcp.Client(build_server())`), so it validates and answers exactly
++   as the server does.
++9. **Tests.** Port the roughly 140 test functions, changing only their
++   imports. They patch SQLite engines in for the databases, which keeps
++   working. Add the contract test (section 5).
++
++**Exit:** the ported tests and the contract test pass, and `list` shows the
++17 tools.
++
++### 6.3 Phase 1b: fixes, before anyone else calls it
++
++Make each fix as its own change, after 1a, so the contract test shows that
++none of them alters the listing.
++
++1. **Hide bound parameters:** set `hide_parameters=True` on every engine.
++   Today an error that is not retried, such as MySQL 1146, carries the bound
++   UID in its text, and `Database.attempt` logs that text.
++2. **Redact by key:** `redact()` masks the name, birth and address keys
++   (`DEFAULT_JSON_KEYS`) by key, as it already masks `uid`. Today it checks
++   only leaf values, so `{"name": "X"}` passes unmasked.
++3. **Report access denied:** don't retry MySQL 1142, 1143, 1044 or 1045.
++   Report them as "the account cannot read <table>", not as `RetryError`, so
++   a missing grant doesn't look like an outage.
++4. **Answer before the client times out:** give each call a deadline below
++   the client's 60 s (`AGENT_MCP_TIMEOUT_SECONDS`). A 10 s connect timeout
++   and a 30 s read timeout over 3 attempts can exceed 60 s, and then the
++   client gives up while the server is still reading. The server should send
++   its evidence-gap line first.
++5. **Read-only accounts:** use one SELECT-only database user per key,
++   requested with the deployment (6.6).
++
++### 6.4 Phase 1c: the rules tool
++
++Add `tools/common/rules.py`: toolset `rules` on database key `rules`, with
++settings `AGENT_DB_RULES_*`. Its defaults are this repository's `DB_*`
++defaults: name `uidmasterv1_1`, port 3306. It has one tool:
++
++```
++get_rules_by_reason_code(reason_code: str) ->
++  {"reason_code": "...", "found": true|false, "rules": [{...row...}, ...],
++   "rules_left_out_to_fit": 0}
++```
++
++- **Statement:** names its columns, unlike today's `SELECT *`, which
++  column-level grants would break:
++  `SELECT rule_id, type, parent_rule_id, rule_data, module, status,
++  maker_id, maker_date, checker_id, checker_date, created_at, updated_at,
++  reject_reason_code FROM rules WHERE reject_reason_code = :reason_code
++  ORDER BY rule_id LIMIT :max_rows`.
++  This column list is the rules export's header. Confirm it against the live
++  table.
++- **Argument:** 1 to 128 characters from `[A-Za-z0-9_.-]`. Anything else
++  gets "Invalid argument".
++- **Output cap:** the tool gets its own `AGENT_DB_RULES_MAX_OUTPUT_CHARS`,
++  larger than the others (64000, say), because a rule that was cut short
++  can't be fingerprinted. When rows had to be left out, the result says so
++  in `rules_left_out_to_fit`, and the client treats it as a failed lookup
++  (Phase 5).
++- **No enrolment-type filter:** that is the pack's policy
++  (`rule_source.enrolment_type_filter`), and the client applies it, as today.
++- **Redaction:** none beyond the layer's, since rule definitions hold no
++  resident data. `maker_id` and `checker_id` look like staff IDs; confirm
++  that, and say so in the IS pack.
++- **Inherited from the layer:** the read-only session, the statement timeout
++  and the breaker.
++- **Who gets it:** no pack lists it (D4).
++
++**Tests:** found, not found, many rows, a long `rule_data` that has to be
++cut, switched off, and an invalid argument, all on a SQLite table.
++
++### 6.5 Phase 1d: running as a shared service
++
++These close the gaps found on 2026-12-02, when exposing the bundled server
++to other services was looked at: no authentication, no per-call audit, and
++no metrics of its own.
++
++1. **Authentication.** An ASGI middleware in front of `/mcp` reads
++   `Authorization: Bearer` and answers 401 before MCP sees the request.
++   - It compares the token, in constant time, with the caller tokens in
++     `MCP_CALLER_TOKENS_FILE`: a mounted Secret that maps caller name to
++     token, one token per calling service.
++   - `/health`, `/ready` and `/metrics` stay open, since they carry no
++     resident data.
++2. **Host and Origin checks.** Bound to 0.0.0.0, the SDK turns off its
++   DNS-rebinding check. With bearer authentication that is acceptable.
++   Optionally, give the SDK the Service's DNS names as its allowed hosts.
++3. **Audit log.** Write one JSON line per tool call, and never the result.
++   - Fields: time, caller, tool, the key argument (refid or reason_code;
++     refIds are correlation IDs), outcome, duration, rows read and result
++     size.
++   - Outcomes: ok, not_found, switched_off, breaker_open, failed,
++     invalid_argument, denied.
++   - How long to keep it is IS's decision.
++4. **Metrics at `/metrics`.** These replace what the API samples today.
++   - Tool calls by tool, caller and outcome, and call duration by tool.
++   - Database requests by database and outcome, breaker state by database,
++     and pool connections in use.
++   - The tool server has no `/metrics` today. The API samples only its own
++     copies of the DB breakers, as the dashboard's breaker panel notes.
++5. **`/ready`** checks that the configuration is valid and the tools are
++   registered. It doesn't check that the databases are reachable: one
++   database down must not take the server out, and the breakers already
++   handle that.
++6. **Concurrency.** Tools run on the SDK's worker threads (40 by default),
++   against pools of 5 connections plus 5 overflow per database. So each
++   replica can hold up to 10 connections per database. Set each key's
++   `POOL_SIZE` to fit what that database allows across all replicas.
++7. **Boot checks.** Keep today's check (`database.validate()`): every key
++   that is switched on has HOST, USERNAME and PASSWORD. Also refuse to start
++   with no caller tokens, unless `MCP_AUTH=off` is set for a local run.
++
++### 6.6 Packaging and deployment
++
++- **Dockerfile:**
++  - The same base image and package mirrors as here.
++  - Build tools only if a dependency has no 3.14 wheel on the mirror.
++  - A non-root user, and the SBOM step kept for the scans.
++  - `EXPOSE 8080`, with the entrypoint
++    `python -m enu_db_mcp serve --host 0.0.0.0 --port 8080`.
++- **Deployment:**
++  - 2 replicas, since the server is stateless.
++  - Requests 100m CPU and 256Mi, limits 500m and 512Mi. The bundled server
++    measured about 145 MiB when idle.
++  - Liveness on `/health`, readiness on `/ready`, and a PodDisruptionBudget
++    with minAvailable 1.
++- **Service:** ClusterIP, port 8080.
++- **NetworkPolicy:**
++  - Ingress from this repository's pods and Prometheus only.
++  - Egress to the database hosts and ports, and to DNS.
++  - The firewall must allow the new pods to reach each database. They are
++    not the pods that reach them today.
++- **ConfigMap:** the switches, names, ports and limits.
++- **Secret:** the database credentials per key, and the caller tokens.
++- **Outside Kubernetes**, on a test desktop:
++  `python -m enu_db_mcp serve --port 8765`, with a `.env`. On Windows, write
++  paths in `.env` unquoted or with forward slashes.
++- **A sidecar in each CRM pod would also work.** It would be reached on
++  loopback with no token. But the database credentials would stay in the CRM
++  pods, and no other service could call it. The separate Deployment is the
++  target.
++
++## 7. This repository
++
++### 7.1 Phase 0: before the split
++
++1. **Export the golden listing.**
++   - Switch every database on: `PROCESS_DB_ENABLED`,
++     `AGENT_DB_PROCESS_V1_ENABLED`, `AGENT_DB_INDEX_MASTER_ENABLED`,
++     `AGENT_DB_UID_V2_ENABLED` and `AGENT_DB_REJECT_MASTER_ENABLED`. Listing
++     the tools contacts no database.
++   - List the server in memory (`mcp.Client(build_server())`) and save the
++     `tools/list` result as JSON for enu-db-mcp's contract test.
++   - Use a one-off script. Don't keep it in the repository.
++2. **Tag the split commit.** From then on, make no tool changes here (D6).
++
++### 7.2 Phase 2: use enu-db-mcp with no code change here
++
++`mcp_client` already reaches any server in `AGENT_MCP_SERVERS`, so the first
++integration needs only configuration:
++
++```
++AGENT_MCP_SERVE=false
++AGENT_MCP_SERVERS={"enu_db":{"url":"http://<host>:<port>/mcp","headers":{"Authorization":"Bearer ${ENU_DB_MCP_TOKEN}"}},"droa_docs":{"url":"<as today>","kind":"docs"}}
++ENU_DB_MCP_TOKEN=<this deployment's token>
++```
++
++- **Avoid a port clash on 8765.**
++  - `AGENT_MCP_SERVE=false` matters while `PROCESS_DB_ENABLED` or any
++    `AGENT_DB_*_ENABLED` is still true here.
++  - On `auto`, the API would also start the bundled server on 8765, the same
++    port a desktop run of enu-db-mcp would use.
++  - Better still, remove the `PROCESS_DB_*` and `AGENT_DB_*` blocks from this
++    deployment's settings, since enu-db-mcp now holds them.
++- **Proxy.** `mcp_client` bypasses the proxy only for loopback. So where the
++  environment sets a proxy, a remote URL goes through it. Put the host, or
++  `.svc,.svc.cluster.local`, in `NO_PROXY`.
++- **Check it works:**
++  - `python -m src.tools.mcp_client list` shows `enu_db` with 17 tools, and
++    each pack's selections.
++  - `python -m src.tools.mcp_client prompt investigator --service
++    enu-biometric` prints the same section as before the change.
++  - A replayed sample packet makes tool calls, and enu-db-mcp's audit log
++    shows them.
++
++### 7.3 Phase 3: a pure MCP client
++
++Start once Phase 2 works in the test environment, and make it one change.
++
++**Delete:**
++
++- `src/tools/mcp_server.py` and all of `src/tools/agent_tools/`.
++- The tests that moved: `test_mcp_server.py`, `test_process_db_tools.py`,
++  `test_process_v1_db_tools.py`, `test_master_data_tools.py`,
++  `test_request_tracker_tool.py`, `test_agent_tools_registry.py`, and the
++  discovery and naming tests in `test_service_tools.py`.
++
++**Change:**
++
++- **`src/tools/mcp_client.py`:**
++  - Give it its own `RESERVED_TOOL_NAMES`. The client's built-ins are its own
++    to protect.
++  - Add a TOOLS_UNAVAILABLE section, like DOCS_UNAVAILABLE. A role gets it
++    when its pack lists tools from a tools server that could not be listed.
++    The casebook then says the database evidence was unavailable; today the
++    agent doesn't know.
++  - Once a complete catalog is listed, warn once for each name a pack lists
++    that no server serves. This replaces the boot check removed from
++    `service_registry` below.
++- **`src/tools/mcp_config.py`:**
++  - Drop `AGENT_MCP_SERVE`, `AGENT_MCP_HOST` and `AGENT_MCP_PORT`, along with
++    `local_host`, `local_port`, `local_url`, `serve_locally`,
++    `LOCAL_SERVER_NAME` and `HEALTH_PATH`.
++  - `servers()` returns what `AGENT_MCP_SERVERS` lists, or nothing.
++  - `validate()` warns when a dropped setting is still set.
++- **`src/main_api.py`:** the lifespan no longer starts or stops a tool server.
++- **`src/api/routes.py`:** `/ready` no longer checks a tool server.
++- **`start.py`:** drop the "Starting agent tool server" wait and its message.
++- **`src/utils/config_validator.py`:**
++  - Drop `agent_tools.validate()` from step 4b, and drop step 4c
++    (`_database.validate()`).
++  - Keep `mcp_client.validate()`.
++  - Warn when any `PROCESS_DB_*` or `AGENT_DB_*` setting is set. Those
++    credentials belong to enu-db-mcp now.
++- **`src/utils/service_registry.py`, `_check_tool_lists`:**
++  - Drop the "this repository does not have" and "no service pack lists"
++    checks, which need the tool code.
++  - Keep the prefix checks: an error when `_default` lists a service's tool,
++    and a warning when a pack lists another service's tool.
++- **Breakers and the dashboard:**
++  - `src/utils/resilience.py`: drop `process_db_breaker`.
++  - `src/utils/metrics.py`: stop sampling the `_database` breakers.
++  - `tools/grafana/build_dashboard.py`: drop the breaker panel's note about
++    tool DB breakers, and rebuild the JSON (a test compares the two).
++- **`tests/conftest.py`:**
++  - `tool_server` builds a fake server from probe functions, with a toolset
++    `_meta` and a read-only hint, as `docs_server` already does. It no longer
++    serves `agent_tools`.
++  - Drop `PROCESS_DB_ENABLED`, `AGENT_DB_*` and `AGENT_MCP_SERVE` from the
++    hermetic list.
++  - Several tests register probe tools in `agent_tools._registry`:
++    `test_mcp_client.py`, `test_agent_factory.py`,
++    `test_agent_tool_evidence.py`, `test_service_tools.py`,
++    `test_service_dlt.py` and `test_service_prompts.py`. Move them to the
++    fake server.
++- **`.env.example`:**
++  - Drop the server and database blocks.
++  - Show `AGENT_MCP_SERVERS` with `enu_db` and `droa_docs`, the token, and
++    `NO_PROXY`.
++- **Docs:**
++  - `ARCHITECTURE.md`: section 3.5.1 and "Agent tools over MCP".
++  - `src/service_packs/README.md`: a tool is now added in enu-db-mcp, then
++    listed in a pack.
++  - `MULTI_SERVICE_PLAN.md`: the D8 and D9 pointers to
++    `agent_tools/<slug>/`.
++- **`local_test/env.local`** (not tracked): drop `AGENT_MCP_SERVE`. Run
++  enu-db-mcp locally when a replay needs tools.
++
++**Keep as is:**
++
++- The rules read in `tool_registry.py`, with `DB_*`, `USE_MOCK_DB`,
++  `db_breaker` and the TTL cache.
++- In the requirements: `mcp`, for the client, and `SQLAlchemy` and `PyMySQL`,
++  for the rules read and the MySQL checkpointer.
++- Optional and small: give the rules engine a READ ONLY session, as the tool
++  layer does. Only drop the `su01` defaults for `DB_USERNAME` and
++  `DB_PASSWORD` after checking that every deployment sets both.
++
++**Deployment changes in the same release:**
++
++- Remove `AGENT_MCP_SERVE`, `AGENT_MCP_HOST`, `AGENT_MCP_PORT`,
++  `PROCESS_DB_*` and `AGENT_DB_*`.
++- List `enu_db` in `AGENT_MCP_SERVERS` wherever its tools are wanted.
++- Production runs no tool server today, so it loses nothing.
++
++**Exit:**
++
++- The suite passes without the moved tests. Record the new count.
++- Ruff is clean.
++- In the test environment, `mcp_client list` shows what it showed in
++  Phase 2.
++
++### 7.4 Phase 4: enu-db-mcp in production
++
++1. **IS review of enu-db-mcp.** It covers authentication, the audit log, the
++   NetworkPolicy, SELECT-only users, read-only sessions, redaction, and that
++   no UID is ever returned. Add a section for it to the IS walkthrough
++   document.
++2. **Settle the test environment's open items before switching each key on
++   in production:**
++   - whether the process tables are in one schema, as the tools assume, or
++     sharded by refId;
++   - where request_tracker lives;
++   - which enrolment type and status codes the UID tools assume (C, R);
++   - the ports and topology of the master databases;
++   - the process v1 timeouts.
++3. **Switch the keys on one at a time,** watching breaker state, call outcomes
++   and durations.
++4. **Here:** add `enu_db` and its token to production's `AGENT_MCP_SERVERS`.
++   The investigator gets the tools its pack lists. The prompt fingerprint
++   moves once, as it does for any new tool.
++
++### 7.5 Phase 5: read the rules through enu-db-mcp
++
++Start once enu-db-mcp is in production with the `rules` key on.
++
++1. **Add `mcp_client.call_tool(name, arguments)`:** a public form of
++   `_call_text`, for callers that are not agents.
++2. **Add `RULES_LOOKUP=direct|mcp`** (default `direct`). With `mcp`, the live
++   branch of `tool_registry._lookup_rule_by_reason_code_impl` calls
++   `get_rules_by_reason_code` and maps the answer to what callers get today:
++
++   | The tool returns | Callers get | Cached? |
++   |---|---|---|
++   | Rules found | The rows as a JSON array, which `lookup_rule_for` and `lookup_rule_text` parse | Yes, as today |
++   | No rules | "Rule not found for reason code: X in live DB." | Yes, as today |
++   | Anything other than the tool's JSON object (switched off, breaker open, failed, rules left out, call failed) | "Failed to query live DB: ..." | No: it is in `_UNCACHEABLE_RESULT_PREFIXES`, and `rule_is_present` already reads it as a miss |
++
++   The TTL cache, the pack's enrolment-type filter, the runbook fingerprint
++   and the prompt injection don't change.
++3. **Validation in `service_registry.validate`:** for a `rules_db` pack with
++   `RULES_LOOKUP=mcp`, require a tools server in `AGENT_MCP_SERVERS` instead
++   of `DB_HOST`.
++4. **Check parity before switching.** Run a one-off script that reads every
++   reason code's rules both ways and reports the differences that remain
++   after normalising types. Expect three:
++   - **Dates:** pandas writes epoch milliseconds; the tool writes ISO text.
++   - **Whole numbers in nullable columns:** pandas writes them as floats.
++   - **Row order:** possibly different, because the tool orders by `rule_id`.
++5. **Those differences change every rules-bound runbook fingerprint once,**
++   because the fingerprint hashes whole rows. They also change the rule text
++   the Investigator reads: it gets ISO dates, which read better. No runbook
++   is served today. If any are served by then, re-bind them in the same
++   release.
++6. **Switch** in the test environment first, then in production. To roll
++   back, set `RULES_LOOKUP=direct`.
++
++### 7.6 Phase 6: delete the rules database code here
++
++Start after a period on `mcp` with no rollback.
++
++- **`tool_registry.py`:** delete `get_live_db_engine` and the direct branch.
++  Also delete the `lookup_rule_by_reason_code` @tool wrapper, which no agent
++  uses; `test_phase1_fixes.py` calls it, so move those cache tests to
++  `lookup_rule_text`. `RULES_LOOKUP` goes too, and `mcp` becomes the only
++  live path.
++- **Settings:** delete `DB_*`, and remove those credentials from the
++  deployment's Secret.
++- **`USE_MOCK_DB` and `MOCK_DB_PATH`:** decide then whether to keep them for
++  local runs and CI, or replace them with a fake server in the tests.
++- **`db_breaker`:** delete it if nothing else uses it.
++
++Afterwards the only database credentials this deployment holds are the
++checkpointer's.
++
++## 8. Risks
++
++- **Prompt drift.** If a description or schema is edited during the port,
++  every pack's prompt changes. The contract test catches it.
++- **Two copies of the tools** between Phase 0 and Phase 3. D6 prevents
++  divergence, and Phase 3 removes the second copy.
++- **Port clash on a desktop run** in Phase 2. See 7.2.
++- **Proxy.** A remote server is reached through `HTTPS_PROXY` unless
++  `NO_PROXY` names it. The test environment's proxy has refused requests with
++  407 before.
++- **Tool server down.** Agents are built without their DB tools until the
++  catalog is fetched again. Phase 3's TOOLS_UNAVAILABLE note makes that
++  visible in the casebook.
++  - The rules read is unaffected until Phase 5.
++  - From Phase 5, a down server puts "Rule lookup failed" in the prompt, as
++    a down rules database does today.
++- **Connection count.** The databases see up to replicas x keys x (pool +
++  overflow) connections. Size each key against its database.
++
++## 9. Open questions
++
++1. The name (D1).
++2. Where the repository lives, and how its changes reach the test
++   environment. The share-patch flow has only been used for this repository.
++3. Which other services will call it, and when. That decides whether the
++   first release needs per-caller tool allowlists or rate limits.
++4. The rules table: the live column list, whether `reject_reason_code` is
++   indexed, and a SELECT-only user.
++5. Keep the setting names (D5), or rename them for the new project now, while
++   production uses none of them?
