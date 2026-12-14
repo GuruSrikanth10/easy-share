@@ -1,0 +1,169 @@
+diff --git a/src/reason_code_docs/reason_code_services.json b/src/reason_code_docs/reason_code_services.json
+index 5caff5a..9e01d84 100644
+--- a/src/reason_code_docs/reason_code_services.json
++++ b/src/reason_code_docs/reason_code_services.json
+@@ -142,6 +142,12 @@
+       "RESIDENT_DOCUMENT_NAME_MISMATCH_OPERATOR_FLOW",
+       "RESIDENT_POI_INVALID_MAJOR",
+       "RESIDENT_POI_INVALID_MINOR",
++      "RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE",
++      "RESIDENT_POI_INVALID_GENDER_CHANGE",
++      "RESIDENT_POI_INVALID_RLE_MAJOR",
++      "RESIDENT_POI_INVALID_RLE_MINOR",
++      "RESIDENT_POI_INVALID_REMOVAL_SALUTATION",
++      "RESIDENT_POI_INVALID_REMOVAL_ALIAS",
+       "RESIDENT_GENDER_VALIDATION_FAILED",
+       "RESIDENT_DOB_VALID_DATE_VALIDATION_FAILED",
+       "RESIDENT_DOB_FUTURE_DATE_VALIDATION_FAILED",
+diff --git a/src/reason_code_docs/services/enu-demographic.json b/src/reason_code_docs/services/enu-demographic.json
+index 8a621a3..61560e2 100644
+--- a/src/reason_code_docs/services/enu-demographic.json
++++ b/src/reason_code_docs/services/enu-demographic.json
+@@ -1,7 +1,7 @@
+ {
+   "schema_version": 1,
+   "title": "ENU Demographic Stage - Rejection/Reason Codes (traced from the service documentation)",
+-  "description": "Reason codes the enu-demographic service (DEMOGRAPHIC stage, DEMOVAL sub-stage) reports when its demographic validators reject a packet, traced through the service's DROA documentation corpus. The service resolves numeric keys through the shared BusinessReasonCodeHelper map in enu-common, which is not in the service source: each key's reason-code name was taken from the validator's own log line or test assertion where the corpus shows one, and otherwise from the key's position in the Demographic block of the BusinessReasonCode catalogue (reason_codes.csv), which agrees with every key the corpus verifies. Codes 13094 to 13099, raised by the name-change and Baal Aadhaar document checks, are newer than that catalogue and have no known name, so they are not listed. Technical failures are retried and dead-lettered rather than rejected, so their codes are described in the pack's dlt.md instead. There is no rules database for this service: this documentation is its rule source.",
++  "description": "Reason codes the enu-demographic service (DEMOGRAPHIC stage, DEMOVAL sub-stage) reports when its demographic validators reject a packet, traced through the service's DROA documentation corpus. The service resolves numeric keys through the shared BusinessReasonCodeHelper map in enu-common, which is not in the service source: each key's reason-code name was taken from the validator's own log line or test assertion where the corpus shows one, and otherwise from the key's position in the Demographic block of the BusinessReasonCode catalogue (reason_codes.csv), which agrees with every key the corpus verifies. Codes 13094 to 13099, raised by the name-change and Baal Aadhaar document checks, are newer than that catalogue; their reason-code names are now traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS), but the mapping of each name to its numeric key is not verified against the catalogue, so they are not listed as code entries. Technical failures are retried and dead-lettered rather than rejected, so their codes are described in the pack's dlt.md instead. There is no rules database for this service: this documentation is its rule source.",
+   "service": "enu-demographic",
+   "total_codes": 118,
+   "codes": [
+@@ -1287,7 +1287,7 @@
+     {
+       "numeric_code": 13092,
+       "reason_code": "RESIDENT_POI_INVALID_MAJOR",
+-      "description": "Raised by POIValidatorForNameChange for a name update (mode UPDATE, with the POI and name bits) that has no specific name-update type, when the Name Match LLM classified the change as major and the POI document is not in the list MDA allows for a major name change for the resident's age group and enrolment mode. The LLM compares the new name with the resident's earlier names (from the UID master history, else the current master name) and the change is minor only when every earlier name matches; otherwise it is major. A failed LLM call is a technical failure that is retried, not this code.",
++      "description": "Raised by POIValidatorForNameChange for a name update (mode UPDATE, with the POI and name bits) that has no specific name-update type, when the Name Match LLM classified the change as major and the POI document is not in the list MDA allows for a major name change for the resident's age group and enrolment mode. The LLM compares the new name with the resident's earlier names (from the UID master history, else the current master name, with the characters in `exclude.spl.chars.name` -- deployed as `[()']` -- stripped from each historical name first) and the change is minor only when every earlier name matches; otherwise it is major. A failed LLM call is a technical failure that is retried, not this code.",
+       "category": "Business",
+       "is_retryable": false,
+       "resolution_guidance": [
+@@ -1301,7 +1301,7 @@
+     {
+       "numeric_code": 13093,
+       "reason_code": "RESIDENT_POI_INVALID_MINOR",
+-      "description": "Raised by POIValidatorForNameChange for a name update (mode UPDATE, with the POI and name bits) that has no specific name-update type, when the Name Match LLM classified the change as minor (every earlier name of the resident matched the new one) and the POI document is not in the list MDA allows for a minor name change for the resident's age group and enrolment mode. A failed LLM call is a technical failure that is retried, not this code.",
++      "description": "Raised by POIValidatorForNameChange for a name update (mode UPDATE, with the POI and name bits) that has no specific name-update type, when the Name Match LLM classified the change as minor (every earlier name of the resident matched the new one, after the characters in `exclude.spl.chars.name` -- deployed as `[()']` -- are stripped from each historical name) and the POI document is not in the list MDA allows for a minor name change for the resident's age group and enrolment mode. A failed LLM call is a technical failure that is retried, not this code.",
+       "category": "Business",
+       "is_retryable": false,
+       "resolution_guidance": [
+diff --git a/src/service_packs/enu-demographic/investigator.md b/src/service_packs/enu-demographic/investigator.md
+index 4a09b49..3ca1fb2 100644
+--- a/src/service_packs/enu-demographic/investigator.md
++++ b/src/service_packs/enu-demographic/investigator.md
+@@ -23,4 +23,5 @@ For this service, the packet-specific facts in the logs and tool results are, fo
+ - An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+ - RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name.
+ - The address checks beyond the mandatory fields, and the head-of-family gender check, are off in the shipped configuration: if one of their codes appears, the deployed configuration runs them.
+-- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed), whose reason-code names are not documented. Explain such a code from the logs, and say that it is not documented.
++- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so a log showing only the number may not name it. Explain such a code from the logs.
++- The Name Match LLM strips the characters in `exclude.spl.chars.name` (deployed as `[()']`) from the resident's historical enrolment names before comparing them with the candidate name. A candidate name and a historical name that differ only by `(`, `)` or `'` can therefore be classed as matching (MINOR); do not treat that difference alone as evidence the names did not match.
+diff --git a/src/service_packs/enu-demographic/policy.md b/src/service_packs/enu-demographic/policy.md
+index 6348639..daacaea 100644
+--- a/src/service_packs/enu-demographic/policy.md
++++ b/src/service_packs/enu-demographic/policy.md
+@@ -23,7 +23,7 @@ The service checks the demographic data a packet enrols or changes. In its DEMOV
+ - **DGN (exception) packet**: A packet whose extended attribute isException is true. The Exception Handler service is asked for its exception bitmap, and when the exception is APPROVED the name, gender and DOB update-limit rejections are waived for the positions it approves. ECMP packets on the pre-approved lists get the same waiver. enu-biometric describes DGN differently; do not carry that meaning over.
+ - **Packet source (pktSource, in the payload)**: UC (the update client) has its own DOB rules and is not held to the DOB update limit; ECMP packets can be pre-approved; SSUP (the self-service update portal) skips the POR check for system-generated head-of-family document ids.
+ - **Operator-error flow**: A name or DOB change flagged as the correction of an enrolment operator's mistake. It is checked against its own document lists, and the DOB update limit and the age-group rules are skipped for it.
+-- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents.
++- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR, REMOVAL_SALUTATION, REMOVAL_ALIAS or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents. Before the Name Match LLM compares the candidate name with the resident's historical enrolment names, the characters in `exclude.spl.chars.name` (deployed as `[()']`, matching `(`, `)` and `'`) are stripped from each historical name, so a historical name bearing those characters is matched as if they were absent.
+ - **CSD event**: A request to suspend or cancel an Aadhaar for suspected DOB fraud, sent by the DOB age-group rule for update-client packets when omission deactivation is allowed.
+ 
+ ## 1. What does SUCCESS look like?
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/investigator.md b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+index a22d2b3..68277c8 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/investigator.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+@@ -193,7 +193,8 @@ For this service, the packet-specific facts in the logs and tool results are, fo
+ - An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+ - RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name.
+ - The address checks beyond the mandatory fields, and the head-of-family gender check, are off in the shipped configuration: if one of their codes appears, the deployed configuration runs them.
+-- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed), whose reason-code names are not documented. Explain such a code from the logs, and say that it is not documented.
++- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so a log showing only the number may not name it. Explain such a code from the logs.
++- The Name Match LLM strips the characters in `exclude.spl.chars.name` (deployed as `[()']`) from the resident's historical enrolment names before comparing them with the candidate name. A candidate name and a historical name that differ only by `(`, `)` or `'` can therefore be classed as matching (MINOR); do not treat that difference alone as evidence the names did not match.
+ 
+ ### SERVICE POLICY -- ENU Demographic (DEMOGRAPHIC stage, DEMOVAL) [enu-demographic]
+ # Agent Policy Context & Success Criteria
+@@ -221,7 +222,7 @@ The service checks the demographic data a packet enrols or changes. In its DEMOV
+ - **DGN (exception) packet**: A packet whose extended attribute isException is true. The Exception Handler service is asked for its exception bitmap, and when the exception is APPROVED the name, gender and DOB update-limit rejections are waived for the positions it approves. ECMP packets on the pre-approved lists get the same waiver. enu-biometric describes DGN differently; do not carry that meaning over.
+ - **Packet source (pktSource, in the payload)**: UC (the update client) has its own DOB rules and is not held to the DOB update limit; ECMP packets can be pre-approved; SSUP (the self-service update portal) skips the POR check for system-generated head-of-family document ids.
+ - **Operator-error flow**: A name or DOB change flagged as the correction of an enrolment operator's mistake. It is checked against its own document lists, and the DOB update limit and the age-group rules are skipped for it.
+-- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents.
++- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR, REMOVAL_SALUTATION, REMOVAL_ALIAS or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents. Before the Name Match LLM compares the candidate name with the resident's historical enrolment names, the characters in `exclude.spl.chars.name` (deployed as `[()']`, matching `(`, `)` and `'`) are stripped from each historical name, so a historical name bearing those characters is matched as if they were absent.
+ - **CSD event**: A request to suspend or cancel an Aadhaar for suspected DOB fraud, sent by the DOB age-group rule for update-client packets when omission deactivation is allowed.
+ 
+ ## 1. What does SUCCESS look like?
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+index ad3c95c..286a737 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+@@ -172,7 +172,7 @@ The service checks the demographic data a packet enrols or changes. In its DEMOV
+ - **DGN (exception) packet**: A packet whose extended attribute isException is true. The Exception Handler service is asked for its exception bitmap, and when the exception is APPROVED the name, gender and DOB update-limit rejections are waived for the positions it approves. ECMP packets on the pre-approved lists get the same waiver. enu-biometric describes DGN differently; do not carry that meaning over.
+ - **Packet source (pktSource, in the payload)**: UC (the update client) has its own DOB rules and is not held to the DOB update limit; ECMP packets can be pre-approved; SSUP (the self-service update portal) skips the POR check for system-generated head-of-family document ids.
+ - **Operator-error flow**: A name or DOB change flagged as the correction of an enrolment operator's mistake. It is checked against its own document lists, and the DOB update limit and the age-group rules are skipped for it.
+-- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents.
++- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR, REMOVAL_SALUTATION, REMOVAL_ALIAS or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents. Before the Name Match LLM compares the candidate name with the resident's historical enrolment names, the characters in `exclude.spl.chars.name` (deployed as `[()']`, matching `(`, `)` and `'`) are stripped from each historical name, so a historical name bearing those characters is matched as if they were absent.
+ - **CSD event**: A request to suspend or cancel an Aadhaar for suspected DOB fraud, sent by the DOB age-group rule for update-client packets when omission deactivation is allowed.
+ 
+ ## 1. What does SUCCESS look like?
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+index 45f3a1c..6518938 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+@@ -143,7 +143,7 @@ The service checks the demographic data a packet enrols or changes. In its DEMOV
+ - **DGN (exception) packet**: A packet whose extended attribute isException is true. The Exception Handler service is asked for its exception bitmap, and when the exception is APPROVED the name, gender and DOB update-limit rejections are waived for the positions it approves. ECMP packets on the pre-approved lists get the same waiver. enu-biometric describes DGN differently; do not carry that meaning over.
+ - **Packet source (pktSource, in the payload)**: UC (the update client) has its own DOB rules and is not held to the DOB update limit; ECMP packets can be pre-approved; SSUP (the self-service update portal) skips the POR check for system-generated head-of-family document ids.
+ - **Operator-error flow**: A name or DOB change flagged as the correction of an enrolment operator's mistake. It is checked against its own document lists, and the DOB update limit and the age-group rules are skipped for it.
+-- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents.
++- **Name change type**: An extended attribute naming POST_MARRIAGE_DIVORCE, GENDER_CHANGE, REGIONAL_LANGUAGE_ERROR, REMOVAL_SALUTATION, REMOVAL_ALIAS or BAAL_AADHAAR (a name change for a child under 5 on the head of family's proof). Otherwise the Name Match LLM classes the change MINOR (every earlier name matches) or MAJOR, and each class has its own allowed documents. Before the Name Match LLM compares the candidate name with the resident's historical enrolment names, the characters in `exclude.spl.chars.name` (deployed as `[()']`, matching `(`, `)` and `'`) are stripped from each historical name, so a historical name bearing those characters is matched as if they were absent.
+ - **CSD event**: A request to suspend or cancel an Aadhaar for suspected DOB fraud, sent by the DOB age-group rule for update-client packets when omission deactivation is allowed.
+ 
+ ## 1. What does SUCCESS look like?
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index 6495de6..56e5eab 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -103,13 +103,34 @@ def test_the_pack_lists_the_tool_for_every_service_and_none_of_its_own():
+ # The documentation and the map
+ # ======================================================================
+ 
++#: The name-change checks' codes 13094 to 13099. Their names are traced from
++#: the validator's source but not which numeric key each one has, so the
++#: documentation names them in its description instead of listing them as
++#: codes. The map still places their packets here; the Investigator is told no
++#: documentation covers the code. Drop a name from this set once it is listed.
++UNKEYED_CODES = frozenset({
++    "RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE", "RESIDENT_POI_INVALID_GENDER_CHANGE",
++    "RESIDENT_POI_INVALID_RLE_MAJOR", "RESIDENT_POI_INVALID_RLE_MINOR",
++    "RESIDENT_POI_INVALID_REMOVAL_SALUTATION", "RESIDENT_POI_INVALID_REMOVAL_ALIAS",
++})
++
++
+ def test_every_code_the_map_gives_the_service_is_documented():
+     documented = _documented()
+-    missing = [code for code in _mapped(DEMO) if code not in documented]
++    missing = [code for code in _mapped(DEMO)
++               if code not in documented and code not in UNKEYED_CODES]
+ 
+     assert missing == []
+ 
+ 
++def test_the_unkeyed_codes_are_mapped_and_named_but_not_listed():
++    description = json.loads(DOCS_FILE.read_text(encoding="utf-8"))["description"]
++
++    assert UNKEYED_CODES <= set(_mapped(DEMO))
++    assert UNKEYED_CODES.isdisjoint(_documented())
++    assert [code for code in sorted(UNKEYED_CODES) if code not in description] == []
++
++
+ def test_the_map_gives_the_service_no_code_another_service_has():
+     services = json.loads(MAP_FILE.read_text(encoding="utf-8"))["services"]
+     others = {code for name, codes in services.items() if name != DEMO for code in codes}
+@@ -165,6 +186,7 @@ def test_every_code_renders_as_this_services_own_documentation(enrolment_type):
+     ("RESIDENT_NAME_UPDATE_LIMIT_EXCEED", sr.SOURCE_REASON_CODE_MAP),
+     ("RESIDENT_POI_DOCUMENT_INVALID", sr.SOURCE_REASON_CODE_MAP),
+     ("HOF_UID_SAME_AS_RESIDENT_UID", sr.SOURCE_REASON_CODE_MAP),
++    ("RESIDENT_POI_INVALID_GENDER_CHANGE", sr.SOURCE_REASON_CODE_MAP),
+     ("EXT_PKT_POI_DATA_MISSING", sr.SOURCE_REASON_CODE_DOCS),
+     ("UID_MASTER_DATA_NOT_FOUND", sr.SOURCE_REASON_CODE_DOCS),
+ ])
