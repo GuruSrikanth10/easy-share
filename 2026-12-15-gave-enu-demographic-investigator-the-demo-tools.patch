@@ -1,0 +1,242 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 2a71a37..7e3bdca 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -1256,7 +1256,8 @@ placed by its reason codes too, its shared `EXT_PKT_*` codes by its
+ documentation alone, and matched by stage `DEMOGRAPHIC` with sub-stage
+ `DEMOVAL` (DEDUPE is a separate service's); and `_default`, which matches
+ nothing and is reserved for unresolved packets. `enu-demographic` has no rules
+-table (`rule_source` `none`), offers no tools of its own, and is analysed with
++table (`rule_source` `none`), lists its own `demo_` tools for its Investigator
++(which only samadhaan-db-mcp serves; section 5, 2026-12-15), and is analysed with
+ its own pack only once it is in `REJECTION_SERVICES_PILOT` or
+ `REJECTION_SERVICES_ENABLED`; until then `record` mode analyses its packets
+ with the pre-registry pack, as before. The registry is
+@@ -3560,6 +3561,29 @@ first means group state is not accumulating.
+ This section records where the running code diverges from the design intent above.
+ It is maintained deliberately so the document stays a truthful source of truth.
+ 
++**Update 2026-12-15:** enu-demographic's Investigator is given the service's
++own tools, `demo_get_uid_status`, `demo_get_update_history` and
++`demo_get_mbu_status`. They ask resident-info-search-api about the resident:
++the UID master record, the update history, and whether a mandatory biometric
++update is due. They are the first tools only samadhaan-db-mcp serves, since
++tools are added there after the split (`DB_TOOLS_SPLIT_PLAN.md` D6). What to
++know:
++
++1. **The Investigator gets them only where `AGENT_MCP_SERVERS` lists
++   samadhaan-db-mcp** with its `risa` service and `index_master` database on.
++   Elsewhere it gets what it got before. Until the split's Phase 4,
++   production lists no such server.
++2. **Start-up warns that the pack lists tools this repository does not
++   have.** The warning is expected: the check knows only the bundled tools,
++   and Phase 3 of the split drops it.
++3. **The pack's investigator and reviewer texts changed.** The Investigator
++   is told when to call the tools and how to read them. The Reviewer rejects
++   two misreadings: a result taken as being about the head of family, and a
++   value read now taken as what the service read at the failure. Under
++   `PROMPT_SOURCE=langfuse`, upload them again
++   (`python -m src.tools.upload_prompts --apply`). enu-demographic's prompt
++   fingerprint moves.
++
+ **Update 2026-12-11:** The DLQ is read at last: the DLQ redrive (section 3.15,
+ `DLQ_REDRIVE_PLAN.md` phases 1 and 2), off until `DLQ_REDRIVE_ENABLED=true`.
+ "Nothing consumes `rejected-packets-dlq` yet" (the 2026-09-28 entry below) no
+diff --git a/DB_TOOLS_SPLIT_PLAN.md b/DB_TOOLS_SPLIT_PLAN.md
+index 652b67d..ae75a0c 100644
+--- a/DB_TOOLS_SPLIT_PLAN.md
++++ b/DB_TOOLS_SPLIT_PLAN.md
+@@ -1,11 +1,16 @@
+ # DB Read Tools Split -- Implementation Plan
+ 
+-- **Date:** 2026-12-03; decisions and status updated 2026-12-04
++- **Date:** 2026-12-03; decisions and status updated 2026-12-04 and 2026-12-15
+ - **Status:**
+   - Phase 0 is done: the listing is exported, and 432ed04 is tagged
+     `db-tools-split`.
+-  - Phase 1 is built in `../samadhaan-db-mcp` (section 6): 293 tests pass,
+-    nothing there is committed yet.
++  - Phase 1 is built and committed in `../samadhaan-db-mcp` (section 6),
++    as 3a32585.
++  - samadhaan-db-mcp gained enu-demographic's three `demo_` tools in de6c8cd
++    (2026-12-14; 357 tests pass there). They are the first tools this
++    repository does not have (D6). The enu-demographic pack lists them for
++    its Investigator since 2026-12-15, so start-up warns that this
++    repository does not have them until Phase 3 drops that check.
+   - This repository's code is unchanged.
+ - **Scope:** Move the agents' database read tools and their MCP server out of
+   this repository into a new project, and make this repository a pure MCP
+@@ -542,6 +547,9 @@ Start once Phase 2 works in the test environment, and make it one change.
+     checks, which need the tool code.
+   - Keep the prefix checks: an error when `_default` lists a service's tool,
+     and a warning when a pack lists another service's tool.
++  - Two tests expect the dropped warning for the `demo_` tools: drop
++    `SERVED_ELSEWHERE` in `test_service_tools.py`, and the warning in
++    `test_service_pack_enu_demographic.py`.
+ - **Breakers and the dashboard:**
+   - `src/utils/resilience.py`: drop `process_db_breaker`.
+   - `src/utils/metrics.py`: stop sampling the `_database` breakers.
+diff --git a/src/service_packs/enu-demographic/investigator.md b/src/service_packs/enu-demographic/investigator.md
+index 3ca1fb2..a0098c9 100644
+--- a/src/service_packs/enu-demographic/investigator.md
++++ b/src/service_packs/enu-demographic/investigator.md
+@@ -14,6 +14,7 @@
+ - The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. It does not give the update bitmap, the DGN flag, the field values, the master record or the documents. Do not state any of those as facts about this packet unless the logs or a tool result show them.
+ - The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
+ 
+ ### Packet-specific facts to look for
+ For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
+@@ -21,7 +22,7 @@ For this service, the packet-specific facts in the logs and tool results are, fo
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+ - An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+-- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name.
++- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name. With demo_get_update_history, count them from its packets as they stood at the failure (completed by then, with the DOB updated and not rejected), not from completed_updates, which counts up to now.
+ - The address checks beyond the mandatory fields, and the head-of-family gender check, are off in the shipped configuration: if one of their codes appears, the deployed configuration runs them.
+ - The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so a log showing only the number may not name it. Explain such a code from the logs.
+ - The Name Match LLM strips the characters in `exclude.spl.chars.name` (deployed as `[()']`) from the resident's historical enrolment names before comparing them with the candidate name. A candidate name and a historical name that differ only by `(`, `)` or `'` can therefore be classed as matching (MINOR); do not treat that difference alone as evidence the names did not match.
+diff --git a/src/service_packs/enu-demographic/reviewer.md b/src/service_packs/enu-demographic/reviewer.md
+index 1348bf0..32f1136 100644
+--- a/src/service_packs/enu-demographic/reviewer.md
++++ b/src/service_packs/enu-demographic/reviewer.md
+@@ -7,4 +7,6 @@ Also reject an investigation that:
+ - states a field value, an update-bitmap bit, the DGN flag, a UID status or a document id that neither the logs, the payload nor a tool result shows;
+ - explains the rejection with a technical failure (cache, database, MDA, Solr, Exception Handler or Kafka), which this service retries and dead-letters instead of rejecting;
+ - tells a first-time from a subsequent DOB update by the name of RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE or RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE rather than by the resident's completed DOB updates;
+-- reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id.
++- reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id;
++- reads a demo_ tool's result as being about the head of family: those tools look up the resident the packet belongs to;
++- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now.
+diff --git a/src/service_packs/enu-demographic/service.json b/src/service_packs/enu-demographic/service.json
+index e07b50e..0e12c3e 100644
+--- a/src/service_packs/enu-demographic/service.json
++++ b/src/service_packs/enu-demographic/service.json
+@@ -31,7 +31,12 @@
+     "decision_vocabulary": "Demographic Validations? (Passed|Failed)|same as (the )?master data|Same Dob day|UidMasterData data not found|Document provided is not (valid|active)|Address-PinCode Mapping|(RESIDENT|HOF|NRI|PKT)_[A-Z0-9_]*(INVALID|LIMIT_EXCEED|NOT_FOUND|MISMATCH|SAME_AS_MASTER_DATA|NOT_VALID_FOR|SAME_AS_RESIDENT_UID|AGE_GROUP_CHANGE|ABSENT_FOR|NOT_AVAILABLE|UPDATE_REQUIRED|FRAUD_ENROLMENT)|EXT_PKT_[A-Z_]+_(MISSING|EMPTY)"
+   },
+   "tools": {
+-    "investigator": ["get_request_tracker_status"]
++    "investigator": [
++      "get_request_tracker_status",
++      "demo_get_uid_status",
++      "demo_get_update_history",
++      "demo_get_mbu_status"
++    ]
+   },
+   "dlt": {
+     "consumer_groups": ["enu-demographic-cg"],
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/investigator.md b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+index 68277c8..ecfada6 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/investigator.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+@@ -184,6 +184,7 @@ Pass your detailed technical findings and DB rule analysis to the ReviewerAgent.
+ - The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. It does not give the update bitmap, the DGN flag, the field values, the master record or the documents. Do not state any of those as facts about this packet unless the logs or a tool result show them.
+ - The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
+ 
+ ### Packet-specific facts to look for
+ For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
+@@ -191,7 +192,7 @@ For this service, the packet-specific facts in the logs and tool results are, fo
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+ - An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+-- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name.
++- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name. With demo_get_update_history, count them from its packets as they stood at the failure (completed by then, with the DOB updated and not rejected), not from completed_updates, which counts up to now.
+ - The address checks beyond the mandatory fields, and the head-of-family gender check, are off in the shipped configuration: if one of their codes appears, the deployed configuration runs them.
+ - The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so a log showing only the number may not name it. Explain such a code from the logs.
+ - The Name Match LLM strips the characters in `exclude.spl.chars.name` (deployed as `[()']`) from the resident's historical enrolment names before comparing them with the candidate name. A candidate name and a historical name that differ only by `(`, `)` or `'` can therefore be classed as matching (MINOR); do not treat that difference alone as evidence the names did not match.
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+index 286a737..ae01455 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+@@ -144,7 +144,9 @@ Also reject an investigation that:
+ - states a field value, an update-bitmap bit, the DGN flag, a UID status or a document id that neither the logs, the payload nor a tool result shows;
+ - explains the rejection with a technical failure (cache, database, MDA, Solr, Exception Handler or Kafka), which this service retries and dead-letters instead of rejecting;
+ - tells a first-time from a subsequent DOB update by the name of RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE or RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE rather than by the resident's completed DOB updates;
+-- reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id.
++- reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id;
++- reads a demo_ tool's result as being about the head of family: those tools look up the resident the packet belongs to;
++- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now.
+ 
+ ### SERVICE POLICY -- ENU Demographic (DEMOGRAPHIC stage, DEMOVAL) [enu-demographic]
+ # Agent Policy Context & Success Criteria
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index 56e5eab..e2b593a 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -35,6 +35,12 @@ TECHNICAL_CODES = ("REDIS_CACHE_MISS_EXCEPTION", "REDIS_CACHE_RESPONSE_EXCEPTION
+                    "SOLR_WRAPPER_FEIGN_REQUEST_FAILURE", "BHASHINI_FEIGN_RESPONSE_FAILURE",
+                    "UNHANDLED_EXCEPTION")
+ 
++#: The service's own tools, which ask resident-info-search-api about the
++#: resident. samadhaan-db-mcp serves them and this repository does not have
++#: them: since the split, tools are added there only (DB_TOOLS_SPLIT_PLAN.md D6).
++OWN_TOOLS = frozenset({"demo_get_uid_status", "demo_get_update_history",
++                       "demo_get_mbu_status"})
++
+ 
+ @pytest.fixture(autouse=True)
+ def _fresh_caches():
+@@ -74,7 +80,10 @@ def test_the_pack_is_registered_and_the_registry_still_validates():
+     assert DEMO in registry.services()
+     assert BIO in registry.services()
+     assert errors == []
+-    assert not [warning for warning in warnings if DEMO in warning]
++    # The one remark: the start-up check knows only this repository's tools.
++    assert [warning for warning in warnings if DEMO in warning] == [
++        f"{DEMO}/service.json: tools lists {sorted(OWN_TOOLS)}, which this repository "
++        f"does not have; its agents get them only if another MCP server serves them."]
+ 
+ 
+ def test_the_pack_describes_the_service():
+@@ -94,9 +103,12 @@ def test_the_pack_describes_the_service():
+                                 "synthesis.md", "dlt.md"}
+ 
+ 
+-def test_the_pack_lists_the_tool_for_every_service_and_none_of_its_own():
+-    assert sr.tool_scope(DEMO) == (frozenset({"get_request_tracker_status"}), frozenset())
+-    assert sr.role_tools(DEMO, "investigator") == {"get_request_tracker_status"}
++def test_the_investigator_is_given_the_tool_for_every_service_and_its_own():
++    listed = frozenset({"get_request_tracker_status", *OWN_TOOLS})
++
++    assert sr.tool_scope(DEMO) == (listed, frozenset())
++    assert sr.role_tools(DEMO, "investigator") == listed
++    assert {sr.load().tool_owner(tool) for tool in OWN_TOOLS} == {DEMO}
+ 
+ 
+ # ======================================================================
+diff --git a/tests/test_service_tools.py b/tests/test_service_tools.py
+index c2506cf..7916f91 100644
+--- a/tests/test_service_tools.py
++++ b/tests/test_service_tools.py
+@@ -303,11 +303,24 @@ def test_the_default_pack_listing_one_services_tool_fails_start_up(estate):
+ # The shipped packs and the shipped tools
+ # ======================================================================
+ 
+-def test_the_shipped_packs_list_every_shipped_tool_and_no_other():
++#: The tools the shipped packs list that this repository does not have, by
++#: pack, sorted: samadhaan-db-mcp serves them. Since the split, tools are added
++#: there only (DB_TOOLS_SPLIT_PLAN.md D6), and the start-up check knows only
++#: this repository's tools, so it remarks on these until Phase 3 drops it.
++SERVED_ELSEWHERE = {
++    "enu-demographic": ["demo_get_mbu_status", "demo_get_uid_status",
++                        "demo_get_update_history"],
++}
++
++
++def test_the_shipped_packs_list_every_shipped_tool_and_no_unexpected_other():
+     errors, warnings = sr.validate()
+     assert errors == []
+-    assert not [warning for warning in warnings if "tools lists" in warning
+-                or "tool(s)" in warning]
++    assert [warning for warning in warnings if "tools lists" in warning
++            or "tool(s)" in warning] == [
++        f"{name}/service.json: tools lists {tools}, which this repository does not "
++        f"have; its agents get them only if another MCP server serves them."
++        for name, tools in sorted(SERVED_ELSEWHERE.items())]
+ 
+ 
+ def test_only_the_investigator_is_given_the_shipped_tools():
