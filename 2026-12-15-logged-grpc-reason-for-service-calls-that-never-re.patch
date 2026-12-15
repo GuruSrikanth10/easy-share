@@ -1,0 +1,190 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 22d4eda..104b0dd 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -174,7 +174,12 @@ channel, one breaker (open after 3 failures, for 60 s).
+   data, and a refused call do not count against the breaker.
+ - **Quiet.** Neither the request nor the server's text is logged. A failure
+   is logged with its method, status code, service error code and the
+-  `x-request-id` sent with the call, which RISA logs too. gRPC's own core
++  `x-request-id` sent with the call, which RISA logs too. A failure without
++  an error code of the service's (RISA marks every error its handlers
++  return) never reached the service: it is logged with gRPC's own text as
++  `reason`, redacted and cut at 300 characters, which says why -- a name
++  that does not resolve, a refused connection, a port that is not gRPC.
++  A service that marks no errors with a code has no `reason`. gRPC's own core
+   logs only errors (`GRPC_VERBOSITY=ERROR`, set by `env.py` unless the
+   environment sets it), not a plain-text line whenever a server goes away.
+ - **refId first.** RISA is keyed by UID: every method takes a UID and
+diff --git a/README.md b/README.md
+index 4ff258a..13ea781 100644
+--- a/README.md
++++ b/README.md
+@@ -266,6 +266,14 @@ its own.
+ The outcomes are `ok`, `not_found`, `invalid_argument`, `switched_off`,
+ `breaker_open`, `access_denied`, `timed_out`, `too_large` and `failed`.
+ 
++`WARNING: Invalid HTTP request received.` in the pod's log is uvicorn's: a
++client spoke TLS, HTTP/2 or gRPC to this plain HTTP/1.1 port, one line per
++connection. `Unsupported upgrade request.` is a client asking to switch to
++WebSocket or HTTP/2 (`curl --http2`, for one). The server answers each and
++carries on: look for the client, which has the wrong URL or protocol. The
++line after it, "No supported WebSocket library detected", is no fault:
++WebSockets are switched off on purpose, and MCP does not use them.
++
+ ## Deploying
+ 
+ The image is built from `Dockerfile` (same base image, mirrors and SBOM step
+@@ -291,6 +299,25 @@ described in `.env.example`.
+   resident-info-search-api's gRPC port.
+ - **Switch databases and services on one at a time**, watching
+   `db_breaker_state`, `service_breaker_state` and the calls' outcomes.
++- **When resident-info-search-api cannot be reached.** A `demo_` call that
++  fails with `UNAVAILABLE` and no `service_error_code` never reached RISA,
++  and its "A tool service call failed" log line's `reason`, gRPC's own text,
++  says why:
++  - `errors resolving <host>`: the name does not resolve from this pod. For
++    a Service in another namespace, name it
++    `<service>.<namespace>.svc.cluster.local:<port>`.
++  - `Connection refused`: nothing listens there. Either the port is wrong
++    (`AGENT_SVC_RISA_TARGET` takes RISA's gRPC port, its `GrpcServerPort`,
++    through its Service), or RISA has no ready pod behind the Service.
++  - `Failed parsing HTTP/2`: the port speaks HTTP/1.1 -- RISA's metrics and
++    health port (`MetricsPort`), not its gRPC port.
++  - an address ending `:443` though none was meant: the target has no port,
++    and gRPC assumed 443.
++
++  A call that waits out `AGENT_SVC_RISA_TIMEOUT_SECONDS` instead
++  (`timed_out`) is being dropped on the way, most often by a NetworkPolicy
++  or a firewall. After three failed calls the breaker stays open for 60 s,
++  and calls fail fast (`breaker_open`) until it closes.
+ 
+ ## Developing
+ 
+diff --git a/src/samadhaan_db_mcp/grpc_services.py b/src/samadhaan_db_mcp/grpc_services.py
+index 91e8b3a..d0b8ea4 100644
+--- a/src/samadhaan_db_mcp/grpc_services.py
++++ b/src/samadhaan_db_mcp/grpc_services.py
+@@ -29,8 +29,13 @@ these guarantees:
+ - Quiet about values. Neither the request nor the server's own text is
+   logged; a failure is logged with its method, status code, the service's
+   error code, and the request id sent with the call (`x-request-id`, which
+-  the ENU services log too). The only server text a tool's answer carries
+-  is a data error's message, redacted and cut short.
++  the ENU services log too). A failure of a service that marks its errors
++  with a code of its own, but carrying none, never came from the service's
++  handlers: it is gRPC's own (a name that does not resolve, a refused
++  connection, a port that is not gRPC) or from something in between, and
++  is logged with gRPC's text as its `reason`, redacted and cut, since that
++  text says which. The only server text a tool's answer carries is a data
++  error's message, redacted and cut short.
+ - Accounted. Each call notes its service in the call's record, which the
+   audit line names under `services`, and counts in
+   service_calls_total{service, method, outcome}.
+@@ -98,6 +103,10 @@ TIMED_OUT = "timed_out"
+ #: The longest part of a server's message a tool's answer carries.
+ MAX_DETAILS_CHARS = 120
+ 
++#: The longest part of gRPC's own text a failure's log line carries: enough
++#: for "failed to connect to all addresses; last error: ..." and the like.
++MAX_REASON_CHARS = 300
++
+ #: Status codes of a call the service refused: a configuration fault, not an outage.
+ _REFUSED = frozenset({grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED})
+ 
+@@ -380,7 +389,7 @@ class GrpcService:
+             logger.error("A tool service call failed", service=self.key,
+                          method=failure.method, code=failure.code.name,
+                          service_error_code=failure.service_code,
+-                         request_id=failure.request_id)
++                         request_id=failure.request_id, reason=self._reason(failure))
+             return None, self._failure_line(failure, outcome)
+         except Exception as e:
+             note_outcome(FAILED)
+@@ -390,6 +399,17 @@ class GrpcService:
+             return None, (f"The {self.label} call failed ({type(e).__name__}), so nothing "
+                           f"was read. This is an evidence gap, not a finding.")
+ 
++    def _reason(self, failure: CallFailed) -> Optional[str]:
++        """gRPC's own text for a failure that never reached the service's
++        handlers, which says why it failed; None for any other. A service
++        that marks its errors with a code of its own (`error_code_key`)
++        marks every one its handlers return, so a failure without one came
++        from gRPC or from something in between. A service that marks none
++        has its text never logged. Redacted and cut all the same."""
++        if not self.error_code_key or failure.service_code is not None:
++            return None
++        return redact_text(" ".join(failure.details.split())).text[:MAX_REASON_CHARS] or None
++
+     def _failure_line(self, failure: CallFailed, outcome: str) -> str:
+         code = failure.code.name
+         if outcome == ACCESS_DENIED:
+diff --git a/tests/test_grpc_services.py b/tests/test_grpc_services.py
+index 632403f..bcf3a1f 100644
+--- a/tests/test_grpc_services.py
++++ b/tests/test_grpc_services.py
+@@ -9,6 +9,7 @@ The service under test is the `risa` key, against resident-info-search-api
+ faked in this process on a real gRPC channel (fake_risa.py).
+ """
+ import json
++import socket
+ import uuid
+ from pathlib import Path
+ 
+@@ -161,6 +162,56 @@ def test_a_data_error_says_what_the_service_said_redacted_and_short(fake_risa):
+     assert len(said) == grpc_services.MAX_DETAILS_CHARS
+ 
+ 
++class _Logged:
++    """Stands in for the layer's logger: the lines it was given."""
++
++    def __init__(self):
++        self.lines = []
++
++    def error(self, event, **fields):
++        self.lines.append((event, fields))
++
++
++def _closed_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++def test_a_call_that_never_reached_the_service_is_logged_with_grpcs_reason(fake_risa,
++                                                                           monkeypatch):
++    """No error code of RISA's: the call never reached its handlers, and
++    gRPC's own text says why -- here, nothing listens on the port -- so the
++    log line carries it. The tool's answer is the evidence-gap line still."""
++    logged = _Logged()
++    monkeypatch.setattr(grpc_services, "logger", logged)
++    monkeypatch.setenv(RISA.setting("TARGET"), f"127.0.0.1:{_closed_port()}")
++    RISA.reset_channel()
++
++    result, _ = _lookup()
++
++    assert result == ("The resident-info-search-api call failed (UNAVAILABLE), so nothing was "
++                      "read. This is an evidence gap, not a finding.")
++    [(event, fields)] = logged.lines
++    assert (event, fields["code"], fields["service_error_code"]) == \
++        ("A tool service call failed", "UNAVAILABLE", None)
++    assert "Connection refused" in fields["reason"]
++    assert len(fields["reason"]) <= grpc_services.MAX_REASON_CHARS
++
++
++def test_what_the_service_itself_said_is_never_logged(fake_risa, monkeypatch):
++    """An error RISA returns carries its code, and its text may name the
++    resident: it stays out of the log."""
++    logged = _Logged()
++    monkeypatch.setattr(grpc_services, "logger", logged)
++    fake_risa.fail(METHOD, grpc.StatusCode.INTERNAL, f"Invalid DOB for {UID}", "RISA-BPR-003")
++
++    _lookup()
++
++    [(_, fields)] = logged.lines
++    assert (fields["service_error_code"], fields["reason"]) == ("RISA-BPR-003", None)
++
++
+ def test_the_channel_never_goes_through_a_proxy(fake_risa, monkeypatch):
+     """Inside the cluster, whatever the environment says: without the
+     channel option gRPC would send even this loopback call to the proxy."""
