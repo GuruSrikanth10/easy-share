@@ -1,0 +1,912 @@
+diff --git a/.env.example b/.env.example
+index cf57ada..03c7ab8 100644
+--- a/.env.example
++++ b/.env.example
+@@ -129,7 +129,8 @@ AGENT_DB_RULES_PASSWORD=
+ 
+ # --- risa: resident-info-search-api, the read API over the UID database
+ # Tools: demo_get_uid_status, demo_get_update_history, demo_get_mbu_status.
+-# They resolve each refId on index_master first, so it must be on as well.
++# They read each refId's UID from request_tracker first, so the process DB
++# (PROCESS_DB_ENABLED) must be on as well.
+ # TARGET is host:port of the API's gRPC port (its GrpcServerPort).
+ AGENT_SVC_RISA_ENABLED=false
+ AGENT_SVC_RISA_TARGET=
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index e37afec..fa0333b 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -53,9 +53,9 @@ MySQL                                      gRPC service (resident-info-search-ap
+ | `config.py` | the server's settings, and the names clients depend on (`SERVER_NAME`, paths, `META_*`) |
+ | `env.py`, `logging_config.py` | `.env` loading and number settings; structlog |
+ | `tools/common/` | `request_tracker.py`, `rules.py` |
+-| `tools/_refid_index.py` | index_master and the read of one refId's entry, for every toolset that resolves a refId to its UID |
++| `tools/_refid_index.py` | index_master and the read of one refId's entry, for enu-biometric's toolsets that resolve a refId to its UID |
+ | `tools/enu_biometric/` | enu-biometric's tools; modules starting with `_` are helpers that declare a database key and its toolset |
+-| `tools/enu_demographic/` | enu-demographic's tools, which call resident-info-search-api; `_risa.py` declares the service key and the toolset |
++| `tools/enu_demographic/` | enu-demographic's tools, which call resident-info-search-api; `_risa.py` declares the service key and the toolset, and reads a refId's UID from request_tracker |
+ 
+ ## 3. The contract
+ 
+@@ -177,12 +177,17 @@ channel, one breaker (open after 3 failures, for 60 s).
+   `x-request-id` sent with the call, which RISA logs too. gRPC's own core
+   logs only errors (`GRPC_VERBOSITY=ERROR`, set by `env.py` unless the
+   environment sets it), not a plain-text line whenever a server goes away.
+-- **refId first.** RISA is keyed by UID. Every `demo_` tool resolves its
+-  refId on index_master (`tools/_refid_index.py`, shared with the `bio_` UID
+-  tools) and sends the UID only in the request to RISA. GetResidentInfo is
+-  asked, by field mask, for nothing personal; of what GetOTRecord and
+-  biometricUpdateStatus return, the UID, staff codes and numbers are
+-  dropped.
++- **refId first.** RISA is keyed by UID: every method takes a UID and
++  nothing else (no refId, EID or VID). Every `demo_` tool reads its refId's
++  UID from request_tracker, in the process DB (the `process` key, the
++  database `get_request_tracker_status` reads), and sends the UID only in the
++  request to RISA. Not from index_master, where the `bio_` UID tools look: a
++  demographic update's refId need not be in the index, since
++  enu-demographic takes the UID from the packet itself. GetResidentInfo is
++  asked, by field mask, for nothing personal; GetOTRecord takes a field mask
++  too, but RISA ignores it and sends every field it maps. Of what
++  GetOTRecord and biometricUpdateStatus return, the UID, staff codes and
++  numbers are dropped.
+ 
+ ## 7. Redaction
+ 
+diff --git a/PLAN.md b/PLAN.md
+index 0cbacf6..3fc839b 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -150,9 +150,13 @@ Started 2026-12-14, for packet-CRM's enu-demographic pack (`tool_prefix`
+ - The tools call resident-info-search-api (RISA), the gRPC read API over the
+   UID database, instead of reading its tables. Tables RISA does not read
+   get a tool of their own later.
+-- They take a refId, as every UID tool does, and resolve it on index_master
+-  first: the agent sees UIDs only redacted. index_master's read moved to
+-  `tools/_refid_index.py`, which the `bio_` UID tools use too.
++- They take a refId, as every UID tool does, and read its UID from
++  request_tracker (process DB) first: the agent sees UIDs only redacted.
++  They first resolved it on index_master, as the `bio_` UID tools do; on
++  stage (2026-12-15) index_master held no row for the two refIds tried,
++  which request_tracker did hold, and enu-demographic itself takes the UID
++  from the packet (packetMetaData.uid), reading index_master only by EID
++  for a head of family. So they read request_tracker since 2026-12-15.
+ - They ask RISA for no personal field (GetResidentInfo's field mask) and
+   return none of what comes back.
+ - RISA's .proto is vendored from its commit 593d956, without its Go-only
+@@ -186,8 +190,10 @@ Started 2026-12-14, for packet-CRM's enu-demographic pack (`tool_prefix`
+   trailer, the NOT_FOUND messages `demo_get_mbu_status` reads, and the
+   dates (RISA sends a master date as RFC 3339 text and an origin-tracker
+   date as a Timestamp; the tools give the time as sent, its zone dropped).
+-- That index_master holds the UID for a demographic update's own refId, as
+-  it does for enu-biometric's update applicants.
++- That request_tracker's `uid` is filled for a demographic update's row
++  (on stage it held rows for both refIds tried; whether their `uid` was
++  filled was not checked -- `get_request_tracker_status` says so as
++  `uid_assigned`).
+ - The four statuses enu-demographic's check accepts that RISA's proto does
+   not name (`..._DEACTIVATED_DUE_TO_SUSPECTED_DECEASED`, the two
+   `..._DEACTIVATED_FOR_SUSPECTED_FRAUD_IN_AGE_GROUP_CHANGE_...`,
+@@ -208,6 +214,14 @@ Started 2026-12-14, for packet-CRM's enu-demographic pack (`tool_prefix`
+   and knows neither `dob` nor `is_resident_foreigner` by those names: a
+   mask of them alone reads nothing. The tool always asks for `uid_status`
+   too, which reads the master record.
++- GetOTRecord takes a field mask but ignores it ("Skipped field masking"),
++  so every caller is sent the operator, supervisor and registrar codes,
++  application and AWB numbers and client ids of every row; the tool drops
++  them, but they cross the wire.
++- Only biometricUpdateStatus checks that the UID is one (ValidateUID:
++  twelve digits, the first 2 to 9); the other three methods check only that
++  it is not empty, and read by whatever they are sent. The tools never send
++  anything else.
+ 
+ **What is left.**
+ 
+diff --git a/README.md b/README.md
+index fd57484..1244f47 100644
+--- a/README.md
++++ b/README.md
+@@ -48,7 +48,7 @@ is off its tools are not listed at all.
+ | `bio_get_uid_status`, `bio_get_enrolment_history` | `uid_v2_db` | `uid_v2` (`AGENT_DB_UID_V2_*`), and `index_master` |
+ | `bio_get_reject_master_entry` | `reject_master_db` | `reject_master` (`AGENT_DB_REJECT_MASTER_*`) |
+ | `get_rules_by_reason_code` | `rules` | `rules` (`AGENT_DB_RULES_*`) |
+-| `demo_get_uid_status`, `demo_get_update_history`, `demo_get_mbu_status` | `resident_info_search_api` | service `risa` (`AGENT_SVC_RISA_*`), and `index_master` |
++| `demo_get_uid_status`, `demo_get_update_history`, `demo_get_mbu_status` | `resident_info_search_api` | service `risa` (`AGENT_SVC_RISA_*`), and `process` |
+ 
+ `bio_` tools read enu-biometric's own data and carry its prefix; `demo_`
+ tools read the resident's master data as enu-demographic checks a packet
+@@ -57,8 +57,11 @@ service. Every tool takes a refId (or a SID, or a reason code), never a UID,
+ and never returns a UID, a name, a mobile number or an address.
+ 
+ The `demo_` tools call resident-info-search-api (RISA), the gRPC read API
+-over the UID database, instead of reading its tables. Each resolves its
+-refId on index_master first, as the `bio_` UID tools do, and asks RISA for:
++over the UID database, instead of reading its tables. Each reads its
++refId's UID from `request_tracker` (in the process DB) first -- not from
++index_master, where the `bio_` UID tools look, since a demographic update's
++refId need not be in the index (enu-demographic takes the UID from the
++packet itself) -- and then asks RISA for:
+ 
+ - `demo_get_uid_status` (GetResidentInfo): whether the UID has a master
+   record (UID_MASTER_DATA_NOT_FOUND), its status and what enu-demographic's
+diff --git a/src/samadhaan_db_mcp/tools/_refid_index.py b/src/samadhaan_db_mcp/tools/_refid_index.py
+index 6ea2767..8cd8a06 100644
+--- a/src/samadhaan_db_mcp/tools/_refid_index.py
++++ b/src/samadhaan_db_mcp/tools/_refid_index.py
+@@ -1,13 +1,14 @@
+ """
+ index_master, the refId index the ENU services share, and the read of one
+-refId's entry, for every toolset that needs a packet's UID.
++refId's entry, for the toolsets that find a packet's UID there.
+ 
+ A helper, not a tool module -- the leading underscore keeps discovery from
+-scanning it. A tool that reads anything keyed by UID takes a refId and
+-resolves it here first, as the services do: enu-biometric's toolsets
++scanning it. enu-biometric's tools that read anything keyed by UID take a
++refId and resolve it here first, as that service does
+ (`enu_biometric/_index_master_db.py`, which also serves bio_get_refid_index,
+-and `enu_biometric/_uid_v2_db.py`) and enu-demographic's
+-(`enu_demographic/_risa.py`). It is one key of the shared read-only layer
++and `enu_biometric/_uid_v2_db.py`). enu-demographic's do not: a demographic
++update's refId need not be in the index, so `enu_demographic/_risa.py` reads
++the UID from request_tracker instead. It is one key of the shared read-only layer
+ (`samadhaan_db_mcp/database.py`), `index_master`, with its own settings
+ (AGENT_DB_INDEX_MASTER_*), its own engine and its own circuit breaker
+ (agent_db_index_master_breaker), whichever toolset reads it.
+diff --git a/src/samadhaan_db_mcp/tools/enu_biometric/_index_master_db.py b/src/samadhaan_db_mcp/tools/enu_biometric/_index_master_db.py
+index 2762f3e..dadb8ce 100644
+--- a/src/samadhaan_db_mcp/tools/enu_biometric/_index_master_db.py
++++ b/src/samadhaan_db_mcp/tools/enu_biometric/_index_master_db.py
+@@ -7,8 +7,7 @@ refIds through it: enu-biometric finds a packet's UID here before it reads any
+ UID data, and so do those tools. The database itself, the `index_master` key
+ of the shared read-only layer with its own settings (AGENT_DB_INDEX_MASTER_*),
+ engine and circuit breaker, and the read of one refId's row are in
+-`tools/_refid_index.py`, which enu-demographic's tools resolve refIds through
+-too; this module re-exports them.
++`tools/_refid_index.py`; this module re-exports them.
+ 
+ Other ENU services read the same index, but the tool applies enu-biometric's
+ rules to it (MULTI_SERVICE_PLAN.md D9: a common database does not make a
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py b/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py
+index f925883..1ed5198 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py
+@@ -13,8 +13,8 @@ database, instead of reading its tables:
+ 
+ - `_risa.py`: the `resident_info_search_api` toolset, the `risa` key of the
+   service layer it calls (`samadhaan_db_mcp/grpc_services.py`), and the
+-  refId-to-UID resolution every tool starts with (index_master,
+-  `tools/_refid_index.py`).
++  refId-to-UID resolution every tool starts with (request_tracker, in the
++  process DB).
+ - `uid_master.py`: GetResidentInfo -- whether the UID has a master record,
+   its status and what enu-demographic's status check lets through, the DOB
+   type and the biometrics flag.
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/_risa.py b/src/samadhaan_db_mcp/tools/enu_demographic/_risa.py
+index 9061ac1..7f506de 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/_risa.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/_risa.py
+@@ -13,17 +13,20 @@ the service layer (`samadhaan_db_mcp/grpc_services.py`): its own settings
+ `samadhaan_db_mcp/protos/risa/`.
+ 
+ RISA is keyed by UID, and the tools take a refId, never a UID: the agent sees
+-UIDs only redacted, and a tool must not hand one out. `run_by_refid` resolves
+-the refId on index_master (`tools/_refid_index.py`) first, as the bio_ UID
+-tools do. The UID goes no further than the request to RISA. No response
+-field that carries a UID is returned, nor any of the resident's personal
+-details: the tools ask for none they can avoid, and return none of what
+-comes back.
++UIDs only redacted, and a tool must not hand one out. `run_by_refid` reads
++the refId's UID from request_tracker first: the row RSMS keeps for every
++packet, in the process DB (uidprocessv2_2), whose `uid` column holds the
++packet's UID once it has one. Not from index_master, where the bio_ UID
++tools look: a demographic update's refId need not be in the index, since
++enu-demographic takes the UID from the packet itself (packetMetaData.uid).
++The UID goes no further than the request to RISA. No response field that
++carries a UID is returned, nor any of the resident's personal details: the
++tools ask for none they can avoid, and return none of what comes back.
+ 
+ The tools apply enu-demographic's rules to what RISA returns, hence the
+ prefix `demo_` (MULTI_SERVICE_PLAN.md D8). Served only while both RISA and
+-index_master are on (AGENT_SVC_RISA_ENABLED and
+-AGENT_DB_INDEX_MASTER_ENABLED), since every lookup starts at the index.
++the process DB are on (AGENT_SVC_RISA_ENABLED and PROCESS_DB_ENABLED), since
++every lookup starts at request_tracker.
+ """
+ import re
+ from datetime import datetime
+@@ -34,15 +37,21 @@ from google.protobuf import field_mask_pb2
+ from samadhaan_db_mcp import grpc_services
+ from samadhaan_db_mcp.database import (  # noqa: F401 -- re-exported for the tool modules
+     SWITCHED_OFF,
++    declare,
+     note_outcome,
+     redact,
++    refid_arg,
+ )
+ from samadhaan_db_mcp.grpc_services import NotFound  # noqa: F401 -- re-exported
+ from samadhaan_db_mcp.protos.risa import resident_info_message_enums_pb2 as enums  # noqa: F401
+ from samadhaan_db_mcp.protos.risa import resident_info_service_pb2 as messages
+ from samadhaan_db_mcp.registry import Toolset
+-from samadhaan_db_mcp.tools import _refid_index
+-from samadhaan_db_mcp.tools._refid_index import INDEX_MASTER, read_entry, uid_assigned
++
++#: The database request_tracker is in: the same `process` key, with the same
++#: settings, as enu_biometric/_process_db.py and tools/common/request_tracker.py.
++#: Its settings are PROCESS_DB_*.
++PROCESS = declare("process", label="process DB", default_port=6446,
++                  default_name="uidprocessv2_2")
+ 
+ #: The service these tools call. Its settings are AGENT_SVC_RISA_*.
+ RISA = grpc_services.declare(
+@@ -77,8 +86,8 @@ GUIDANCE = """\
+ These tools ask resident-info-search-api (RISA), read-only, about the
+ resident behind a packet: the UID master record and the enrolment history
+ that enu-demographic validates an update or a reactivation against. Each
+-takes the packet's refId (packetMetaData.refId), finds its UID in
+-index_master first, and never returns the UID or the resident's personal
++takes the packet's refId (packetMetaData.refId), reads its UID from
++request_tracker first, and never returns the UID or the resident's personal
+ details (name, date of birth, gender, address, contact details, photo).
+ Pick the tool by the question:
+ 
+@@ -92,14 +101,15 @@ Pick the tool by the question:
+ - Is a mandatory biometric update due for the resident now:
+   demo_get_mbu_status.
+ 
+-A new enrolment has no UID yet, so these tools find nothing for one. RISA
+-reads the live records: a status changed, or a packet completed, after the
+-failure shows its new value now, so compare the dates with the failure."""
++A new enrolment has no UID until one is generated, so before then these
++tools find nothing for one. RISA reads the live records: a status changed,
++or a packet completed, after the failure shows its new value now, so compare
++the dates with the failure."""
+ 
+ 
+ def is_enabled() -> bool:
+-    # Every lookup resolves its refId on index_master first.
+-    return RISA.is_enabled() and _refid_index.is_enabled()
++    # Every lookup reads its refId's UID from request_tracker first.
++    return RISA.is_enabled() and PROCESS.is_enabled()
+ 
+ 
+ RESIDENT_INFO_SEARCH_API = Toolset(
+@@ -115,33 +125,44 @@ def run_by_refid(refid, build: Callable[..., dict], *, list_key=None,
+                  keep_from_end: bool = False) -> str:
+     """Run a lookup of the resident a refId belongs to; see `GrpcService.run_lookup`.
+ 
+-    The refId is resolved on index_master first, then `build(refid, row)`
+-    runs with the index row (None when the index has none for the refId). A
++    The refId's request_tracker row is read first, then `build(refid, row)`
++    runs with it (None when request_tracker has none for the refId). A
+     failure of either is reported as that one's.
+     """
+     if not RISA.is_enabled():
+         note_outcome(SWITCHED_OFF)
+         return RISA.disabled_message
+-    resolved, failure = INDEX_MASTER.attempt(lambda: read_entry(refid))
++    resolved, failure = PROCESS.attempt(lambda: read_uid(refid))
+     if failure is not None:
+         return failure
+     return RISA.run_lookup(lambda: build(*resolved), list_key=list_key,
+                            keep_from_end=keep_from_end)
+ 
+ 
++def read_uid(refid) -> tuple:
++    """(the refId as looked up, its request_tracker row or None).
++
++    The row holds the UID alone, for the request to RISA; no tool returns
++    it. refid is unique in request_tracker, so this reads one row by its key.
++    """
++    refid = refid_arg(refid)
++    rows = PROCESS.query("SELECT uid FROM request_tracker WHERE refid = :refid LIMIT 1",
++                         {"refid": refid})
++    return refid, (rows[0] if rows else None)
++
++
+ def start(refid: str, row) -> tuple:
+-    """(the result so far, which is what the index says; the UID to ask RISA
+-    about, or None when there is none it can look up)."""
+-    result: dict = {"refid": refid, "in_index": row is not None}
++    """(the result so far, which is what request_tracker says; the UID to ask
++    RISA about, or None when there is none it can look up)."""
++    result: dict = {"refid": refid, "in_request_tracker": row is not None}
+     if row is None:
+         return result, None
+-    result["eid"] = row.get("eid")
+-    result["uid_assigned"] = uid_assigned(row)
+-    if not result["uid_assigned"]:
++    uid = str(row.get("uid") or "").strip()
++    result["uid_assigned"] = bool(uid)
++    if not uid:
+         return result, None
+-    uid = str(row.get("uid")).strip()
+     if not _UID.fullmatch(uid):
+-        # The API refuses it, and its shard cannot be worked out.
++        # Not a UID RISA can look up: it would refuse it, or read by it.
+         result["uid_invalid"] = True
+         return result, None
+     return result, uid
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/mbu_status.py b/src/samadhaan_db_mcp/tools/enu_demographic/mbu_status.py
+index f8d67c5..2ad3136 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/mbu_status.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/mbu_status.py
+@@ -30,11 +30,11 @@ RECORDS = ("master", "origin_tracker")
+ def demo_get_mbu_status(refid: str) -> str:
+     """Whether a mandatory biometric update (MBU) is due for the resident now, as resident-info-search-api works it out from the master record's date of birth and the enrolment history (biometricUpdateStatus).
+ 
+-    Takes the packet's refId and finds its UID in index_master first;
+-    neither the UID nor the date of birth is returned (in_index,
+-    uid_assigned and uid_invalid say what the index held). found false with
+-    a UID assigned: the API found no master record (not_found_in "master")
+-    or no origin-tracker row ("origin_tracker") for the UID.
++    Takes the packet's refId and reads its UID from request_tracker first;
++    neither the UID nor the date of birth is returned (in_request_tracker,
++    uid_assigned and uid_invalid say what request_tracker held). found false
++    with a UID assigned: the API found no master record (not_found_in
++    "master") or no origin-tracker row ("origin_tracker") for the UID.
+ 
+     The answer is as of today, not as of the packet, by the API's
+     configuration (its ages, codes and ranges below are as shipped). A
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/uid_master.py b/src/samadhaan_db_mcp/tools/enu_demographic/uid_master.py
+index 2d8962c..cc79e5c 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/uid_master.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/uid_master.py
+@@ -62,13 +62,13 @@ UNSURE = frozenset({"AADHAAR_EXPIRED_FOR_RESIDENT_FOREIGNER"})
+ def demo_get_uid_status(refid: str) -> str:
+     """The resident's UID master record as enu-demographic checks an update or a reactivation against it: whether there is one, the UID status and what it lets through, the DOB type and the biometrics flag (resident-info-search-api GetResidentInfo).
+ 
+-    Takes the packet's refId and finds its UID in index_master first; the
+-    UID is never returned (in_index, uid_assigned and uid_invalid say what
+-    the index held; uid_invalid: a UID the API cannot look up). found false
+-    with a UID assigned: the UID has no master record, which enu-demographic
+-    reports as UID_MASTER_DATA_NOT_FOUND for an update or a reactivation,
+-    before it checks any field. A new enrolment has no UID yet, and none of
+-    these checks.
++    Takes the packet's refId and reads its UID from request_tracker first;
++    the UID is never returned (in_request_tracker, uid_assigned and
++    uid_invalid say what request_tracker held; uid_invalid: a UID the API
++    cannot look up). found false with a UID assigned: the UID has no master
++    record, which enu-demographic reports as UID_MASTER_DATA_NOT_FOUND for
++    an update or a reactivation, before it checks any field. A new
++    enrolment has none of these checks.
+ 
+     uid_status_key is the status code and uid_status its name (null for a
+     code the API does not name). status_check_allows is what
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/update_history.py b/src/samadhaan_db_mcp/tools/enu_demographic/update_history.py
+index 8a639a6..ac14eb9 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/update_history.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/update_history.py
+@@ -54,10 +54,10 @@ COUNTED = (
+ def demo_get_update_history(refid: str) -> str:
+     """The resident's enrolment and update history: every packet of the UID a refId belongs to, the fields each one changed, and the completed updates of each field that the update limits count (resident-info-search-api GetOTRecord and GetUpdateCounts).
+ 
+-    Takes the packet's refId and finds its UID in index_master first; the
+-    UID is never returned (in_index, uid_assigned and uid_invalid say what
+-    the index held). found false with a UID assigned: the UID has no
+-    origin-tracker row.
++    Takes the packet's refId and reads its UID from request_tracker first;
++    the UID is never returned (in_request_tracker, uid_assigned and
++    uid_invalid say what request_tracker held). found false with a UID
++    assigned: the UID has no origin-tracker row.
+ 
+     packets: the resident's packets, oldest enr_date first, each with refid,
+     eid, enr_type (Enrolment, DemoUpdate, BioUpdate), enr_status (Completed,
+diff --git a/tests/contract/tools_listing.json b/tests/contract/tools_listing.json
+index 87420c6..d1b02b6 100644
+--- a/tests/contract/tools_listing.json
++++ b/tests/contract/tools_listing.json
+@@ -397,13 +397,13 @@
+   },
+   {
+     "_meta": {
+-      "uidai.crm/guidance": "These tools ask resident-info-search-api (RISA), read-only, about the\nresident behind a packet: the UID master record and the enrolment history\nthat enu-demographic validates an update or a reactivation against. Each\ntakes the packet's refId (packetMetaData.refId), finds its UID in\nindex_master first, and never returns the UID or the resident's personal\ndetails (name, date of birth, gender, address, contact details, photo).\nPick the tool by the question:\n\n- Is there a UID master record (UID_MASTER_DATA_NOT_FOUND); does the UID\n  status let the packet through (RESIDENT_UID_STATUS_INVALID); what are the\n  master DOB's type and the biometrics flag the DOB checks read:\n  demo_get_uid_status.\n- How many updates of the name, the gender or the date of birth the\n  resident already has, and in which packets (the ..._UPDATE_LIMIT_EXCEED\n  codes): demo_get_update_history.\n- Is a mandatory biometric update due for the resident now:\n  demo_get_mbu_status.\n\nA new enrolment has no UID yet, so these tools find nothing for one. RISA\nreads the live records: a status changed, or a packet completed, after the\nfailure shows its new value now, so compare the dates with the failure.",
++      "uidai.crm/guidance": "These tools ask resident-info-search-api (RISA), read-only, about the\nresident behind a packet: the UID master record and the enrolment history\nthat enu-demographic validates an update or a reactivation against. Each\ntakes the packet's refId (packetMetaData.refId), reads its UID from\nrequest_tracker first, and never returns the UID or the resident's personal\ndetails (name, date of birth, gender, address, contact details, photo).\nPick the tool by the question:\n\n- Is there a UID master record (UID_MASTER_DATA_NOT_FOUND); does the UID\n  status let the packet through (RESIDENT_UID_STATUS_INVALID); what are the\n  master DOB's type and the biometrics flag the DOB checks read:\n  demo_get_uid_status.\n- How many updates of the name, the gender or the date of birth the\n  resident already has, and in which packets (the ..._UPDATE_LIMIT_EXCEED\n  codes): demo_get_update_history.\n- Is a mandatory biometric update due for the resident now:\n  demo_get_mbu_status.\n\nA new enrolment has no UID until one is generated, so before then these\ntools find nothing for one. RISA reads the live records: a status changed,\nor a packet completed, after the failure shows its new value now, so compare\nthe dates with the failure.",
+       "uidai.crm/toolset": "resident_info_search_api"
+     },
+     "annotations": {
+       "readOnlyHint": true
+     },
+-    "description": "Whether a mandatory biometric update (MBU) is due for the resident now, as resident-info-search-api works it out from the master record's date of birth and the enrolment history (biometricUpdateStatus).\n\nTakes the packet's refId and finds its UID in index_master first;\nneither the UID nor the date of birth is returned (in_index,\nuid_assigned and uid_invalid say what the index held). found false with\na UID assigned: the API found no master record (not_found_in \"master\")\nor no origin-tracker row (\"origin_tracker\") for the UID.\n\nThe answer is as of today, not as of the packet, by the API's\nconfiguration (its ages, codes and ranges below are as shipped). A\nbiometric capture is a Completed packet of type N or B.\n- mbu_due: Yes (the resident is 5 to 14 with no capture since turning\n  5, or 15 or over, enrolled before 15, with none since turning 15), No,\n  or NA (not applicable: under 5, enrolled at 15 or over, or the UID\n  cancelled -- status 3, 4, 5, 6, 7, 11 or 30 as shipped, the one case in\n  which nothing else is returned).\n- free_update: Yes or No, set only when mbu_due is Yes: whether the\n  update is free at the resident's age (shipped: 5 to 16).\n- mbu: the update pending: \"1\" the first (due from age 5), \"2\" the\n  second (due from age 15), \"0\" none; \"-1\" none, for a resident over 17\n  who enrolled at 15 or over or has a capture since turning 15.\n- bio_capture: Yes when the resident enrolled at 5 or over, or has a\n  capture since turning 5.\nRead it beside enu-demographic's DOB checks that ask for biometrics\n(RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED,\nRESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE) and the MBU suspensions\ndemo_get_uid_status shows. An answer that the API could not process the\nrecord (RISA-BPR-003, \"Invalid DOB\") means the master date of birth is\nmissing or not a date.\n\nrefid: the packet's refId (packetMetaData.refId).",
++    "description": "Whether a mandatory biometric update (MBU) is due for the resident now, as resident-info-search-api works it out from the master record's date of birth and the enrolment history (biometricUpdateStatus).\n\nTakes the packet's refId and reads its UID from request_tracker first;\nneither the UID nor the date of birth is returned (in_request_tracker,\nuid_assigned and uid_invalid say what request_tracker held). found false\nwith a UID assigned: the API found no master record (not_found_in\n\"master\") or no origin-tracker row (\"origin_tracker\") for the UID.\n\nThe answer is as of today, not as of the packet, by the API's\nconfiguration (its ages, codes and ranges below are as shipped). A\nbiometric capture is a Completed packet of type N or B.\n- mbu_due: Yes (the resident is 5 to 14 with no capture since turning\n  5, or 15 or over, enrolled before 15, with none since turning 15), No,\n  or NA (not applicable: under 5, enrolled at 15 or over, or the UID\n  cancelled -- status 3, 4, 5, 6, 7, 11 or 30 as shipped, the one case in\n  which nothing else is returned).\n- free_update: Yes or No, set only when mbu_due is Yes: whether the\n  update is free at the resident's age (shipped: 5 to 16).\n- mbu: the update pending: \"1\" the first (due from age 5), \"2\" the\n  second (due from age 15), \"0\" none; \"-1\" none, for a resident over 17\n  who enrolled at 15 or over or has a capture since turning 15.\n- bio_capture: Yes when the resident enrolled at 5 or over, or has a\n  capture since turning 5.\nRead it beside enu-demographic's DOB checks that ask for biometrics\n(RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED,\nRESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE) and the MBU suspensions\ndemo_get_uid_status shows. An answer that the API could not process the\nrecord (RISA-BPR-003, \"Invalid DOB\") means the master date of birth is\nmissing or not a date.\n\nrefid: the packet's refId (packetMetaData.refId).",
+     "inputSchema": {
+       "properties": {
+         "refid": {
+@@ -421,13 +421,13 @@
+   },
+   {
+     "_meta": {
+-      "uidai.crm/guidance": "These tools ask resident-info-search-api (RISA), read-only, about the\nresident behind a packet: the UID master record and the enrolment history\nthat enu-demographic validates an update or a reactivation against. Each\ntakes the packet's refId (packetMetaData.refId), finds its UID in\nindex_master first, and never returns the UID or the resident's personal\ndetails (name, date of birth, gender, address, contact details, photo).\nPick the tool by the question:\n\n- Is there a UID master record (UID_MASTER_DATA_NOT_FOUND); does the UID\n  status let the packet through (RESIDENT_UID_STATUS_INVALID); what are the\n  master DOB's type and the biometrics flag the DOB checks read:\n  demo_get_uid_status.\n- How many updates of the name, the gender or the date of birth the\n  resident already has, and in which packets (the ..._UPDATE_LIMIT_EXCEED\n  codes): demo_get_update_history.\n- Is a mandatory biometric update due for the resident now:\n  demo_get_mbu_status.\n\nA new enrolment has no UID yet, so these tools find nothing for one. RISA\nreads the live records: a status changed, or a packet completed, after the\nfailure shows its new value now, so compare the dates with the failure.",
++      "uidai.crm/guidance": "These tools ask resident-info-search-api (RISA), read-only, about the\nresident behind a packet: the UID master record and the enrolment history\nthat enu-demographic validates an update or a reactivation against. Each\ntakes the packet's refId (packetMetaData.refId), reads its UID from\nrequest_tracker first, and never returns the UID or the resident's personal\ndetails (name, date of birth, gender, address, contact details, photo).\nPick the tool by the question:\n\n- Is there a UID master record (UID_MASTER_DATA_NOT_FOUND); does the UID\n  status let the packet through (RESIDENT_UID_STATUS_INVALID); what are the\n  master DOB's type and the biometrics flag the DOB checks read:\n  demo_get_uid_status.\n- How many updates of the name, the gender or the date of birth the\n  resident already has, and in which packets (the ..._UPDATE_LIMIT_EXCEED\n  codes): demo_get_update_history.\n- Is a mandatory biometric update due for the resident now:\n  demo_get_mbu_status.\n\nA new enrolment has no UID until one is generated, so before then these\ntools find nothing for one. RISA reads the live records: a status changed,\nor a packet completed, after the failure shows its new value now, so compare\nthe dates with the failure.",
+       "uidai.crm/toolset": "resident_info_search_api"
+     },
+     "annotations": {
+       "readOnlyHint": true
+     },
+-    "description": "The resident's UID master record as enu-demographic checks an update or a reactivation against it: whether there is one, the UID status and what it lets through, the DOB type and the biometrics flag (resident-info-search-api GetResidentInfo).\n\nTakes the packet's refId and finds its UID in index_master first; the\nUID is never returned (in_index, uid_assigned and uid_invalid say what\nthe index held; uid_invalid: a UID the API cannot look up). found false\nwith a UID assigned: the UID has no master record, which enu-demographic\nreports as UID_MASTER_DATA_NOT_FOUND for an update or a reactivation,\nbefore it checks any field. A new enrolment has no UID yet, and none of\nthese checks.\n\nuid_status_key is the status code and uid_status its name (null for a\ncode the API does not name). status_check_allows is what\nenu-demographic's status check lets through with that status; it\nrejects any other packet with RESIDENT_UID_STATUS_INVALID:\n- any_update: AADHAAR_VALID.\n- biometric_update_only: a packet that updates the biometrics\n  (AADHAAR_SUSPENDED_FOR_BIOMETRIC_UPDATE,\n  AADHAAR_SUSPENDED_FOR_CHILD_NOT_UPDATING_BIOMETRICS,\n  AADHAAR_SUSPENDED_FOR_NOT_UPDATING_BIO_AFTER_15,\n  AADHAAR_SUSPENDED_DUE_TO_PENDING_MBU).\n- demographic_update_only: a packet that updates a demographic field\n  (AADHAAR_SUSPENDED_FOR_DEMO_UPDATE).\n- reactivation_only: a reactivation (AADHAAR_SUSPENDED_DUE_TO_OVERSTAYING,\n  AADHAAR_STATUS_DECEASED).\n- nothing: every other status the API names.\n- unknown: a code the API does not name, or\n  AADHAAR_EXPIRED_FOR_RESIDENT_FOREIGNER. The check also lets through\n  statuses the API does not name (deactivated as suspected deceased: any\n  update; deactivated for suspected fraud in an age-group change: a\n  biometric update; suspended due to expiry: a reactivation), so read\n  the logs for these.\n\ndob_type is the master DOB's type (APPROXIMATE, DECLARED, VERIFIED),\nwhich a change of DOB type is checked against\n(RESIDENT_DOB_TYPE_CHANGE_INVALID); the date itself is never returned.\nbiometric_flag: the record says the resident's biometrics are present,\nwhich the DOB age-group checks branch on\n(RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE,\nRESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE,\nRESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED). Also returned:\nverification_type (how the resident's identity was verified at\nenrolment: DOCUMENT, INTRODUCER, HEAD_OF_FAMILY), is_nri,\nis_resident_foreigner, uid_expiry_date and issue_date; null where the\nrecord holds no value the API recognises. The record is live: a status\nor flag changed after the failure is not what the service read.\n\nrefid: the packet's refId (packetMetaData.refId).",
++    "description": "The resident's UID master record as enu-demographic checks an update or a reactivation against it: whether there is one, the UID status and what it lets through, the DOB type and the biometrics flag (resident-info-search-api GetResidentInfo).\n\nTakes the packet's refId and reads its UID from request_tracker first;\nthe UID is never returned (in_request_tracker, uid_assigned and\nuid_invalid say what request_tracker held; uid_invalid: a UID the API\ncannot look up). found false with a UID assigned: the UID has no master\nrecord, which enu-demographic reports as UID_MASTER_DATA_NOT_FOUND for\nan update or a reactivation, before it checks any field. A new\nenrolment has none of these checks.\n\nuid_status_key is the status code and uid_status its name (null for a\ncode the API does not name). status_check_allows is what\nenu-demographic's status check lets through with that status; it\nrejects any other packet with RESIDENT_UID_STATUS_INVALID:\n- any_update: AADHAAR_VALID.\n- biometric_update_only: a packet that updates the biometrics\n  (AADHAAR_SUSPENDED_FOR_BIOMETRIC_UPDATE,\n  AADHAAR_SUSPENDED_FOR_CHILD_NOT_UPDATING_BIOMETRICS,\n  AADHAAR_SUSPENDED_FOR_NOT_UPDATING_BIO_AFTER_15,\n  AADHAAR_SUSPENDED_DUE_TO_PENDING_MBU).\n- demographic_update_only: a packet that updates a demographic field\n  (AADHAAR_SUSPENDED_FOR_DEMO_UPDATE).\n- reactivation_only: a reactivation (AADHAAR_SUSPENDED_DUE_TO_OVERSTAYING,\n  AADHAAR_STATUS_DECEASED).\n- nothing: every other status the API names.\n- unknown: a code the API does not name, or\n  AADHAAR_EXPIRED_FOR_RESIDENT_FOREIGNER. The check also lets through\n  statuses the API does not name (deactivated as suspected deceased: any\n  update; deactivated for suspected fraud in an age-group change: a\n  biometric update; suspended due to expiry: a reactivation), so read\n  the logs for these.\n\ndob_type is the master DOB's type (APPROXIMATE, DECLARED, VERIFIED),\nwhich a change of DOB type is checked against\n(RESIDENT_DOB_TYPE_CHANGE_INVALID); the date itself is never returned.\nbiometric_flag: the record says the resident's biometrics are present,\nwhich the DOB age-group checks branch on\n(RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE,\nRESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE,\nRESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED). Also returned:\nverification_type (how the resident's identity was verified at\nenrolment: DOCUMENT, INTRODUCER, HEAD_OF_FAMILY), is_nri,\nis_resident_foreigner, uid_expiry_date and issue_date; null where the\nrecord holds no value the API recognises. The record is live: a status\nor flag changed after the failure is not what the service read.\n\nrefid: the packet's refId (packetMetaData.refId).",
+     "inputSchema": {
+       "properties": {
+         "refid": {
+@@ -445,13 +445,13 @@
+   },
+   {
+     "_meta": {
+-      "uidai.crm/guidance": "These tools ask resident-info-search-api (RISA), read-only, about the\nresident behind a packet: the UID master record and the enrolment history\nthat enu-demographic validates an update or a reactivation against. Each\ntakes the packet's refId (packetMetaData.refId), finds its UID in\nindex_master first, and never returns the UID or the resident's personal\ndetails (name, date of birth, gender, address, contact details, photo).\nPick the tool by the question:\n\n- Is there a UID master record (UID_MASTER_DATA_NOT_FOUND); does the UID\n  status let the packet through (RESIDENT_UID_STATUS_INVALID); what are the\n  master DOB's type and the biometrics flag the DOB checks read:\n  demo_get_uid_status.\n- How many updates of the name, the gender or the date of birth the\n  resident already has, and in which packets (the ..._UPDATE_LIMIT_EXCEED\n  codes): demo_get_update_history.\n- Is a mandatory biometric update due for the resident now:\n  demo_get_mbu_status.\n\nA new enrolment has no UID yet, so these tools find nothing for one. RISA\nreads the live records: a status changed, or a packet completed, after the\nfailure shows its new value now, so compare the dates with the failure.",
++      "uidai.crm/guidance": "These tools ask resident-info-search-api (RISA), read-only, about the\nresident behind a packet: the UID master record and the enrolment history\nthat enu-demographic validates an update or a reactivation against. Each\ntakes the packet's refId (packetMetaData.refId), reads its UID from\nrequest_tracker first, and never returns the UID or the resident's personal\ndetails (name, date of birth, gender, address, contact details, photo).\nPick the tool by the question:\n\n- Is there a UID master record (UID_MASTER_DATA_NOT_FOUND); does the UID\n  status let the packet through (RESIDENT_UID_STATUS_INVALID); what are the\n  master DOB's type and the biometrics flag the DOB checks read:\n  demo_get_uid_status.\n- How many updates of the name, the gender or the date of birth the\n  resident already has, and in which packets (the ..._UPDATE_LIMIT_EXCEED\n  codes): demo_get_update_history.\n- Is a mandatory biometric update due for the resident now:\n  demo_get_mbu_status.\n\nA new enrolment has no UID until one is generated, so before then these\ntools find nothing for one. RISA reads the live records: a status changed,\nor a packet completed, after the failure shows its new value now, so compare\nthe dates with the failure.",
+       "uidai.crm/toolset": "resident_info_search_api"
+     },
+     "annotations": {
+       "readOnlyHint": true
+     },
+-    "description": "The resident's enrolment and update history: every packet of the UID a refId belongs to, the fields each one changed, and the completed updates of each field that the update limits count (resident-info-search-api GetOTRecord and GetUpdateCounts).\n\nTakes the packet's refId and finds its UID in index_master first; the\nUID is never returned (in_index, uid_assigned and uid_invalid say what\nthe index held). found false with a UID assigned: the UID has no\norigin-tracker row.\n\npackets: the resident's packets, oldest enr_date first, each with refid,\neid, enr_type (Enrolment, DemoUpdate, BioUpdate), enr_status (Completed,\nInProcess, Rejected), enr_date, enr_status_date, updated_fields and\nrejected_fields (the fields set in its update and reject bitmaps, by the\nBitIndicator names the services log, e.g. RESEDENT_NAME, DOB, GENDER;\nBIT_<n> for a bit with no name), source (e.g. UC, ECMP), is_child and\navailable_in_abis. The API reads the type codes N, D and B and the\nstatus codes C, IP and R, and reports any other type as Enrolment and\nany other status as Completed, so an Enrolment that changed fields may\nbe an update of another type. this_packet: the row of the refId asked\nabout, null when the UID has none.\n\ncompleted_updates: the API's count of each field's completed updates:\nCompleted packets of any type but N with the field in the update bitmap\nand not in the reject or error bitmap, the name, local name, DOB and\ngender counted only from 2018-06-23 (the API's shipped start). A field\nnot listed has none.\n\nenu-demographic counts differently for RESIDENT_NAME_UPDATE_LIMIT_EXCEED,\nRESIDENT_GENDER_UPDATE_LIMIT_EXCEED and RESIDENT_DOB_UPDATE_LIMIT_EXCEED,\nso work its count out from packets: the packets enrolled on or before\nthe failing packet's enr_date (this_packet) and after 2018-06-23 (as\nshipped), of any type but NEW and any status but REJECTED -- in-process\nones included, normally the failing packet itself -- with the field\nupdated and not rejected, leaving out, for the DOB, operator-error\ncorrections. It rejects when the completed ones reach the limit\n(shipped: name 2, gender 1; the DOB's is configured) or all of them\nexceed it; an update-client (UC) packet is not held to the DOB limit.\nThe rows are live: a packet completed after the failure counts now but\ndid not then.\n\nrefid: the packet's refId (packetMetaData.refId).",
++    "description": "The resident's enrolment and update history: every packet of the UID a refId belongs to, the fields each one changed, and the completed updates of each field that the update limits count (resident-info-search-api GetOTRecord and GetUpdateCounts).\n\nTakes the packet's refId and reads its UID from request_tracker first;\nthe UID is never returned (in_request_tracker, uid_assigned and\nuid_invalid say what request_tracker held). found false with a UID\nassigned: the UID has no origin-tracker row.\n\npackets: the resident's packets, oldest enr_date first, each with refid,\neid, enr_type (Enrolment, DemoUpdate, BioUpdate), enr_status (Completed,\nInProcess, Rejected), enr_date, enr_status_date, updated_fields and\nrejected_fields (the fields set in its update and reject bitmaps, by the\nBitIndicator names the services log, e.g. RESEDENT_NAME, DOB, GENDER;\nBIT_<n> for a bit with no name), source (e.g. UC, ECMP), is_child and\navailable_in_abis. The API reads the type codes N, D and B and the\nstatus codes C, IP and R, and reports any other type as Enrolment and\nany other status as Completed, so an Enrolment that changed fields may\nbe an update of another type. this_packet: the row of the refId asked\nabout, null when the UID has none.\n\ncompleted_updates: the API's count of each field's completed updates:\nCompleted packets of any type but N with the field in the update bitmap\nand not in the reject or error bitmap, the name, local name, DOB and\ngender counted only from 2018-06-23 (the API's shipped start). A field\nnot listed has none.\n\nenu-demographic counts differently for RESIDENT_NAME_UPDATE_LIMIT_EXCEED,\nRESIDENT_GENDER_UPDATE_LIMIT_EXCEED and RESIDENT_DOB_UPDATE_LIMIT_EXCEED,\nso work its count out from packets: the packets enrolled on or before\nthe failing packet's enr_date (this_packet) and after 2018-06-23 (as\nshipped), of any type but NEW and any status but REJECTED -- in-process\nones included, normally the failing packet itself -- with the field\nupdated and not rejected, leaving out, for the DOB, operator-error\ncorrections. It rejects when the completed ones reach the limit\n(shipped: name 2, gender 1; the DOB's is configured) or all of them\nexceed it; an update-client (UC) packet is not held to the DOB limit.\nThe rows are live: a packet completed after the failure counts now but\ndid not then.\n\nrefid: the packet's refId (packetMetaData.refId).",
+     "inputSchema": {
+       "properties": {
+         "refid": {
+diff --git a/tests/helpers.py b/tests/helpers.py
+index ee128b7..d30ba43 100644
+--- a/tests/helpers.py
++++ b/tests/helpers.py
+@@ -1,4 +1,5 @@
+-"""Helpers the tests share: tokens, an MCP client over HTTP, audit lines."""
++"""Helpers the tests share: tokens, an MCP client over HTTP, audit lines, and
++the request_tracker table's columns."""
+ import contextlib
+ import json
+ import secrets
+@@ -37,3 +38,34 @@ def audit_lines(text: str) -> list:
+         if line.startswith('{"audit"'):
+             lines.append(json.loads(line))
+     return lines
++
++
++#: request_tracker's columns (RSMS's table in the process DB), every one of
++#: the DDL: a statement that names one that does not exist fails on SQLite as
++#: it would on MySQL.
++REQUEST_TRACKER_COLUMNS = """
++    tracker_key INTEGER PRIMARY KEY, uid TEXT, refid TEXT UNIQUE,
++    sid TEXT NOT NULL UNIQUE, sid_date TEXT NOT NULL, srn_num TEXT,
++    grievance_id TEXT, priority INTEGER NOT NULL DEFAULT 999, type TEXT,
++    sub_type TEXT, print_type TEXT, print_sub_type TEXT, mode TEXT, stage TEXT,
++    stage_status TEXT, stage_status_date TEXT, stage_reason_code TEXT,
++    stage_reject_reason_code TEXT, print_status TEXT, dispatch_date TEXT,
++    awb_number TEXT, payment_reference_number TEXT, payment_status TEXT,
++    payment_date TEXT, payment_invoice_id TEXT, submission_count INTEGER,
++    operator_id TEXT, supervisor_id TEXT, upload_time TEXT, update_ind TEXT,
++    reject_ind TEXT, auth_extraction_status TEXT,
++    auth_extraction_status_date TEXT, is_child TEXT, source TEXT,
++    created_by TEXT, creation_date TEXT, last_updated_by TEXT,
++    last_updated_date TEXT, appointment_id TEXT, appointment_date TEXT,
++    appointment_time_slot TEXT, enrolment_centre TEXT, is_resumable INTEGER,
++    can_cancel INTEGER, color_code TEXT, mobile_number TEXT,
++    consent_reference_id TEXT, email_id TEXT, gps_longitude REAL,
++    gps_latitude REAL, machine_code TEXT, station_id TEXT, agency_code TEXT,
++    registrar_id TEXT, milestone TEXT, client_version TEXT,
++    resident_name TEXT, hof_status TEXT, date_of_approval_introducer TEXT,
++    date_of_approval_hof TEXT, hof_uid TEXT, introducer_uid TEXT,
++    pin_number TEXT, disposal_date_of_hof TEXT,
++    disposal_date_of_introducer TEXT, packet_url TEXT, hof_relation_type TEXT,
++    is_hof INTEGER DEFAULT 0, is_introducer INTEGER DEFAULT 0,
++    is_assisted INTEGER DEFAULT 0, paid_amount REAL DEFAULT 0
++"""
+diff --git a/tests/test_request_tracker_tool.py b/tests/test_request_tracker_tool.py
+index b70cd15..a91f713 100644
+--- a/tests/test_request_tracker_tool.py
++++ b/tests/test_request_tracker_tool.py
+@@ -13,6 +13,7 @@ import pytest
+ from sqlalchemy import create_engine, text
+ from sqlalchemy.pool import StaticPool
+ 
++from helpers import REQUEST_TRACKER_COLUMNS
+ from samadhaan_db_mcp import registry
+ from samadhaan_db_mcp.tools.common import request_tracker
+ from samadhaan_db_mcp.tools.enu_biometric import _process_db
+@@ -28,32 +29,7 @@ SID = "0000002120694020260926203812"
+ TOOL = "get_request_tracker_status"
+ 
+ #: Every column of the DDL, so a statement naming one that does not exist fails.
+-COLUMNS = """
+-    tracker_key INTEGER PRIMARY KEY, uid TEXT, refid TEXT UNIQUE,
+-    sid TEXT NOT NULL UNIQUE, sid_date TEXT NOT NULL, srn_num TEXT,
+-    grievance_id TEXT, priority INTEGER NOT NULL DEFAULT 999, type TEXT,
+-    sub_type TEXT, print_type TEXT, print_sub_type TEXT, mode TEXT, stage TEXT,
+-    stage_status TEXT, stage_status_date TEXT, stage_reason_code TEXT,
+-    stage_reject_reason_code TEXT, print_status TEXT, dispatch_date TEXT,
+-    awb_number TEXT, payment_reference_number TEXT, payment_status TEXT,
+-    payment_date TEXT, payment_invoice_id TEXT, submission_count INTEGER,
+-    operator_id TEXT, supervisor_id TEXT, upload_time TEXT, update_ind TEXT,
+-    reject_ind TEXT, auth_extraction_status TEXT,
+-    auth_extraction_status_date TEXT, is_child TEXT, source TEXT,
+-    created_by TEXT, creation_date TEXT, last_updated_by TEXT,
+-    last_updated_date TEXT, appointment_id TEXT, appointment_date TEXT,
+-    appointment_time_slot TEXT, enrolment_centre TEXT, is_resumable INTEGER,
+-    can_cancel INTEGER, color_code TEXT, mobile_number TEXT,
+-    consent_reference_id TEXT, email_id TEXT, gps_longitude REAL,
+-    gps_latitude REAL, machine_code TEXT, station_id TEXT, agency_code TEXT,
+-    registrar_id TEXT, milestone TEXT, client_version TEXT,
+-    resident_name TEXT, hof_status TEXT, date_of_approval_introducer TEXT,
+-    date_of_approval_hof TEXT, hof_uid TEXT, introducer_uid TEXT,
+-    pin_number TEXT, disposal_date_of_hof TEXT,
+-    disposal_date_of_introducer TEXT, packet_url TEXT, hof_relation_type TEXT,
+-    is_hof INTEGER DEFAULT 0, is_introducer INTEGER DEFAULT 0,
+-    is_assisted INTEGER DEFAULT 0, paid_amount REAL DEFAULT 0
+-"""
++COLUMNS = REQUEST_TRACKER_COLUMNS
+ 
+ #: The resident's details: none may appear in a result.
+ PERSONAL = {
+diff --git a/tests/test_resident_info_tools.py b/tests/test_resident_info_tools.py
+index 2064d63..a2148a2 100644
+--- a/tests/test_resident_info_tools.py
++++ b/tests/test_resident_info_tools.py
+@@ -4,11 +4,12 @@ resident-info-search-api about the resident behind a packet:
+ demo_get_uid_status, demo_get_update_history and demo_get_mbu_status.
+ 
+ The API is faked in this process on a real gRPC channel (fake_risa.py), and
+-index_master, where every tool resolves its refId first, is SQLite with the
+-ref_index tables' DDL columns. The fake's records carry the resident's
+-personal details, so the tests check that none of them, and no UID, comes
+-back -- not even redacted, which would mean a tool picked one up. The
+-service layer's own guarantees are tested in test_grpc_services.py.
++request_tracker, where every tool reads its refId's UID first, is SQLite with
++the table's DDL columns. The fake's records, and the request_tracker row,
++carry the resident's personal details, so the tests check that none of them,
++and no UID, comes back -- not even redacted, which would mean a tool picked
++one up. The service layer's own guarantees are tested in
++test_grpc_services.py.
+ """
+ import asyncio
+ import json
+@@ -20,11 +21,10 @@ from sqlalchemy import create_engine, text
+ from sqlalchemy.pool import StaticPool
+ 
+ from fake_risa import DOB_YEAR, EMAIL, GUARDIAN_UID, MOBILE, NAME, OPERATOR, master, record
+-from helpers import audit_lines, mcp_session
++from helpers import REQUEST_TRACKER_COLUMNS, audit_lines, mcp_session
+ from samadhaan_db_mcp import config, registry, server
+ from samadhaan_db_mcp.protos.risa import resident_info_message_enums_pb2 as enums
+ from samadhaan_db_mcp.protos.risa import resident_info_service_pb2 as messages
+-from samadhaan_db_mcp.tools import _refid_index
+ from samadhaan_db_mcp.tools.enu_demographic import _risa, uid_master
+ 
+ TOOLS = ("demo_get_uid_status", "demo_get_update_history", "demo_get_mbu_status")
+@@ -39,41 +39,35 @@ OLD_REFID = "5eed0000-aaaa-bbbb-cccc-ddddeeeeffff"
+ OLD_EID = "2222333344445520190506110000"
+ OTHER = "aaaaaaaa-0000-0000-0000-000000000000"
+ 
+-HEX = "0123456789abcdef"
+-INDEX_DDL = """CREATE TABLE ref_index_{shard} (
+-    ref_index_key INTEGER PRIMARY KEY, eid TEXT NOT NULL UNIQUE,
+-    refid TEXT NOT NULL UNIQUE, uid TEXT, shard_hint TEXT NOT NULL,
+-    created_by TEXT NOT NULL, creation_date TEXT NOT NULL,
+-    last_updated_by TEXT NOT NULL, last_updated_date TEXT NOT NULL)"""
+-
+ RISA = _risa.RISA
+-INDEX = _refid_index.INDEX_MASTER
++PROCESS = _risa.PROCESS
+ 
+ 
+ @pytest.fixture
+-def index(monkeypatch):
+-    """index_master on SQLite, switched on."""
++def tracker(monkeypatch):
++    """request_tracker on SQLite, in the process DB, switched on."""
+     engine = create_engine("sqlite://", poolclass=StaticPool,
+                            connect_args={"check_same_thread": False})
+     with engine.begin() as conn:
+-        for first in HEX:
+-            for second in HEX:
+-                conn.execute(text(INDEX_DDL.format(shard=first + second)))
+-    monkeypatch.setattr(INDEX, "get_engine", lambda: engine)
+-    monkeypatch.setenv(INDEX.setting("ENABLED"), "true")
+-    INDEX.breaker.close()
++        conn.execute(text(f"CREATE TABLE request_tracker ({REQUEST_TRACKER_COLUMNS})"))
++    monkeypatch.setattr(PROCESS, "get_engine", lambda: engine)
++    monkeypatch.setenv(PROCESS.setting("ENABLED"), "true")
++    PROCESS.breaker.close()
+     yield engine
+-    INDEX.breaker.close()
++    PROCESS.breaker.close()
+ 
+ 
+-def indexed(engine, refid: str = REFID, uid: Optional[str] = UID, eid: str = EID):
++def tracked(engine, refid: str = REFID, uid: Optional[str] = UID):
++    """The packet's request_tracker row, a demographic update's, with the
++    resident's name and mobile number as the real rows carry them."""
+     with engine.begin() as conn:
+-        conn.execute(text(f"""
+-            INSERT INTO ref_index_{refid[:2]} (eid, refid, uid, shard_hint, created_by,
+-                creation_date, last_updated_by, last_updated_date)
+-            VALUES (:eid, :refid, :uid, 'E1', 'ENU_ENROLMENT', '2026-09-01 10:00:00',
+-                'ENU_ENROLMENT', '2026-09-01 10:00:00')"""),
+-            {"eid": eid, "refid": refid, "uid": uid})
++        conn.execute(text("""
++            INSERT INTO request_tracker (uid, refid, sid, sid_date, type, sub_type, stage,
++                stage_status, resident_name, mobile_number)
++            VALUES (:uid, :refid, :sid, '2026-09-01 09:00:00', 'U', 'DEMO', 'Demographic',
++                'InProcess', :name, :mobile)"""),
++            {"uid": uid, "refid": refid, "sid": f"SID-{refid}", "name": NAME,
++             "mobile": MOBILE})
+ 
+ 
+ def raw(name, **arguments) -> str:
+@@ -102,23 +96,29 @@ def assert_private(output: str):
+ # ======================================================================
+ 
+ @pytest.mark.parametrize("tool", TOOLS)
+-def test_nothing_is_asked_of_the_api_without_a_uid_it_can_look_up(index, fake_risa, tool):
+-    """A refId not in the index, a new enrolment with no UID yet, and a UID
+-    the API would refuse."""
+-    indexed(index, refid=NEW_REFID, uid=None, eid=NEW_EID)
+-    indexed(index, refid=OLD_REFID, uid="123456789012", eid=OLD_EID)
+-
+-    assert call(tool, refid=OTHER) == {"refid": OTHER, "in_index": False, "found": False}
+-    assert call(tool, refid=NEW_REFID) == {"refid": NEW_REFID, "in_index": True, "eid": NEW_EID,
++def test_nothing_is_asked_of_the_api_without_a_uid_it_can_look_up(tracker, fake_risa, tool):
++    """A refId request_tracker has no row for, a new enrolment with no UID
++    yet (NULL, or empty as some writers leave it), and a value the API would
++    refuse."""
++    blank = "b1a2b3c4-0000-4000-8000-000000000000"
++    tracked(tracker, refid=NEW_REFID, uid=None)
++    tracked(tracker, refid=blank, uid=" ")
++    tracked(tracker, refid=OLD_REFID, uid="123456789012")
++
++    assert call(tool, refid=OTHER) == {"refid": OTHER, "in_request_tracker": False,
++                                       "found": False}
++    for refid in (NEW_REFID, blank):
++        assert call(tool, refid=refid) == {"refid": refid, "in_request_tracker": True,
+                                            "uid_assigned": False, "found": False}
+-    assert call(tool, refid=OLD_REFID) == {"refid": OLD_REFID, "in_index": True, "eid": OLD_EID,
++    assert call(tool, refid=OLD_REFID) == {"refid": OLD_REFID, "in_request_tracker": True,
+                                            "uid_assigned": True, "uid_invalid": True,
+                                            "found": False}
+     assert fake_risa.calls == []
+ 
+ 
+ @pytest.mark.parametrize("tool", TOOLS)
+-def test_switched_off_the_api_is_neither_called_nor_the_index_read(monkeypatch, tool, capsys):
++def test_switched_off_the_api_is_neither_called_nor_request_tracker_read(monkeypatch, tool,
++                                                                          capsys):
+     monkeypatch.setenv(RISA.setting("ENABLED"), "false")
+     result = server.run_tool(tool, {"refid": REFID})
+     assert result == ("The resident-info-search-api tools are switched off "
+@@ -129,19 +129,24 @@ def test_switched_off_the_api_is_neither_called_nor_the_index_read(monkeypatch,
+ 
+ 
+ @pytest.mark.parametrize("tool", TOOLS)
+-def test_the_index_answers_for_its_own_failures(fake_risa, monkeypatch, tool):
+-    monkeypatch.setenv(INDEX.setting("ENABLED"), "false")
+-    assert call(tool, refid=REFID).startswith("The index master DB tools are switched off")
+-    monkeypatch.setenv(INDEX.setting("ENABLED"), "true")
+-    assert call(tool, refid="not-a-refid") == (
+-        "Invalid argument: refid does not start with two hexadecimal characters, so no "
+-        "ref_index table can hold it. Nothing was read.")
++def test_request_tracker_answers_for_its_own_failures(tracker, fake_risa, monkeypatch, tool,
++                                                      capsys):
++    monkeypatch.setenv(PROCESS.setting("ENABLED"), "false")
++    assert call(tool, refid=REFID).startswith("The process DB tools are switched off")
++    monkeypatch.setenv(PROCESS.setting("ENABLED"), "true")
++    assert call(tool, refid=" ") == "Invalid argument: refid is required. Nothing was read."
++    with tracker.begin() as conn:
++        conn.execute(text("DROP TABLE request_tracker"))
++    assert server.run_tool(tool, {"refid": REFID}) == (
++        "The process DB lookup failed (OperationalError), so nothing was read. This is an "
++        "evidence gap, not a finding.")
++    assert audit_lines(capsys.readouterr().out)[-1]["databases"] == ["process"]
+     assert fake_risa.calls == []
+ 
+ 
+ @pytest.mark.parametrize("tool", TOOLS)
+-def test_each_call_reads_the_index_then_calls_the_api(index, fake_risa, tool, capsys):
+-    indexed(index)
++def test_each_call_reads_request_tracker_then_calls_the_api(tracker, fake_risa, tool, capsys):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID)
+     fake_risa.trackers[UID] = [record(UID, REFID, EID, enr_date="2026-09-01 10:00:00")]
+     fake_risa.counts[UID] = enums.UpdateCounts()
+@@ -153,28 +158,30 @@ def test_each_call_reads_the_index_then_calls_the_api(index, fake_risa, tool, ca
+     assert_private(output)
+     [line] = audit_lines(capsys.readouterr().out)
+     assert (line["outcome"], line["databases"], line["services"]) == \
+-        ("ok", ["index_master"], ["risa"])
++        ("ok", ["process"], ["risa"])
+     assert {request.uid for _, request, _ in fake_risa.calls} == {UID}
+ 
+ 
+-def test_they_are_served_only_while_the_api_and_the_index_are_on(monkeypatch):
++def test_they_are_served_only_while_the_api_and_the_process_db_are_on(monkeypatch):
+     def served():
+         return {entry.tool.name for entry in registry.enabled_entries()} & set(TOOLS)
+ 
+     monkeypatch.setenv(RISA.setting("ENABLED"), "true")
+-    monkeypatch.setenv(INDEX.setting("ENABLED"), "true")
++    monkeypatch.setenv(PROCESS.setting("ENABLED"), "true")
++    # index_master is not needed: the tools do not read it.
++    monkeypatch.setenv("AGENT_DB_INDEX_MASTER_ENABLED", "false")
+     assert served() == set(TOOLS)
+-    monkeypatch.setenv(INDEX.setting("ENABLED"), "false")
++    monkeypatch.setenv(PROCESS.setting("ENABLED"), "false")
+     assert served() == set()
+-    monkeypatch.setenv(INDEX.setting("ENABLED"), "true")
++    monkeypatch.setenv(PROCESS.setting("ENABLED"), "true")
+     monkeypatch.setenv(RISA.setting("ENABLED"), "false")
+     assert served() == set()
+ 
+ 
+-def test_they_are_listed_and_answer_over_mcp(index, fake_risa, http_server, caller_tokens):
++def test_they_are_listed_and_answer_over_mcp(tracker, fake_risa, http_server, caller_tokens):
+     """What packet-CRM's investigator is offered, over HTTP with a caller's
+     token: the call runs on the server's worker thread, through the channel."""
+-    indexed(index)
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID)
+     url = http_server(server.build_app("127.0.0.1")) + config.MCP_PATH
+ 
+@@ -197,15 +204,15 @@ def test_they_are_listed_and_answer_over_mcp(index, fake_risa, http_server, call
+ # demo_get_uid_status (GetResidentInfo)
+ # ======================================================================
+ 
+-def test_uid_status_reads_the_master_record_of_the_packets_uid(index, fake_risa):
+-    indexed(index)
++def test_uid_status_reads_the_master_record_of_the_packets_uid(tracker, fake_risa):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID)
+ 
+     output = raw("demo_get_uid_status", refid=REFID)
+ 
+     assert_private(output)
+     assert json.loads(output) == {
+-        "refid": REFID, "in_index": True, "eid": EID, "uid_assigned": True, "found": True,
++        "refid": REFID, "in_request_tracker": True, "uid_assigned": True, "found": True,
+         "uid_status_key": 1, "uid_status": "AADHAAR_VALID", "status_check_allows": "any_update",
+         "dob_type": "DECLARED", "biometric_flag": True, "verification_type": "DOCUMENT",
+         "is_nri": False, "is_resident_foreigner": False, "uid_expiry_date": None,
+@@ -243,25 +250,25 @@ def test_uid_status_asks_for_no_personal_detail():
+     (51, None, "unknown"),
+     (0, None, "unknown"),
+ ])
+-def test_what_the_status_check_lets_through(index, fake_risa, code, name, allows):
+-    indexed(index)
++def test_what_the_status_check_lets_through(tracker, fake_risa, code, name, allows):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID, status=code)
+     result = call("demo_get_uid_status", refid=REFID)
+     assert (result["uid_status_key"], result["uid_status"], result["status_check_allows"]) == \
+         (code, name, allows)
+ 
+ 
+-def test_uid_status_without_a_master_record(index, fake_risa, capsys):
+-    indexed(index)
++def test_uid_status_without_a_master_record(tracker, fake_risa, capsys):
++    tracked(tracker)
+     result = json.loads(server.run_tool("demo_get_uid_status", {"refid": REFID}))
+-    assert result == {"refid": REFID, "in_index": True, "eid": EID, "uid_assigned": True,
++    assert result == {"refid": REFID, "in_request_tracker": True, "uid_assigned": True,
+                       "found": False}
+     [line] = audit_lines(capsys.readouterr().out)
+     assert line["outcome"] == "not_found"
+ 
+ 
+-def test_values_the_api_could_not_map_are_null(index, fake_risa):
+-    indexed(index)
++def test_values_the_api_could_not_map_are_null(tracker, fake_risa):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(
+         UID, dob=enums.DateOfBirth(dob_day=17, dob_month=11, dob_year=DOB_YEAR),
+         verification_type=enums.VERIFICATION_TYPE_UNSPECIFIED, issue_date="",
+@@ -290,8 +297,8 @@ def _history(fake):
+     fake.counts[UID] = enums.UpdateCounts(resident_name=1, dob=0, gender=0, address=2)
+ 
+ 
+-def test_update_history_lists_the_packets_oldest_first_and_the_apis_counts(index, fake_risa):
+-    indexed(index)
++def test_update_history_lists_the_packets_oldest_first_and_the_apis_counts(tracker, fake_risa):
++    tracked(tracker)
+     _history(fake_risa)
+ 
+     output = raw("demo_get_update_history", refid=REFID)
+@@ -320,17 +327,17 @@ def test_update_history_lists_the_packets_oldest_first_and_the_apis_counts(index
+     assert [request.uid for request in fake_risa.calls_of("GetUpdateCounts")] == [UID]
+ 
+ 
+-def test_update_history_without_origin_tracker_rows(index, fake_risa):
+-    indexed(index)
++def test_update_history_without_origin_tracker_rows(tracker, fake_risa):
++    tracked(tracker)
+     result = call("demo_get_update_history", refid=REFID)
+-    assert result == {"refid": REFID, "in_index": True, "eid": EID, "uid_assigned": True,
++    assert result == {"refid": REFID, "in_request_tracker": True, "uid_assigned": True,
+                       "found": False}
+     # Nothing to count: the API answers that call with an error, not zeros.
+     assert fake_risa.calls_of("GetUpdateCounts") == []
+ 
+ 
+-def test_this_packet_is_null_when_the_uid_has_no_row_for_it(index, fake_risa):
+-    indexed(index)
++def test_this_packet_is_null_when_the_uid_has_no_row_for_it(tracker, fake_risa):
++    tracked(tracker)
+     _history(fake_risa)
+     fake_risa.trackers[UID] = fake_risa.trackers[UID][1:]
+     result = call("demo_get_update_history", refid=REFID)
+@@ -338,10 +345,10 @@ def test_this_packet_is_null_when_the_uid_has_no_row_for_it(index, fake_risa):
+     assert result["packet_count"] == 2
+ 
+ 
+-def test_a_long_history_keeps_the_newest_packets_and_this_packet(index, fake_risa,
++def test_a_long_history_keeps_the_newest_packets_and_this_packet(tracker, fake_risa,
+                                                                   monkeypatch):
+     monkeypatch.setenv(RISA.setting("MAX_OUTPUT_CHARS"), "3000")
+-    indexed(index)
++    tracked(tracker)
+     rows = [record(UID, REFID, EID, enr_date="2010-01-01 09:00:00", updated=(1,))]
+     for n in range(40):
+         rows.append(record(UID, f"{n:08x}-0000-4000-8000-000000000000", f"{n:028d}",
+@@ -362,8 +369,8 @@ def test_a_long_history_keeps_the_newest_packets_and_this_packet(index, fake_ris
+     assert result["packet_count"] == 41
+ 
+ 
+-def test_a_count_that_failed_fails_the_lookup(index, fake_risa, capsys):
+-    indexed(index)
++def test_a_count_that_failed_fails_the_lookup(tracker, fake_risa, capsys):
++    tracked(tracker)
+     _history(fake_risa)
+     fake_risa.fail("GetUpdateCounts", grpc.StatusCode.INTERNAL, "failed to fetch origin_tracker "
+                    "data ", "RISA-DBM-001")
+@@ -374,15 +381,15 @@ def test_a_count_that_failed_fails_the_lookup(index, fake_risa, capsys):
+                       "nothing was read. This is an evidence gap, not a finding.")
+     [line] = audit_lines(capsys.readouterr().out)
+     assert (line["outcome"], line["databases"], line["services"]) == \
+-        ("failed", ["index_master"], ["risa"])
++        ("failed", ["process"], ["risa"])
+ 
+ 
+ # ======================================================================
+ # demo_get_mbu_status (biometricUpdateStatus)
+ # ======================================================================
+ 
+-def test_mbu_status_drops_the_uid_the_api_returns(index, fake_risa):
+-    indexed(index)
++def test_mbu_status_drops_the_uid_the_api_returns(tracker, fake_risa):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID)
+     fake_risa.mbu[UID] = messages.BiometricUpdateStatusResponse(
+         resident_id=UID, status="Yes", free_update="Yes", mbu="1", bio_capture="No")
+@@ -391,13 +398,13 @@ def test_mbu_status_drops_the_uid_the_api_returns(index, fake_risa):
+ 
+     assert_private(output)
+     assert json.loads(output) == {
+-        "refid": REFID, "in_index": True, "eid": EID, "uid_assigned": True, "found": True,
++        "refid": REFID, "in_request_tracker": True, "uid_assigned": True, "found": True,
+         "mbu_due": "Yes", "free_update": "Yes", "mbu": "1", "bio_capture": "No",
+     }
+ 
+ 
+-def test_mbu_status_of_a_cancelled_uid_is_na_alone(index, fake_risa):
+-    indexed(index)
++def test_mbu_status_of_a_cancelled_uid_is_na_alone(tracker, fake_risa):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID, status=enums.AADHAAR_CANCELED_FOR_FRAUD)
+     fake_risa.mbu[UID] = messages.BiometricUpdateStatusResponse(resident_id=UID, status="NA")
+     result = call("demo_get_mbu_status", refid=REFID)
+@@ -406,8 +413,8 @@ def test_mbu_status_of_a_cancelled_uid_is_na_alone(index, fake_risa):
+ 
+ 
+ @pytest.mark.parametrize("has_master, missing", [(False, "master"), (True, "origin_tracker")])
+-def test_mbu_status_says_which_record_is_missing(index, fake_risa, has_master, missing):
+-    indexed(index)
++def test_mbu_status_says_which_record_is_missing(tracker, fake_risa, has_master, missing):
++    tracked(tracker)
+     if has_master:
+         fake_risa.masters[UID] = master(UID)
+     result = call("demo_get_mbu_status", refid=REFID)
+@@ -415,8 +422,8 @@ def test_mbu_status_says_which_record_is_missing(index, fake_risa, has_master, m
+ 
+ 
+ def test_a_date_of_birth_the_api_cannot_read_is_said_and_does_not_open_the_breaker(
+-        index, fake_risa, capsys):
+-    indexed(index)
++        tracker, fake_risa, capsys):
++    tracked(tracker)
+     fake_risa.masters[UID] = master(UID)
+     fake_risa.fail("biometricUpdateStatus", grpc.StatusCode.INTERNAL, "Invalid DOB",
+                    "RISA-BPR-003", times=4)
