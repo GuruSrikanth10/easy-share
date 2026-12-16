@@ -1,0 +1,1416 @@
+diff --git a/casebook_structures/casebook.schema.json b/casebook_structures/casebook.schema.json
+index 469f876..7064d28 100644
+--- a/casebook_structures/casebook.schema.json
++++ b/casebook_structures/casebook.schema.json
+@@ -2027,7 +2027,7 @@
+                         "string",
+                         "null"
+                     ],
+-                    "description": "rejection: plain-language summary of what happened and what should be done; on a short record, why the run did not finish. dlt: null."
++                    "description": "rejection: the case in plain language, as three lines in one string separated by \\n -- 'Request: ' what the resident intended to do, 'Why rejected: ' why the packet was rejected, 'How to fix: ' what the resident must do now; an escalation, or a casebook written before this layout, is free text; on a short record, why the run did not finish. dlt: null."
+                 },
+                 "rejection_description": {
+                     "type": [
+diff --git a/casebook_structures/rejection_casebook.json b/casebook_structures/rejection_casebook.json
+index 9b14da6..4626f94 100644
+--- a/casebook_structures/rejection_casebook.json
++++ b/casebook_structures/rejection_casebook.json
+@@ -79,7 +79,7 @@
+     "resolution": {
+         "action": "RO_APPROVAL",
+         "resident_action": "RO_APPLICATION",
+-        "synthesis": "The resident attempted a new enrolment, but their fingerprints and iris matched an existing Aadhaar holder: 2 True Duplicate candidates resolved to 1 unique EID. The rejection was correct and prevents a duplicate Aadhaar being issued. The resident should retrieve their existing Aadhaar through the Regional Office rather than enrolling again.",
++        "synthesis": "Request: The resident tried to enrol for a new Aadhaar.\nWhy rejected: Their fingerprints and iris matched an existing Aadhaar holder: 2 True Duplicate candidates resolved to 1 unique EID, so issuing another Aadhaar would create a duplicate.\nHow to fix: The resident should not enrol again, and should retrieve their existing Aadhaar through the Regional Office.",
+         "rejection_description": "The packet (eventId: b7c41e52-3d9a-4f60-8e1b-2a5c9d7f4e83) was rejected during new enrolment (enrolmentType 'N') biometric de-duplication. The CRE policy batch (MDD_POLICY_BATCH_1) rejected the applicant at 12:01:44 IST: candidate filtering found 2 True Duplicate (TD) candidates, where every non-demographic biometric modality (fingerprints and iris) matched an existing record, and they resolved to 1 unique EID. The reject-interceptor cache was populated with the matching EID (isUpdateCase=false), a DedupMatchingEidEvent was published to ENU.REJECTINT.SAVE.MATCHING.EID.V1, and the packet was terminally rejected with RESIDENT_MAN_DEDUP_REJECT_TD (17040). The logs are complete from 11:47:12 IST through the rejection, so the whole rejection decision is in view.",
+         "narrative": null,
+         "discrepancy": null,
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index 92d349b..0db97be 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -27,8 +27,10 @@ from src.storage.factory import get_casebook_storage
+ from src.models.synthesis import (
+     ACTIONS,
+     RESIDENT_ACTIONS,
++    SYNTHESIS_FORMAT,
+     apply_confidence_policy,
+     parse_synthesis,
++    synthesis_has_parts,
+ )
+ from src.utils.env import get_bool_env
+ from src.utils.resilience import retry_transient, llm_breaker
+@@ -191,11 +193,20 @@ def _reason_code_of(payload: dict):
+     summary, a null `errorData`, or a null entry inside it is a packet with
+     no reason code, not a packet that fails the node.
+     """
++    codes = _reason_codes_of(payload)
++    return codes[0] if codes else None
++
++
++def _reason_codes_of(payload: dict) -> list:
++    """Every non-empty `errorReasonCode` of the packet, in order, each once.
++    Several validators can reject one packet, and each adds its code."""
+     exec_summary = payload.get("packetExecutionSummary") or {}
++    codes = []
+     for error in exec_summary.get("errorData") or []:
+-        if error and error.get("errorReasonCode"):
+-            return error.get("errorReasonCode")
+-    return None
++        code = error.get("errorReasonCode") if error else None
++        if code and code not in codes:
++            codes.append(code)
++    return codes
+ 
+ 
+ def _doc_match_label(doc_state: dict) -> str:
+@@ -303,6 +314,28 @@ def _synthesis_doc_guidance(doc_state) -> str:
+             + _SYNTHESIS_GUIDANCE_FOOTER)
+ 
+ 
++def _synthesis_sop_guidance(payload: dict, pack: Optional[str], log) -> str:
++    """The SOP sections of `pack` for the packet's reason codes, as a
++    section of the Synthesis prompt, or "" when the pack has none for them.
++
++    Every reason code counts, not only the first the documentation lookup
++    uses: each failing validator adds its own, and the resident has to fix
++    all of them. A problem reading the procedures costs the packet this
++    section, never the packet.
++    """
++    codes = _reason_codes_of(payload or {})
++    try:
++        sections = prompt_composer.sop_sections(pack, codes)
++    except Exception as e:
++        log.warning("The SOP guidance could not be read; the Synthesis goes "
++                    "without it", error=f"{type(e).__name__}: {e}")
++        return ""
++    if sections:
++        log.info("SOP guidance added to the Synthesis prompt", reason_codes=codes,
++                 sop_sections=[section.title for section in sections])
++    return prompt_composer.sop_guidance(sections, codes)
++
++
+ def _project_payload(payload: dict) -> dict:
+     """Only the payload fields the Investigator uses.
+ 
+@@ -759,7 +792,8 @@ REJECTION_PROMPT_FILES = (
+ )
+ REJECTION_PACK_FILES = (service_registry.POLICY_FILE,
+                         *service_registry.ROLE_FILES.values(),
+-                        service_registry.LEARNED_RULES_FILE)
++                        service_registry.LEARNED_RULES_FILE,
++                        service_registry.SOP_FILE)
+ 
+ 
+ def prompt_versions(pack: Optional[str] = None, graph=None) -> Optional[dict]:
+@@ -1605,6 +1639,7 @@ def _build_agent():
+         pilot = _pilot_of(state)
+         prompt = f"Create the final JSON casebook based strictly on this approved investigation:\n{investigation}"
+         prompt += _synthesis_doc_guidance(state.get("reason_code_doc"))
++        prompt += _synthesis_sop_guidance(state.get("payload"), pack, log)
+ 
+         @llm_breaker
+         @retry_transient
+@@ -1635,7 +1670,7 @@ def _build_agent():
+                 f"Previous response:\n{synthesis_content}\n\n"
+                 f"Return ONLY the corrected JSON object. `action` must be one "
+                 f"of {list(ACTIONS)} and `resident_action` one of "
+-                f"{list(RESIDENT_ACTIONS)}."
++                f"{list(RESIDENT_ACTIONS)}. {SYNTHESIS_FORMAT}"
+             )
+ 
+             @llm_breaker
+@@ -1682,6 +1717,16 @@ def _build_agent():
+                 "resident_action": "PENDING",
+             })
+         else:
++            # The three parts are the layout the casebook's readers render,
++            # and the parser has already put a slipped layout right. A reply
++            # that still lacks them is kept -- its verdict is valid, and
++            # escalating a sound resolution over its layout would be worse --
++            # but counted, so the prompt's hold on the format can be watched.
++            if not synthesis_has_parts(parsed.synthesis):
++                log.warning("The synthesis is not in its three labelled parts",
++                            synthesis=parsed.synthesis[:300])
++                metrics.LLM_CALLS.labels(node="synthesis", outcome="unstructured",
++                                         service=service).inc()
+             # A packet analysed with the `_default` pack had no service
+             # policy applied, which caps its confidence (MULTI_SERVICE_PLAN.md
+             # D5) the way incomplete logs do.
+diff --git a/src/core/prompt_composer.py b/src/core/prompt_composer.py
+index 9e4941e..4a4c8f9 100644
+--- a/src/core/prompt_composer.py
++++ b/src/core/prompt_composer.py
+@@ -141,6 +141,40 @@ PILOT_SYNTHESIS_SECTION = (
+     "choice is what the experts judge.")
+ 
+ 
++#: The heading of the SOP sections a Synthesis prompt is given. The generic
++#: Synthesis prompt refers to it by this name.
++SOP_GUIDANCE_HEADING = "### UIDAI SOP guidance for this rejection"
++
++
++def sop_sections(pack_name: str, reason_codes) -> tuple:
++    """The sections of `pack_name`'s `sop.md` that name one of
++    `reason_codes`, in the file's order: () when the pack has no such file
++    or no section is for these codes. Read from the text in use, so under
++    PROMPT_SOURCE=langfuse the Langfuse version of the file."""
++    found = service_registry.pack(pack_name)
++    if found is None:
++        return ()
++    text = pack_texts_in_use(found).get(service_registry.SOP_FILE, "")
++    if not text.strip():
++        return ()
++    wanted = {str(code).strip() for code in reason_codes or () if code}
++    sections, _errors = service_registry.parse_sop(text)
++    return tuple(section for section in sections if wanted & set(section.codes))
++
++
++def sop_guidance(sections, reason_codes) -> str:
++    """The SOP section of a Synthesis prompt for `sections`, or "" when there
++    are none: a heading with nothing under it would read as a procedure
++    that says nothing."""
++    if not sections:
++        return ""
++    codes = ", ".join(dict.fromkeys(str(code) for code in reason_codes if code))
++    parts = [SOP_GUIDANCE_HEADING,
++             f"Excerpts of UIDAI's procedures chosen for the reason codes {codes}."]
++    parts += [f"#### {section.title}\n{section.body}" for section in sections]
++    return "\n\n" + "\n\n".join(parts) + "\n"
++
++
+ def compose_system_prompt(role: str, pack_name: str, pilot: bool = False) -> str:
+     """The system prompt `role` is built with for packets using `pack_name`.
+     `pilot` adds the PILOT MODE section to the Synthesis prompt; the other
+diff --git a/src/models/synthesis.py b/src/models/synthesis.py
+index 0b625c3..ba7b922 100644
+--- a/src/models/synthesis.py
++++ b/src/models/synthesis.py
+@@ -16,7 +16,22 @@ import os
+ import re
+ from typing import Literal, Optional
+ 
+-from pydantic import BaseModel, Field, ValidationError
++from pydantic import BaseModel, Field, ValidationError, field_validator
++
++#: The three parts of `synthesis`, in this order, each on a line of its own
++#: and led by its label: what the resident intended to do, why the packet was
++#: rejected, and what the resident must do now to fix it. The casebook keeps
++#: the field one plain string -- its readers treat it as nothing else -- and
++#: the line breaks are what put the parts on separate lines when they render
++#: it, in a PDF for example.
++SYNTHESIS_LABELS = ("Request:", "Why rejected:", "How to fix:")
++
++#: The format, as the repair prompt restates it.
++SYNTHESIS_FORMAT = (
++    "`synthesis` is three lines in one string, separated by \\n: "
++    "'Request: <what the resident intended to do>', "
++    "'Why rejected: <why the packet was rejected>' and "
++    "'How to fix: <what the resident must do now>'.")
+ 
+ #: Operational actions. MANUAL_REVIEW is included because escalate_node emits
+ #: it directly when the Reviewer never approves.
+@@ -60,6 +75,48 @@ class SynthesisResult(BaseModel):
+     #: abstention apart from a genuine MANUAL_REVIEW verdict (G5).
+     abstained: bool = False
+ 
++    @field_validator("synthesis")
++    @classmethod
++    def _parts_on_their_own_lines(cls, value: str) -> str:
++        return normalise_synthesis(value)
++
++
++def normalise_synthesis(text: str) -> str:
++    """`text` with each of its three labelled parts on a line of its own.
++
++    Models slip on the layout more often than on the content: the three parts
++    on one line, a line break written as a literal backslash-n (escaped
++    twice), blank lines between the parts, or one part over two lines. Each
++    of those is put right here, so a reader that splits the string on line
++    breaks gets the three parts. A text without all three labels is returned
++    as it is: there is no telling which of its sentences is which part.
++    Idempotent.
++    """
++    if not isinstance(text, str) or not all(label in text for label in SYNTHESIS_LABELS):
++        return text
++    value = text.replace("\r\n", "\n").replace("\r", "\n")
++    for label in SYNTHESIS_LABELS[1:]:
++        value = re.sub(r"[ \t]*(?:\\n[ \t]*)*(?=" + re.escape(label) + ")", "\n", value)
++    lines = []
++    for line in (part.strip() for part in value.split("\n")):
++        if not line:
++            continue
++        if lines and not line.startswith(SYNTHESIS_LABELS):
++            # A part the model carried on over another line stays one line.
++            lines[-1] = f"{lines[-1]} {line}"
++        else:
++            lines.append(line)
++    return "\n".join(lines)
++
++
++def synthesis_has_parts(text: Optional[str]) -> bool:
++    """Whether `text` is the three labelled parts, in order, one per line,
++    none of them empty."""
++    lines = (text or "").split("\n")
++    return len(lines) == len(SYNTHESIS_LABELS) and all(
++        line.startswith(label) and line[len(label):].strip()
++        for line, label in zip(lines, SYNTHESIS_LABELS))
++
+ 
+ def extract_json_block(text: str) -> Optional[str]:
+     """Pull the JSON object out of an LLM response.
+@@ -92,7 +149,10 @@ def parse_synthesis(text: str):
+         return None, "Response contained no JSON object."
+ 
+     try:
+-        payload = json.loads(block)
++        # strict=False lets a string hold a raw line break: `synthesis` is
++        # three lines, and a model that breaks them for real rather than
++        # writing \n has still said what was asked.
++        payload = json.loads(block, strict=False)
+     except json.JSONDecodeError as e:
+         return None, f"Response was not valid JSON: {e}"
+ 
+diff --git a/src/prompts/RunbookGenerator.md b/src/prompts/RunbookGenerator.md
+index 077f89c..80c0131 100644
+--- a/src/prompts/RunbookGenerator.md
++++ b/src/prompts/RunbookGenerator.md
+@@ -12,7 +12,7 @@ Your task is to analyze these casebooks, identify the common failure mode and th
+ ## Expected Output
+ Provide a strictly formatted JSON output with the following keys:
+ - `rejection_description`: A generic 1-2 sentence description of why packets with this reason code are rejected.
+-- `synthesis`: A generic 2-3 sentence explanation of the technical failure, mapped to the business rule.
++- `synthesis`: A generic summary in simple English, in three parts on three lines separated by `\n` in the string: `Request: <what the resident intended to do>`, `Why rejected: <the business rule the packet failed>` and `How to fix: <what the resident must do now>`.
+ - `action`: The exact action enum (e.g., `NEW_PACKET`, `REPLAY`, `MANUAL_REVIEW`) common across the sources.
+ - `resident_action`: A generic instruction for what the resident must do next.
+ 
+diff --git a/src/prompts/SynthesisAgent.md b/src/prompts/SynthesisAgent.md
+index d254031..ddbfc74 100644
+--- a/src/prompts/SynthesisAgent.md
++++ b/src/prompts/SynthesisAgent.md
+@@ -34,7 +34,7 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "<what the resident tried to do, where and why the packet failed, and the resolution, in simple English. MAXIMUM 3 sentences. It may give key details, but no personal data, as set out below.>",
++  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -64,12 +64,44 @@ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+ ### Writing `synthesis`
+-It is the summary of the case in simple English, at most 3 sentences: what
+-the resident tried to do, where and why the packet failed, and the resolution
+-the SERVICE POLICY gives for this case, without alternatives it does not give.
+-It may give the details that matter, such as what matched and the deciding
+-values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
+-birth, contact details and addresses.
++It is the case in simple English, for the operator and the resident, in
++three parts, in this order, each on a line of its own and starting with its
++label:
++
++    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
++    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
++    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++
++- Separate the parts with a line break, written `\n` inside the JSON string,
++  and put no other line break in the field: each part is shown on a line of
++  its own.
++- There is no limit on sentences. Give each part what it needs, in short and
++  simple sentences, and no more. Leave out the service's internal terms
++  (module, validator and reason code names) a resident would not know.
++- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++  Name the documents, forms and office when the SERVICE POLICY or the UIDAI
++  SOP guidance below names them, and add no alternative neither gives. When
++  the approved investigation does not establish a fact the fix depends on,
++  give the fix for each possible case in turn rather than guess. When the
++  action is MANUAL_REVIEW, say that the case has gone for a manual review
++  and that the resident need not act until it is done, unless the SERVICE
++  POLICY gives the resident something to do meanwhile.
++- Give the details that matter, such as what matched and the deciding
++  values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
++  birth, contact details and addresses.
++
++### UIDAI SOP guidance
++Your prompt may end with a section headed "UIDAI SOP guidance for this
++rejection": excerpts of UIDAI's Standard Operating Procedures and its list
++of acceptable documents, chosen for this packet's reason codes. When it is
++present, `How to fix` follows it for the case the approved investigation
++establishes: name the documents, the affidavit or declaration format (such
++as "an affidavit in the Annexure-I format"), how it must be signed, and
++where the resident must go. It tells how to fix the rejection and nothing
++more: it does not change why the packet was rejected, and none of its
++examples is a fact about this packet. When it and the SERVICE POLICY both
++speak to the fix, give both, such as the SERVICE POLICY's route through the
++regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index daad8ba..659434b 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -26,6 +26,10 @@ src/service_packs/
+     dlt.md                 optional: the SERVICE CONTEXT of the DLT lane's
+                              three agents for this service's dead-lettered
+                              records
++    sop.md                 optional: the service's operating procedures for
++                             the resident's fix, in sections by reason code;
++                             a packet's Synthesis is given the sections for
++                             its own codes (below)
+ ```
+ 
+ A prompt is the role's generic prompt from `src/prompts/` followed by these
+@@ -262,6 +266,41 @@ And by convention:
+   enrolment type means, and at "the SERVICE POLICY" for the terms. Put those
+   there.
+ 
++## `sop.md`: the procedures behind the resident's fix
++
++The policy says how to resolve a kind of rejection; the organisation's
++Standard Operating Procedures say exactly what the resident must bring --
++which document, which affidavit format, attested how, at which office. They
++are long, and each packet needs only the part for its own rejection, so they
++are in no system prompt. Instead the file is in sections:
++
++```
++## <title>
++Codes: <REASON_CODE>, <REASON_CODE>, ...
++<the procedure, as the Synthesis is to read it>
++```
++
++and a packet's Synthesis prompt ends with the sections whose `Codes:` line
++names any of its reason codes -- every code in its `errorData`, not only the
++first -- under the heading `### UIDAI SOP guidance for this rejection`
++(`prompt_composer.sop_sections`, `sop_guidance`). The generic Synthesis
++prompt says how to use it: the `How to fix` part of `synthesis` names the
++documents and forms it gives, for the case the approved investigation
++established. A packet none of whose codes a section names gets nothing.
++
++Text before the first section is for editors -- where the procedures were
++taken from and when -- and reaches no agent. The file passes the checks of
++every pack file, and `service_registry.parse_sop` at load: at least one
++section, a `Codes:` line naming reason codes as `errorReasonCode` carries
++them, text under it, no title twice, and the sections for any one code
++within `SERVICE_PACK_MAX_CHARS`. Like the other pack files it is a Langfuse
++prompt (`packs/<service>/sop`) under `PROMPT_SOURCE=langfuse`, and it is part
++of the pack's digest, so editing it moves the prompt fingerprint.
++
++`enu-demographic`'s is taken from UIDAI's SOPs for name and date-of-birth
++updates and its list of acceptable documents; its preamble names the
++versions.
++
+ ## Dead-lettered records (the DLT lane)
+ 
+ Every service dead-letters its records with the rejection lane's payload and
+diff --git a/src/service_packs/enu-demographic/investigator.md b/src/service_packs/enu-demographic/investigator.md
+index a0098c9..4d95ef3 100644
+--- a/src/service_packs/enu-demographic/investigator.md
++++ b/src/service_packs/enu-demographic/investigator.md
+@@ -19,6 +19,8 @@
+ ### Packet-specific facts to look for
+ For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
+ 
++The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group, NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
++
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+ - An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+diff --git a/src/service_packs/enu-demographic/sop.md b/src/service_packs/enu-demographic/sop.md
+new file mode 100644
+index 0000000..a74642c
+--- /dev/null
++++ b/src/service_packs/enu-demographic/sop.md
+@@ -0,0 +1,113 @@
++# enu-demographic: UIDAI procedures for the resident's fix
++
++Each section below is given to the Synthesis agent only for a packet whose
++reason codes include one that its `Codes:` line names, so that the
++"How to fix" part of its synthesis can name the documents, the affidavit or
++declaration and the office the procedures require. Text above the first
++section is for editors and reaches no agent. The format is checked at load
++(`service_registry.parse_sop`).
++
++Digested from:
++- Standard Operating Procedure (SOP) for updating name in Aadhaar, UIDAI
++  circular F.No. HQ-16024/4/2020-EU-I-HQ of September 2026, with its
++  Annexures A to F. It supersedes the name part of the Name and Gender
++  exception-handling SOP of October 2021.
++- Standard Operating Procedure for Date of Birth update in Aadhaar, F.No.
++  HQ-16022/2/2020-EU-II-HQ-Part(1) of 24 December 2025, with its Annexures I
++  to IIIA as amended by its corrigendum.
++- List of Acceptable Documents for Aadhaar Enrolment and Update: Lists I to
++  IV of Schedule II of the Aadhaar (Enrolment and Update) Regulations, 2016,
++  with their notes and the UIDAI certificate formats.
++
++Where a procedure and this service's own check differ, the section says so;
++the fix has to satisfy both.
++
++## How a name is written in Aadhaar
++Codes: RESIDENT_NAME_SPACE_SYNTAX_VALIDATION_FAILED, RESIDENT_NAME_PRE_POST_SPACE_SYNTAX_VALIDATION_FAILED, RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED, RESIDENT_NAME_BASIC_SYNTAX_VALIDATION_FAILED, RESIDENT_NAME_LENGTH_PROCESS_VALIDATION_FAILED, EXT_PKT_RES_NAME_DATA_EMPTY, HOF_NAME_LENGTH_SYNTAX_VALIDATION_FAILED, HOF_NAME_BASIC_SYNTAX_VALIDATION_FAILED, HOF_NAME_SYNTAX_VALIDATION_FAILED
++From the name update SOP (paragraphs 2 and 3) and the notes to the list of acceptable documents.
++- The name is recorded exactly as the supporting document gives it, with its spelling, order and abbreviations, and nothing is added to it.
++- It is written in block (English) letters, without "alias" or "urf", and without prefixes or titles (such as Shri, Smt, Mr, Ms, Dr, Prof, Justice, Retd), military ranks, designations, service names, awards or decorations.
++- Dots and other special characters are not permitted. Removing dots, or correcting capital letters that occur at random in the name, needs no document.
++- This service's own name check is looser than the SOP (it lets a single full stop and an apostrophe through). Whatever the check rejected, the fix is to capture the name again exactly as in the document, in English letters with single spaces between the words and no title, rank, dot or other special character, which meets both. The same applies to the head of family's name.
++
++## Name update: the document for each kind of change
++Codes: RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR, RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS, RESIDENT_DOCUMENT_NAME_MISMATCH_OPERATOR_FLOW, RESIDENT_NAME_UPDATE_LIMIT_EXCEED, RESIDENT_NAME_SIMILARITY_CHECK_FAILURE, RESIDENT_POI_DOCUMENT_INVALID
++From the name update SOP and its Annexure A. The new name is recorded exactly as the submitted document spells, orders and abbreviates it, and it is compared with every name the resident has had in Aadhaar.
++- Minor change (expanding initials or shortening a name to initials; adding or dropping a middle name or surname; changing the order of the names; correcting the English spelling of a name that sounds the same, such as Pooja to Puja; or any mix of these): a Proof of Identity (PoI) in the new name. For a child under 18 whose name is updated through the head of family: the applicable Proof of Relationship (PoR), a birth certificate or a legal guardianship document bearing the new name.
++- Data-entry error (the name was entered wrongly in Aadhaar although the document given then had it right): an affidavit in the Annexure-B format (adult) or the Annexure-C format (minor), with a PoI or PoR. It is accepted only if the requested name matches the name in the document UIDAI already holds; otherwise it is rejected.
++- Error in the regional-language name only (the English name is right): a PoI.
++- A woman's surname after marriage or divorce: an affidavit in the Annexure-D format, with a PoI such as the marriage certificate or the divorce decree (with a PoI bearing the old name and a photograph when the certificate or decree has no photograph).
++- Change of name with a change of gender: the applicable PoI. The transgender identity card or certificate issued under the Transgender Persons (Protection of Rights) Act, 2019 is accepted for a change of gender and of the full name.
++- A child under 18 named "Baby of ..." getting a name through the head of family: the applicable PoR. The first change to a full name is allowed on the birth certificate.
++- Dropping a rank, designation, title or other prefix: a PoI.
++- Correcting random capital letters, or removing dots: no document.
++- Removing "urf" or "alias" and keeping one of the two names: an affidavit in the Annexure-E format with a PoI (adult), or in the Annexure-F format with a PoI or PoR (minor).
++- Major Name Change (a complete change of name, or of identity): only a Gazette Notification of the name change, as the PoI. Without one the request is liable to be rejected.
++- UIDAI verifies that the PoI, the PoR, the affidavit and the Gazette Notification are genuine.
++- A name update beyond the number Regulation 19(3) allows is made only under this SOP's process.
++- Reading the codes: RESIDENT_POI_INVALID_MAJOR and RESIDENT_POI_INVALID_MINOR mean the document is not one allowed for a major or a minor change, as the name check classed the change; RESIDENT_DOCUMENT_NAME_MISMATCH_OPERATOR_FLOW is the data-entry-error case; the codes ending POSTMARRAIGE_DIVORCE, GENDER_CHANGE, RLE_MAJOR, RLE_MINOR (regional-language error), REMOVAL_SALUTATION and REMOVAL_ALIAS are the change of that kind; RESIDENT_NAME_UPDATE_LIMIT_EXCEED means the allowed name updates are used up.
++
++## Gender update
++Codes: RESIDENT_GENDER_UPDATE_LIMIT_EXCEED, RESIDENT_POI_INVALID_GENDER_CHANGE
++From the notes to List IV of the list of acceptable documents.
++- A gender update beyond the number Regulation 19(3) allows is made only under UIDAI's process for name and gender updates by exception.
++- The transgender identity card or certificate issued under the Transgender Persons (Protection of Rights) Act, 2019 is accepted as Proof of Identity, Proof of Address, Proof of Relationship and proof of date of birth, and for a change of gender together with the full name.
++
++## Date of birth update: the document for each case
++Codes: RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE, RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE, RESIDENT_DOCUMENT_MISMATCH_OPERATOR_FLOW, RESIDENT_POB_DOCUMENT_INVALID, RESIDENT_DOB_UPDATE_LIMIT_EXCEED, RESIDENT_DOB_TYPE_CHANGE_INVALID, RESIDENT_POB_NOT_FOUND_FOR_THE_STATUS_UPDATE, NRI_U18_DOB_UPDATE_POB_INVALID, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, EXT_PKT_POB_DATA_MISSING
++From the SOP for date of birth (DOB) update, with its corrigendum. The procedures call the proof of date of birth PDB; this service calls it POB. PoI and PoR are the proofs of identity and of relationship. A person has one DOB and a birth certificate is its legal proof: once a birth certificate has been the PDB, no further DOB update is expected in normal circumstances.
++- First DOB update, with the DOB in Aadhaar "declared" or "approximate" (or "verified" while no PDB is on record): under 18, a birth certificate only (an NRI under 18: a birth certificate or an Indian passport); 18 or over, any PDB in the list of acceptable documents. If a birth certificate was given earlier as the PDB or the PoR, the case of a DOB verified on a birth certificate applies instead.
++- DOB "verified" on a birth certificate: only the corrected birth certificate with the same Birth Registration Number (BRN), issued by the same registrar, with an affidavit in the Annexure-I format (Annexure-IA for a child). Any other document, or a birth certificate with another BRN or from another registrar, is rejected, at any age.
++- DOB "verified" on another PDB (residents 18 and over; this route is not for children under 18): a corrected version of the same document that is still a valid PDB, or a birth certificate, with an Annexure-I affidavit. The corrected version must come from the same issuing authority, with the same description, year and details except the DOB: a mark sheet from sitting the exam again in a later year is not the same document. If the earlier document is no longer a valid PDB, only a birth certificate is accepted.
++- A woman whose name changed after marriage may give a PDB issued before the marriage, with proof of the name change: Aadhaar in the old name, a marriage certificate with both names, or another acceptable PoI.
++- Operator error (the DOB in Aadhaar differs from the PDB given earlier, and the request is for that document's DOB): give the same document again if it is still a valid PDB; if it is no longer valid, or the resident no longer has it, a self-declaration in the Annexure-II format (Annexure-IIA for a child). UIDAI checks the document given at the enrolment or the earlier update to confirm the error.
++- A subsequent DOB update (any after the first since enrolment), at any age, for residents and NRIs alike: only a birth certificate (when the earlier PDB was not one) or the corrected birth certificate with the same BRN from the same registrar (when it was), with an Annexure-I affidavit (Annexure-IA for a child).
++- Resident foreigners: a DOB update only to correct an operator error, to the DOB in their PoI-cum-PDB document, with an Annexure-II self-declaration. No other ground is accepted.
++- Reading the codes: RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE mean the PDB is not one the case allows (tell a first from a subsequent update by the resident's completed DOB updates, not by the code's name); RESIDENT_DOCUMENT_MISMATCH_OPERATOR_FLOW is the operator-error case; RESIDENT_DOB_TYPE_CHANGE_INVALID and RESIDENT_POB_NOT_FOUND_FOR_THE_STATUS_UPDATE mean a DOB can only be changed to "verified", and only with a PDB; RESIDENT_DOB_UPDATE_LIMIT_EXCEED means the allowed DOB updates are used up, so a further one is a subsequent update that also needs the approval the SERVICE POLICY names; RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE means the resident must complete the mandatory biometric update before the DOB can be updated.
++
++## Date of birth changes that alter the age at enrolment, and reactivation
++Codes: RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_FRAUD_FOR_SUDDEN_TRANSITION_TO_ADULT, RESIDENT_DOCUMENT_MISMATCH_REACTIVATION_FLOW, RESIDENT_UID_STATUS_INVALID
++From the SOP for date of birth (DOB) update: its cases 3 and 4, and the reactivation of a deactivated Aadhaar. PDB is the proof of date of birth.
++- Enrolled at 0 to 5 years: a DOB update that would make the resident older than 5 on the enrolment date is treated as fraud, because the resident was enrolled without biometrics. The request is rejected and the Aadhaar may be deactivated or omitted; legal action may be taken against the resident (or the parent or guardian) and an operator who colluded.
++- Enrolled at 5 to 18 years: a DOB update that would make the resident 18 or older on the enrolment date is treated as fraud, because the resident was enrolled as a minor (and, where the State portal operated, bypassed the State's verification). The request is rejected and the Aadhaar may be deactivated; legal action may be taken against the resident, the person posing as head of family and an operator who colluded.
++- A resident who once gave a false or fraudulently obtained PDB has one last opportunity to correct the DOB: the Aadhaar is deactivated when this comes to light, and an FIR may be lodged.
++- An Aadhaar deactivated for these cases, or for a fraudulent PDB, is reactivated with the correct DOB only through the concerned UIDAI Regional Office: a full biometric update (face, iris and fingerprints), an online-verifiable birth certificate (unless the registrar of births concerned does not issue online-verifiable certificates) and an affidavit in the Annexure-III format (Annexure-IIIA for a child), at an Aadhaar Seva Kendra or a Government centre the Regional Office designates. In the 5 to 18 case the matter also goes to the State portal for verification first.
++- Reading the codes: RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT and RESIDENT_DOB_FRAUD_FOR_SUDDEN_TRANSITION_TO_ADULT mean the requested DOB changes the resident's age group on the enrolment date (the Aadhaar may also have been suspended or cancelled); RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE means this kind of request may not change the DOB of a resident first enrolled under 5, or move a resident enrolled at 5 to 18 to 18 or over on the enrolment date; RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE belongs here when the requested DOB moves the resident from the 5 to 18 group to 18 or over; RESIDENT_UID_STATUS_INVALID belongs here only when the status is a deactivation for suspected fraud in an age-group change; RESIDENT_DOCUMENT_MISMATCH_REACTIVATION_FLOW means the PDB given for a reactivation is not one a reactivation allows.
++
++## Documents accepted for an update (List IV)
++Codes: RESIDENT_POI_DOCUMENT_INVALID, RESIDENT_POA_DOCUMENT_INVALID, RESIDENT_POB_DOCUMENT_INVALID, RESIDENT_HOF_DOCUMENT_INVALID, RESIDENT_POF_DOCUMENT_INVALID, RESIDENT_DOCUMENT_PROVIDED_INVALID, RESIDENT_DOCUMENT_PROVIDED_INACTIVE, RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR, RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE, RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE, RESIDENT_POB_NOT_FOUND_FOR_THE_STATUS_UPDATE, RESIDENT_DOCUMENT_MISMATCH_REACTIVATION_FLOW, RESIDENT_HOF_ABSENT_FOR_CHILD_UPDATE, EXT_PKT_POI_DATA_MISSING, EXT_PKT_POA_DATA_MISSING, EXT_PKT_POB_DATA_MISSING
++From List IV of the list of acceptable documents, for an Aadhaar holder of any age. It is for an update (enrolment type U) or a reactivation (Z); a new enrolment (N) uses the next section.
++- Every document must be currently valid, issued to the resident and in the resident's name, verifiable from its source, and not declared by its issuer to be no proof of what it is given for. A PoI must show the name and a photograph; a PoR the names of the resident and the head of family. The name and the DOB must be the same in every PoI, PoR and PDB given.
++- Proof of Identity (PoI): Indian passport; ration or PDS photo card or e-ration card; voter identity card or e-voter card shown online by the Election Commission; driving licence; service photo identity card, or pensioner or freedom fighter photo identity card or pension payment order (Central or State Government, PSU, regulatory or statutory body); Kisan photo passbook; CGHS, ECHS, ESIC or medi-claim card (Government or PSU); MGNREGA or NREGS job card with a State domicile certificate; marriage certificate or divorce decree (with a PoI in the old name and a photograph when it has no photograph); SC, ST or OBC certificate; mark sheet or certificate of a recognised board, university or institution; transgender identity card or certificate; Gazette notification (for a change of the first name or the full name); UIDAI standard certificate from a gazetted officer of NACO or a State Health Department, the Project Director of a State AIDS Control Society (or nominee), or a District Child Protection Officer; the certificate of a registered shelter home's head with the District Social Welfare Officer (destitute persons with disability); Prisoner Induction Document.
++- Proof of Address (PoA): Indian passport; ration card; voter card; service or pensioner photo identity card or pension payment order; Kisan photo passbook; shelter-home certificate; MGNREGA job card with domicile certificate; marriage certificate; SC, ST or OBC certificate; transgender identity card; bank or post office passbook with name and photograph (cross-stamped and signed by the official); bank, credit card or post office account statement (stamped and signed, not older than 3 months); electricity, water, gas, landline, post-paid mobile or broadband bill (not older than 3 months); property tax receipt (not older than 1 year); registered sale agreement or gift deed, or a rent, lease or leave and licence agreement; Government or PSU accommodation allotment letter (not older than 1 year); life or medical insurance policy (within 1 year of issue); Prisoner Induction Document; UIDAI standard certificate from an MP, MLA, MLC or municipal councillor, a Group A gazetted or EPFO officer, a Tehsildar or Group B gazetted officer, a gazetted officer of NACO or a State Health Department, a District Child Protection Officer, the head of a recognised educational institution (for its own students), or a village panchayat head, secretary or revenue officer (rural areas). A resident with no PoA can update the address through the head of family, on the head of family's self-declaration in the UIDAI format (valid for 3 months).
++- The UIDAI standard certificate is valid for 3 months from its issue date. It is printed on plain A4 paper in the UIDAI format and filled in capital letters with no overwriting, with the issue date, the resident's signature or thumb impression, a recent colour photograph cross-signed and cross-stamped by the certifier, and the certifier's details, signature and stamp. A blank issue date, an expired certificate or overwriting gets it rejected.
++- Proof of Relationship (PoR): Indian passport; ration card; pensioner photo identity card or pension payment order; MGNREGA job card with domicile certificate; marriage certificate; SC, ST or OBC certificate; mark sheet; transgender identity card; birth certificate; legal guardianship document (from a Government authority or a court); and, only to share an immediate family member's address, that member's self-declaration.
++- Proof of date of birth (PDB): Indian passport; service photo identity card; pensioner or freedom fighter photo identity card or pension payment order; mark sheet or certificate of a recognised board or university; transgender identity card or certificate; birth certificate issued under the Registration of Births and Deaths Act, 1969. Which of these a DOB update accepts follows the DOB rules: a birth certificate only under 18.
++- Foreign nationals, OCI cardholders, Long Term Visa holders and Nepal or Bhutan nationals: the PoI and PDB is the foreign passport with the OCI card, the Nepal or Bhutan passport or citizenship certificate (their voter card and the mission's photo identity certificate are not PDB), the Long Term Visa, the foreign passport with a valid visa, or the FRRO or FRO registration certificate or residential permit; the PoA is the Long Term Visa or the FRRO or FRO document, or any PoA above.
++
++## Documents for a new enrolment (Lists I to III)
++Codes: RESIDENT_POI_DOCUMENT_INVALID, RESIDENT_POA_DOCUMENT_INVALID, RESIDENT_POB_DOCUMENT_INVALID, RESIDENT_HOF_DOCUMENT_INVALID, RESIDENT_POF_DOCUMENT_INVALID, RESIDENT_DOCUMENT_PROVIDED_INVALID, RESIDENT_DOCUMENT_PROVIDED_INACTIVE, EXT_PKT_POI_DATA_MISSING, EXT_PKT_POA_DATA_MISSING, EXT_PKT_POB_DATA_MISSING
++From Lists I to III of the list of acceptable documents, for a new enrolment (enrolment type N) only. PoI, PoA, PoR and PDB are the proofs of identity, address, relationship and date of birth. The validity rules of an update apply, and the documents must be in the name of the person enrolling.
++- Under 5 (List I): enrolment through the head of family is mandatory, except for children in a Child Care Institution and foreign nationals. The birth certificate is both the PoR and the PDB (for an NRI child the Indian passport may be both); a legal guardianship document is a PoR but not a PDB. A child in a Child Care Institution: the District Child Protection Officer's UIDAI standard certificate with the order of placement (Form 18 of the Juvenile Justice Model Rules) as PoI and PoA.
++- 5 to under 18 (List II): enrolment through the head of family is encouraged; without a head of family or a PoR, enrolment on a PoI, a PoA and a PDB. Birth certificate: PoR and PDB only. Indian passport and transgender identity card: PoI, PoA, PoR and PDB. Domicile certificate, and SC, ST or OBC certificate: PoI, PoA and PoR, not PDB. Legal guardianship document: PoR only. District Child Protection Officer's certificate: PoI and PoA.
++- 18 and over (List III): PoI and PoA: Indian passport, ration card, voter card, service or pensioner photo identity card or pension payment order, shelter-home certificate, MGNREGA job card with domicile certificate, SC, ST or OBC certificate, transgender identity card, the certificate of a gazetted officer of NACO or a State Health Department, Prisoner Induction Document. PoI only: driving licence; CGHS, ECHS, ESIC or medi-claim card; mark sheet. PoA only: the UIDAI standard certificates of an MP, MLA, MLC or councillor, a Group A gazetted or EPFO officer, a Tehsildar or Group B gazetted officer, the head of a recognised educational institution and a village panchayat head, secretary or revenue officer; electricity, water, gas, landline, post-paid mobile or broadband bill (not older than 3 months); sale or gift deed, or rent, lease or leave and licence agreement; allotment letter (not older than 1 year); insurance policy (within 1 year of issue). PDB: Indian passport, service or pensioner photo identity card or pension payment order, mark sheet, transgender identity card, birth certificate. PoR, for a person with a legal guardian: the legal guardianship document.
++- Foreign nationals who have stayed in India 182 days or more in the 12 months before, OCI cardholders, Long Term Visa holders and Nepal or Bhutan nationals: the same documents as for an update.
++
++## Head of family (HoF) based enrolment and update
++Codes: RESIDENT_HOF_DETAILS_NOT_FOUND, RESIDENT_HOF_MASTER_DATA_NOT_FOUND, RESIDENT_HOF_NOT_AUTHORIZED, RESIDENT_HOF_AGE_INVALID, RESIDENT_HOF_UID_STATUS_INVALID, RESIDENT_HOF_RELATION_TYPE_VALIDATION_FAILED, RESIDENT_HOF_ASSOCIATION_LIMIT_EXCEED, HOF_RELATION_TYPE_NOT_VALID_FOR_CHILD_RESIDENT, HOF_RELATION_TYPE_NOT_VALID_FOR_RESIDENT, RESIDENT_RELATIONS_TO_HOF_GENDER_MISMATCH, HOF_UID_SAME_AS_RESIDENT_UID, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID, RESIDENT_HOF_ABSENT_FOR_CHILD_UPDATE, RESIDENT_HOF_DOCUMENT_INVALID, EXT_PKT_HOF_TYPE_DATA_MISSING, EXT_PKT_HOF_NAME_DATA_MISSING, EXT_PKT_RELATION_TYPE_DATA_MISSING
++From the notes to the list of acceptable documents. PoR is the proof of relationship.
++- The head of family must already hold a valid Aadhaar. Either parent, or the legal guardian, can be the head of family.
++- The Aadhaar numbers of both parents are needed; when the child lives with one parent only, or with a legal guardian, that person's alone.
++- One parent or the legal guardian must authenticate with biometrics.
++- The head of family's address becomes the address in the resident's Aadhaar.
++- The PoR must name both the resident and the head of family: for a child under 5 the birth certificate, otherwise a PoR from the list, such as a legal guardianship document issued by a Government authority or a court.
++- A minor's name may be changed in minor ways through the head of family (adding, dropping or changing the surname, a change of spelling that sounds the same, expanding or shortening, with the primary name unchanged) on a birth certificate or legal guardianship document bearing the new name. A "Baby of ..." name may be changed to a full name the first time on a birth certificate.
++
++## Affidavit and self-declaration formats
++Codes: RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR, RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_REMOVAL_ALIAS, RESIDENT_DOCUMENT_NAME_MISMATCH_OPERATOR_FLOW, RESIDENT_NAME_UPDATE_LIMIT_EXCEED, RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE, RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE, RESIDENT_DOCUMENT_MISMATCH_OPERATOR_FLOW, RESIDENT_POB_DOCUMENT_INVALID, RESIDENT_DOB_UPDATE_LIMIT_EXCEED, RESIDENT_DOCUMENT_MISMATCH_REACTIVATION_FLOW, RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT
++From the annexures of the name update SOP and the DOB update SOP.
++- The affidavits are printed on non-judicial stamp paper of at least Rs 10, and signed and attested before a Judicial Magistrate, an Executive Magistrate or a Notary Public.
++- Which format: Annexure-B (adult) or C (minor) for a name entered wrongly through a data-entry error; Annexure-D for a change of surname after marriage or divorce; Annexure-E (adult) or F (minor) for removing "urf" or "alias"; Annexure-I (adult) or IA (child, sworn by the parent or guardian) for a DOB update where the DOB is verified, and for a subsequent DOB update; Annexure-III (adult) or IIIA (child) to reactivate an Aadhaar deactivated over the DOB.
++- The DOB affidavits (Annexures I and IA) also record that no further DOB update will be sought.
++- Annexures II (adult) and IIA (child, signed by the parent or guardian) are self-declarations for a DOB entered wrongly by the operator: they name the document given earlier, its number and date, and the DOB it showed. Unlike the affidavits, their format asks for no stamp paper or attestation.
++- Each format warns that a false declaration or a document that is not genuine can lead to the Aadhaar being deactivated; the affidavits add prosecution.
+diff --git a/src/service_packs/enu-demographic/synthesis.md b/src/service_packs/enu-demographic/synthesis.md
+index 1cf682a..e999860 100644
+--- a/src/service_packs/enu-demographic/synthesis.md
++++ b/src/service_packs/enu-demographic/synthesis.md
+@@ -10,8 +10,10 @@
+ 2. **DEMOGRAPHIC UPDATE (U)**: The same field checks against the resident's existing record, plus the UID status, the update limits and the document rules for the kind of change.
+ 3. **REACTIVATION (Z)**: Like an update, with the reactivation proof-of-birth list.
+ 
+-### Writing the resolution
+-- Name the field the resident tried to enrol or change, the check it failed, and what the resident must bring or correct: for a document code, which document type (POI, POA, POB or POR) and that it must be valid for their age group and request.
+-- For an update limit, say the resident has already used the allowed updates of that field and that a further change needs an approved exception through the regional office.
++### Writing the synthesis
++- `Request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
++- `Why rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
++- `How to fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
++- For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
+diff --git a/src/utils/service_registry.py b/src/utils/service_registry.py
+index a2e4013..db80d53 100644
+--- a/src/utils/service_registry.py
++++ b/src/utils/service_registry.py
+@@ -85,7 +85,15 @@ ROLE_FILES = {"investigator": "investigator.md", "reviewer": "reviewer.md",
+ #: the generic ones. `policy.md` is not given to them: it is written for
+ #: business-rule rejections, and a dead-lettered record is a code failure.
+ DLT_FILE = "dlt.md"
+-PACK_TEXT_FILES = (POLICY_FILE, *ROLE_FILES.values(), LEARNED_RULES_FILE, DLT_FILE)
++#: The service's Standard Operating Procedures for the resident's fix:
++#: sections, each for the reason codes its `Codes:` line names (`parse_sop`).
++#: Optional. In no system prompt: the sections naming one of a packet's
++#: reason codes are added to that packet's Synthesis prompt
++#: (prompt_composer.sop_guidance), so a packet is shown the procedure for
++#: its own rejection and none of the others.
++SOP_FILE = "sop.md"
++PACK_TEXT_FILES = (POLICY_FILE, *ROLE_FILES.values(), LEARNED_RULES_FILE, DLT_FILE,
++                   SOP_FILE)
+ 
+ ENV_PACK_MAX_CHARS = "SERVICE_PACK_MAX_CHARS"
+ DEFAULT_PACK_MAX_CHARS = 20000
+@@ -708,6 +716,19 @@ def _pack_shape_errors(name: str, texts: dict) -> list:
+     if len(texts.get(DLT_FILE, "")) > limit:
+         errors.append(f"{name}/{DLT_FILE} is {len(texts[DLT_FILE])} characters, "
+                       f"over {ENV_PACK_MAX_CHARS} ({limit}).")
++    if SOP_FILE in texts:
++        sections, sop_errors = parse_sop(texts[SOP_FILE])
++        errors.extend(f"{name}/{SOP_FILE}: {error}" for error in sop_errors)
++        # No prompt is given the whole file, only the sections for its
++        # packet's codes, so the limit is on what one code brings in.
++        per_code: dict = {}
++        for section in sections:
++            for code in section.codes:
++                per_code[code] = per_code.get(code, 0) + len(section.body)
++        for code, size in sorted(per_code.items()):
++            if size > limit:
++                errors.append(f"{name}/{SOP_FILE}: the sections for {code} are "
++                              f"{size} characters, over {ENV_PACK_MAX_CHARS} ({limit}).")
+     shared = len(texts.get(POLICY_FILE, ""))
+     for role, filename in ROLE_FILES.items():
+         size = shared + len(texts.get(filename, ""))
+@@ -720,6 +741,76 @@ def _pack_shape_errors(name: str, texts: dict) -> list:
+     return errors
+ 
+ 
++@dataclass(frozen=True)
++class SopSection:
++    """One section of a pack's `sop.md`."""
++    title: str
++    #: The reason codes the section is for, as `errorReasonCode` carries them.
++    codes: tuple
++    body: str
++
++
++_SOP_HEADING = "## "
++_SOP_CODES = "Codes:"
++_SOP_CODE = re.compile(r"^[A-Z][A-Z0-9_]*$")
++
++
++def parse_sop(text: str) -> tuple:
++    """(sections, errors) of a pack's `sop.md`.
++
++    Each section starts at a line `## <title>`; its first line that is not
++    blank is `Codes: <CODE>, <CODE>, ...`, the reason codes it is for, and
++    the rest, which may not be empty, is what the Synthesis is shown. Text
++    before the first section is for whoever edits the file and is shown to
++    no agent. A file with no section, a section with no codes or no text, a
++    code that is not one, and two sections with one title are errors.
++    """
++    sections, errors = [], []
++    current = None
++    for line in (text or "").splitlines():
++        if line.startswith(_SOP_HEADING):
++            current = {"title": line[len(_SOP_HEADING):].strip(), "codes": None,
++                       "lines": []}
++            sections.append(current)
++        elif current is not None:
++            if current["codes"] is None and line.strip():
++                current["codes"] = line.strip()
++            elif current["codes"] is not None:
++                current["lines"].append(line)
++
++    parsed, titles = [], set()
++    for section in sections:
++        title = section["title"]
++        label = f"section {title!r}"
++        if not title:
++            errors.append("a section has no title")
++        elif title in titles:
++            errors.append(f"{label} appears twice")
++        titles.add(title)
++
++        codes_line = section["codes"] or ""
++        if not codes_line.startswith(_SOP_CODES):
++            errors.append(f"{label} does not start with a '{_SOP_CODES}' line")
++            continue
++        codes = tuple(code.strip() for code in codes_line[len(_SOP_CODES):].split(","))
++        if not any(codes):
++            errors.append(f"{label} names no reason code")
++            continue
++        bad = [code for code in codes if not _SOP_CODE.match(code)]
++        if bad:
++            errors.append(f"{label} names {bad}, which are not reason codes")
++            continue
++        body = "\n".join(section["lines"]).strip()
++        if not body:
++            errors.append(f"{label} has no text")
++            continue
++        parsed.append(SopSection(title=title, codes=codes, body=body))
++
++    if not sections:
++        errors.append(f"has no section: each starts with a line '{_SOP_HEADING}<title>'")
++    return tuple(parsed), errors
++
++
+ # ======================================================================
+ # Checks across packs
+ # ======================================================================
+diff --git a/tests/fixtures/casebooks/rejection_1.3.json b/tests/fixtures/casebooks/rejection_1.3.json
+index 3db4aca..88e2d0a 100644
+--- a/tests/fixtures/casebooks/rejection_1.3.json
++++ b/tests/fixtures/casebooks/rejection_1.3.json
+@@ -48,7 +48,7 @@
+     },
+     "resolution": {
+         "source": "agent",
+-        "synthesis": "The resident attempted a new enrolment, but their fingerprints and iris matched an existing Aadhaar holder: 2 True Duplicate candidates resolved to 1 unique EID. The rejection was correct and prevents a duplicate Aadhaar being issued. The resident should retrieve their existing Aadhaar through the Regional Office rather than enrolling again.",
++        "synthesis": "Request: The resident tried to enrol for a new Aadhaar.\nWhy rejected: Their fingerprints and iris matched an existing Aadhaar holder: 2 True Duplicate candidates resolved to 1 unique EID, so issuing another Aadhaar would create a duplicate.\nHow to fix: The resident should not enrol again, and should retrieve their existing Aadhaar through the Regional Office.",
+         "action": "RO_APPROVAL",
+         "resident_action": "RO_APPLICATION",
+         "confidence": 0.85,
+diff --git a/tests/fixtures/composed_prompts/_default/synthesis.md b/tests/fixtures/composed_prompts/_default/synthesis.md
+index ee42f0c..b5018f9 100644
+--- a/tests/fixtures/composed_prompts/_default/synthesis.md
++++ b/tests/fixtures/composed_prompts/_default/synthesis.md
+@@ -34,7 +34,7 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "<what the resident tried to do, where and why the packet failed, and the resolution, in simple English. MAXIMUM 3 sentences. It may give key details, but no personal data, as set out below.>",
++  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -64,12 +64,44 @@ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+ ### Writing `synthesis`
+-It is the summary of the case in simple English, at most 3 sentences: what
+-the resident tried to do, where and why the packet failed, and the resolution
+-the SERVICE POLICY gives for this case, without alternatives it does not give.
+-It may give the details that matter, such as what matched and the deciding
+-values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
+-birth, contact details and addresses.
++It is the case in simple English, for the operator and the resident, in
++three parts, in this order, each on a line of its own and starting with its
++label:
++
++    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
++    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
++    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++
++- Separate the parts with a line break, written `\n` inside the JSON string,
++  and put no other line break in the field: each part is shown on a line of
++  its own.
++- There is no limit on sentences. Give each part what it needs, in short and
++  simple sentences, and no more. Leave out the service's internal terms
++  (module, validator and reason code names) a resident would not know.
++- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++  Name the documents, forms and office when the SERVICE POLICY or the UIDAI
++  SOP guidance below names them, and add no alternative neither gives. When
++  the approved investigation does not establish a fact the fix depends on,
++  give the fix for each possible case in turn rather than guess. When the
++  action is MANUAL_REVIEW, say that the case has gone for a manual review
++  and that the resident need not act until it is done, unless the SERVICE
++  POLICY gives the resident something to do meanwhile.
++- Give the details that matter, such as what matched and the deciding
++  values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
++  birth, contact details and addresses.
++
++### UIDAI SOP guidance
++Your prompt may end with a section headed "UIDAI SOP guidance for this
++rejection": excerpts of UIDAI's Standard Operating Procedures and its list
++of acceptable documents, chosen for this packet's reason codes. When it is
++present, `How to fix` follows it for the case the approved investigation
++establishes: name the documents, the affidavit or declaration format (such
++as "an affidavit in the Annexure-I format"), how it must be signed, and
++where the resident must go. It tells how to fix the rejection and nothing
++more: it does not change why the packet was rejected, and none of its
++examples is a fact about this packet. When it and the SERVICE POLICY both
++speak to the fix, give both, such as the SERVICE POLICY's route through the
++regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+diff --git a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+index 1c89564..a977cb0 100644
+--- a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+@@ -34,7 +34,7 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "<what the resident tried to do, where and why the packet failed, and the resolution, in simple English. MAXIMUM 3 sentences. It may give key details, but no personal data, as set out below.>",
++  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -64,12 +64,44 @@ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+ ### Writing `synthesis`
+-It is the summary of the case in simple English, at most 3 sentences: what
+-the resident tried to do, where and why the packet failed, and the resolution
+-the SERVICE POLICY gives for this case, without alternatives it does not give.
+-It may give the details that matter, such as what matched and the deciding
+-values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
+-birth, contact details and addresses.
++It is the case in simple English, for the operator and the resident, in
++three parts, in this order, each on a line of its own and starting with its
++label:
++
++    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
++    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
++    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++
++- Separate the parts with a line break, written `\n` inside the JSON string,
++  and put no other line break in the field: each part is shown on a line of
++  its own.
++- There is no limit on sentences. Give each part what it needs, in short and
++  simple sentences, and no more. Leave out the service's internal terms
++  (module, validator and reason code names) a resident would not know.
++- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++  Name the documents, forms and office when the SERVICE POLICY or the UIDAI
++  SOP guidance below names them, and add no alternative neither gives. When
++  the approved investigation does not establish a fact the fix depends on,
++  give the fix for each possible case in turn rather than guess. When the
++  action is MANUAL_REVIEW, say that the case has gone for a manual review
++  and that the resident need not act until it is done, unless the SERVICE
++  POLICY gives the resident something to do meanwhile.
++- Give the details that matter, such as what matched and the deciding
++  values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
++  birth, contact details and addresses.
++
++### UIDAI SOP guidance
++Your prompt may end with a section headed "UIDAI SOP guidance for this
++rejection": excerpts of UIDAI's Standard Operating Procedures and its list
++of acceptable documents, chosen for this packet's reason codes. When it is
++present, `How to fix` follows it for the case the approved investigation
++establishes: name the documents, the affidavit or declaration format (such
++as "an affidavit in the Annexure-I format"), how it must be signed, and
++where the resident must go. It tells how to fix the rejection and nothing
++more: it does not change why the packet was rejected, and none of its
++examples is a fact about this packet. When it and the SERVICE POLICY both
++speak to the fix, give both, such as the SERVICE POLICY's route through the
++regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/investigator.md b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+index ecfada6..114d3b8 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/investigator.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+@@ -189,6 +189,8 @@ Pass your detailed technical findings and DB rule analysis to the ReviewerAgent.
+ ### Packet-specific facts to look for
+ For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
+ 
++The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group, NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
++
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+ - An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+index 6518938..8695c95 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+@@ -34,7 +34,7 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "<what the resident tried to do, where and why the packet failed, and the resolution, in simple English. MAXIMUM 3 sentences. It may give key details, but no personal data, as set out below.>",
++  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -64,12 +64,44 @@ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+ ### Writing `synthesis`
+-It is the summary of the case in simple English, at most 3 sentences: what
+-the resident tried to do, where and why the packet failed, and the resolution
+-the SERVICE POLICY gives for this case, without alternatives it does not give.
+-It may give the details that matter, such as what matched and the deciding
+-values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
+-birth, contact details and addresses.
++It is the case in simple English, for the operator and the resident, in
++three parts, in this order, each on a line of its own and starting with its
++label:
++
++    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
++    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
++    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++
++- Separate the parts with a line break, written `\n` inside the JSON string,
++  and put no other line break in the field: each part is shown on a line of
++  its own.
++- There is no limit on sentences. Give each part what it needs, in short and
++  simple sentences, and no more. Leave out the service's internal terms
++  (module, validator and reason code names) a resident would not know.
++- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++  Name the documents, forms and office when the SERVICE POLICY or the UIDAI
++  SOP guidance below names them, and add no alternative neither gives. When
++  the approved investigation does not establish a fact the fix depends on,
++  give the fix for each possible case in turn rather than guess. When the
++  action is MANUAL_REVIEW, say that the case has gone for a manual review
++  and that the resident need not act until it is done, unless the SERVICE
++  POLICY gives the resident something to do meanwhile.
++- Give the details that matter, such as what matched and the deciding
++  values, but no personal data: leave out EIDs, UIDs, VIDs, names, dates of
++  birth, contact details and addresses.
++
++### UIDAI SOP guidance
++Your prompt may end with a section headed "UIDAI SOP guidance for this
++rejection": excerpts of UIDAI's Standard Operating Procedures and its list
++of acceptable documents, chosen for this packet's reason codes. When it is
++present, `How to fix` follows it for the case the approved investigation
++establishes: name the documents, the affidavit or declaration format (such
++as "an affidavit in the Annexure-I format"), how it must be signed, and
++where the resident must go. It tells how to fix the rejection and nothing
++more: it does not change why the packet was rejected, and none of its
++examples is a fact about this packet. When it and the SERVICE POLICY both
++speak to the fix, give both, such as the SERVICE POLICY's route through the
++regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+@@ -111,9 +143,11 @@ admitted uncertainty.
+ 2. **DEMOGRAPHIC UPDATE (U)**: The same field checks against the resident's existing record, plus the UID status, the update limits and the document rules for the kind of change.
+ 3. **REACTIVATION (Z)**: Like an update, with the reactivation proof-of-birth list.
+ 
+-### Writing the resolution
+-- Name the field the resident tried to enrol or change, the check it failed, and what the resident must bring or correct: for a document code, which document type (POI, POA, POB or POR) and that it must be valid for their age group and request.
+-- For an update limit, say the resident has already used the allowed updates of that field and that a further change needs an approved exception through the regional office.
++### Writing the synthesis
++- `Request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
++- `Why rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
++- `How to fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
++- For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
+ 
+diff --git a/tests/test_prompt_store.py b/tests/test_prompt_store.py
+index 29e1716..0e7f781 100644
+--- a/tests/test_prompt_store.py
++++ b/tests/test_prompt_store.py
+@@ -179,7 +179,7 @@ def test_every_prompt_file_is_one_langfuse_prompt(store):
+         "packs/enu-biometric/reviewer", "packs/enu-biometric/synthesis",
+         "packs/enu-demographic/policy", "packs/enu-demographic/investigator",
+         "packs/enu-demographic/reviewer", "packs/enu-demographic/synthesis",
+-        "packs/enu-demographic/dlt",
++        "packs/enu-demographic/dlt", "packs/enu-demographic/sop",
+     ]
+     assert len(set(names)) == len(names)
+ 
+@@ -747,19 +747,19 @@ def test_comparing_uploads_nothing(upload, langfuse, capsys):
+     level = sdk.level
+     assert upload([]) == 1
+     assert langfuse.created == []
+-    assert "18 new" in capsys.readouterr().out
++    assert "19 new" in capsys.readouterr().out
+     # The SDK's warnings are quieted for the run only.
+     assert sdk.level == level
+ 
+ 
+ def test_apply_publishes_everything_once_and_verifies(upload, langfuse, capsys):
+     assert upload(["--apply"]) == 0
+-    assert len(langfuse.created) == 18
++    assert len(langfuse.created) == 19
+     assert all(message.startswith("Uploaded from src/") for _, message in langfuse.created)
+-    assert "All 18 prompts in Langfuse match the repository" in capsys.readouterr().out
++    assert "All 19 prompts in Langfuse match the repository" in capsys.readouterr().out
+     # Twice creates nothing.
+     assert upload(["--apply"]) == 0
+-    assert len(langfuse.created) == 18
++    assert len(langfuse.created) == 19
+     # And the service then boots on them.
+     prompt_store.activate()
+ 
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index e2b593a..f5b5951 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -100,7 +100,7 @@ def test_the_pack_describes_the_service():
+     assert found.consumer_groups == ("enu-demographic-cg",)
+     assert found.java_packages == ("com.uidai.enu.demo",)
+     assert set(found.texts) == {"policy.md", "investigator.md", "reviewer.md",
+-                                "synthesis.md", "dlt.md"}
++                                "synthesis.md", "dlt.md", "sop.md"}
+ 
+ 
+ def test_the_investigator_is_given_the_tool_for_every_service_and_its_own():
+@@ -317,3 +317,87 @@ def test_the_services_decision_lines_are_kept(line):
+ 
+ def test_a_caller_with_no_service_is_not_given_the_services_words():
+     assert not log_scope.unscoped().decision_vocabulary.search("Demographic Validations Passed")
++
++
++# ======================================================================
++# The procedures behind the resident's fix (sop.md)
++# ======================================================================
++
++def _sop_sections():
++    sections, errors = sr.parse_sop(sr.pack(DEMO).texts[sr.SOP_FILE])
++    assert errors == []
++    return sections
++
++
++def test_every_code_the_procedures_name_is_one_of_the_services():
++    """A misspelt code would leave its section shown to no packet, silently."""
++    known = set(_mapped(DEMO)) | set(_documented())
++    named = {code for section in _sop_sections() for code in section.codes}
++
++    assert sorted(named - known) == []
++
++
++@pytest.mark.parametrize("code, titles", [
++    ("RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE",
++     ["Date of birth update: the document for each case",
++      "Documents accepted for an update (List IV)",
++      "Affidavit and self-declaration formats"]),
++    ("RESIDENT_POI_INVALID_MAJOR",
++     ["Name update: the document for each kind of change",
++      "Documents accepted for an update (List IV)",
++      "Affidavit and self-declaration formats"]),
++    ("RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE",
++     ["Name update: the document for each kind of change",
++      "Affidavit and self-declaration formats"]),
++    ("PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT",
++     ["Date of birth changes that alter the age at enrolment, and reactivation",
++      "Affidavit and self-declaration formats"]),
++    ("RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED", ["How a name is written in Aadhaar"]),
++    ("RESIDENT_HOF_AGE_INVALID", ["Head of family (HoF) based enrolment and update"]),
++    ("RESIDENT_MOBILE_ASSOCIATION_LIMIT_EXCEED", []),
++])
++def test_a_code_is_given_the_procedures_for_its_case(code, titles):
++    assert [s.title for s in prompt_composer.sop_sections(DEMO, [code])] == titles
++
++
++@pytest.mark.parametrize("code, rule", [
++    # Name update SOP, Annexure A: a Major Name Change needs the Gazette.
++    ("RESIDENT_POI_INVALID_MAJOR", "only a Gazette Notification of the name change"),
++    # ... a data-entry error, the Annexure-B or C affidavit.
++    ("RESIDENT_DOCUMENT_NAME_MISMATCH_OPERATOR_FLOW", "Annexure-B format (adult)"),
++    # DOB SOP: a birth certificate verified DOB is corrected on the same BRN.
++    ("RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE",
++     "same Birth Registration Number (BRN), issued by the same registrar"),
++    # ... under 18, a birth certificate only.
++    ("RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE", "under 18, a birth certificate only"),
++    # ... an operator error, the Annexure-II self-declaration.
++    ("RESIDENT_DOCUMENT_MISMATCH_OPERATOR_FLOW", "Annexure-II format"),
++    # ... reactivation through the Regional Office.
++    ("RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED",
++     "only through the concerned UIDAI Regional Office"),
++    # The affidavits' formalities.
++    ("RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE", "non-judicial stamp paper of at least Rs 10"),
++    # List IV: a bill as proof of address is at most 3 months old.
++    ("RESIDENT_POA_DOCUMENT_INVALID", "bill (not older than 3 months)"),
++])
++def test_the_procedures_carry_the_rule_a_code_needs(code, rule):
++    sections = prompt_composer.sop_sections(DEMO, [code])
++
++    assert rule in prompt_composer.sop_guidance(sections, [code])
++
++
++def test_a_synthesis_prompt_is_given_the_procedures_for_every_code_of_the_packet():
++    codes = ["RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED", "RESIDENT_HOF_AGE_INVALID"]
++    guidance = prompt_composer.sop_guidance(prompt_composer.sop_sections(DEMO, codes), codes)
++
++    assert guidance.startswith(f"\n\n{prompt_composer.SOP_GUIDANCE_HEADING}\n")
++    assert "#### How a name is written in Aadhaar" in guidance
++    assert "#### Head of family (HoF) based enrolment and update" in guidance
++    # The editors' preamble is not procedure.
++    assert "Digested from" not in guidance
++
++
++def test_no_other_service_is_given_the_procedures():
++    assert prompt_composer.sop_sections(BIO, ["RESIDENT_POI_DOCUMENT_INVALID"]) == ()
++    assert prompt_composer.sop_sections(sr.DEFAULT_PACK,
++                                        ["RESIDENT_POI_DOCUMENT_INVALID"]) == ()
+diff --git a/tests/test_service_prompts.py b/tests/test_service_prompts.py
+index 434f132..9352d2b 100644
+--- a/tests/test_service_prompts.py
++++ b/tests/test_service_prompts.py
+@@ -126,12 +126,15 @@ REWRITTEN_DIRECT = {
+             'that rejected the packet, how this packet met it, and every packet-specific '
+             'fact behind it, written as set out below>",',
+             "### Writing `rejection_description`"],
++        # synthesis is three labelled parts, one per line, with no sentence
++        # limit: what the resident intended, why the packet was rejected, and
++        # how to fix it -- the casebook's readers render each part as a line.
+         '  "synthesis": "<what did the resident intend to do, when and where did the '
+         'packet fail or deviate from the intended result, and the resolution. MAXIMUM 2 '
+         'to 3 sentences. Be extremely concise.>",': [
+-            '  "synthesis": "<what the resident tried to do, where and why the packet '
+-            'failed, and the resolution, in simple English. MAXIMUM 3 sentences. It may '
+-            'give key details, but no personal data, as set out below.>",',
++            '  "synthesis": "Request: <what the resident intended to do>\\nWhy rejected: '
++            '<why the packet was rejected>\\nHow to fix: <what the resident must do now '
++            'to fix it>",',
+             "### Writing `synthesis`"],
+         "unreadable. Say so in `rejection_description` and keep `confidence` at or": [
+             "unreadable. Leave that out of `rejection_description`, but keep `confidence` "
+@@ -491,6 +494,61 @@ def test_a_pack_over_the_size_cap_is_an_error(tmp_path, monkeypatch):
+     assert any("composed for the synthesis is" in error for error in registry.errors)
+ 
+ 
++_SOP = ("Notes for editors.\n\n"
++        "## Fixing a document\nCodes: CODE_A, CODE_B\nBring the right document.\n\n"
++        "## Fixing a name\nCodes: CODE_B\nWrite the name as in the document.\n")
++
++
++def test_the_procedures_are_read_in_sections_by_code():
++    sections, errors = sr.parse_sop(_SOP)
++
++    assert errors == []
++    assert [(s.title, s.codes, s.body) for s in sections] == [
++        ("Fixing a document", ("CODE_A", "CODE_B"), "Bring the right document."),
++        ("Fixing a name", ("CODE_B",), "Write the name as in the document.")]
++
++
++@pytest.mark.parametrize("text, expected", [
++    ("Only notes, no section.", "has no section"),
++    ("## A\nBring it.\n", "section 'A' does not start with a 'Codes:' line"),
++    ("## A\nCodes: \nBring it.\n", "section 'A' names no reason code"),
++    ("## A\nCodes: CODE_A, not a code\nBring it.\n", "section 'A' names ['not a code']"),
++    ("## A\nCodes: CODE_A\n\n", "section 'A' has no text"),
++    ("## A\nCodes: CODE_A\nOne.\n## A\nCodes: CODE_B\nTwo.\n", "section 'A' appears twice"),
++    ("## \nCodes: CODE_A\nOne.\n", "a section has no title"),
++])
++def test_malformed_procedures_are_an_error(tmp_path, text, expected):
++    registry = sr.load(_pack_dir(tmp_path, {"sop.md": text}))
++
++    assert any(error.startswith(f"svc-one/sop.md: {expected}")
++               for error in registry.errors), registry.errors
++    assert "svc-one" not in registry.packs
++
++
++def test_the_procedures_size_cap_is_on_what_one_code_brings_in(tmp_path, monkeypatch):
++    """No prompt is given the whole file, only the sections for its codes."""
++    monkeypatch.setenv(sr.ENV_PACK_MAX_CHARS, "60")
++    text = ("## A\nCodes: CODE_A\n" + "a" * 40 + "\n\n"
++            "## B\nCodes: CODE_B\n" + "b" * 40 + "\n")
++    assert sr.load(_pack_dir(tmp_path, {"sop.md": text})).errors == ()
++
++    sr.reset()
++    shared = text.replace("Codes: CODE_B", "Codes: CODE_A, CODE_B")
++    registry = sr.load(_pack_dir(tmp_path / "again", {"sop.md": shared}))
++    assert any("the sections for CODE_A are 80 characters" in error
++               for error in registry.errors), registry.errors
++
++
++def test_the_procedures_are_in_no_system_prompt(tmp_path, monkeypatch):
++    monkeypatch.setattr(paths, "SERVICE_PACKS_DIR", _pack_dir(tmp_path, {"sop.md": _SOP}))
++
++    for role in prompt_composer.ROLE_PROMPTS:
++        assert "Bring the right document" not in \
++            prompt_composer.compose_system_prompt(role, "svc-one")
++    assert [s.title for s in prompt_composer.sop_sections("svc-one", ["CODE_A"])] == \
++        ["Fixing a document"]
++
++
+ def test_learned_rules_reach_the_investigator_only(tmp_path, monkeypatch):
+     root = _pack_dir(tmp_path, {"learned_rules.md": "- CRITICAL RULE: pack rule"})
+     monkeypatch.setattr(paths, "SERVICE_PACKS_DIR", root)
+diff --git a/tests/test_synthesis_parts.py b/tests/test_synthesis_parts.py
+new file mode 100644
+index 0000000..c090708
+--- /dev/null
++++ b/tests/test_synthesis_parts.py
+@@ -0,0 +1,280 @@
++"""
++`synthesis` in three labelled parts, and the procedures behind the third.
++
++The casebook's readers take `synthesis` as one plain string and render each
++of its lines on a line of its own, so the field is three lines: what the
++resident intended to do, why the packet was rejected, and how to fix it.
++The parser puts a slipped layout right; a reply still without the parts is
++kept and counted, never escalated. A packet whose pack has procedures for its
++reason codes has them in its Synthesis prompt.
++"""
++import json
++
++import pytest
++from langchain_core.messages import AIMessage
++
++import src.core.agent_orchestrator as orch
++from src.core import prompt_composer
++from src.models.synthesis import (
++    SYNTHESIS_LABELS,
++    SynthesisResult,
++    apply_confidence_policy,
++    normalise_synthesis,
++    parse_synthesis,
++    synthesis_has_parts,
++)
++from src.utils import metrics, service_registry as sr
++
++PARTS = ("Request: The resident asked to correct their date of birth.\n"
++         "Why rejected: A second correction needs a birth certificate.\n"
++         "How to fix: Bring the birth certificate with an Annexure-I affidavit.")
++
++
++# ======================================================================
++# The layout
++# ======================================================================
++
++def test_the_labels_are_the_three_parts_in_order():
++    assert SYNTHESIS_LABELS == ("Request:", "Why rejected:", "How to fix:")
++
++
++@pytest.mark.parametrize("written", [
++    PARTS,
++    PARTS.replace("\n", " "),                  # all three on one line
++    PARTS.replace("\n", "\\n"),                # a line break escaped twice
++    PARTS.replace("\n", "\r\n\r\n"),           # blank lines, Windows breaks
++    PARTS.replace("\n", "\n   ") + "\n",       # stray indentation and an end break
++])
++def test_a_slipped_layout_is_put_right(written):
++    assert normalise_synthesis(written) == PARTS
++    assert synthesis_has_parts(normalise_synthesis(written))
++
++
++def test_a_part_carried_over_two_lines_stays_one_line():
++    written = PARTS.replace("needs a birth certificate.",
++                            "needs a birth\ncertificate.")
++
++    assert normalise_synthesis(written) == PARTS
++
++
++@pytest.mark.parametrize("written", [
++    "The resident asked for something and it was rejected.",
++    "Request: a.\nHow to fix: c.",
++    "ESCALATED TO HUMAN REVIEW (invalid agent output).",
++])
++def test_a_text_without_the_three_labels_is_left_as_written(written):
++    assert normalise_synthesis(written) == written
++    assert not synthesis_has_parts(written)
++
++
++def test_putting_it_right_twice_changes_nothing():
++    once = normalise_synthesis(PARTS.replace("\n", " "))
++
++    assert normalise_synthesis(once) == once
++
++
++@pytest.mark.parametrize("text", [
++    PARTS.replace("Why rejected: A second correction needs a birth certificate.",
++                  "Why rejected:"),
++    "\n".join(reversed(PARTS.split("\n"))),
++    "",
++    None,
++])
++def test_parts_that_are_empty_or_out_of_order_are_not_the_layout(text):
++    assert not synthesis_has_parts(text)
++
++
++# ======================================================================
++# The contract
++# ======================================================================
++
++def _reply(synthesis: str, raw: bool = False) -> str:
++    text = json.dumps({"rejection_description": "d", "synthesis": synthesis,
++                       "action": "RESIDENT_PACKET_RESUBMIT",
++                       "resident_action": "NEW_PACKET_WITH_DIFFERENT_ARTIFACTS"})
++    return text.replace("\\n", "\n") if raw else text
++
++
++def test_the_parts_survive_the_json_round_trip():
++    parsed, error = parse_synthesis(_reply(PARTS))
++
++    assert error is None
++    assert parsed.synthesis == PARTS
++    assert json.loads(parsed.model_dump_json())["synthesis"] == PARTS
++
++
++def test_a_raw_line_break_inside_the_string_is_accepted():
++    """JSON forbids one; a model that breaks the lines for real has still
++    said what was asked."""
++    parsed, error = parse_synthesis(_reply(PARTS, raw=True))
++
++    assert error is None
++    assert parsed.synthesis == PARTS
++
++
++def test_the_model_normalises_however_it_is_built():
++    result = SynthesisResult(rejection_description="d", synthesis=PARTS.replace("\n", " "),
++                             action="MANUAL_REVIEW", resident_action="PENDING")
++
++    assert result.synthesis == PARTS
++
++
++def test_an_abstention_keeps_the_three_lines(monkeypatch):
++    monkeypatch.setenv("SYNTHESIS_CONFIDENCE_THRESHOLD", "0.9")
++    result = SynthesisResult(rejection_description="d", synthesis=PARTS,
++                             action="RESIDENT_PACKET_RESUBMIT",
++                             resident_action="NEW_PACKET", confidence=0.5)
++
++    updated, abstained, _ = apply_confidence_policy(result, logs="a line")
++
++    assert abstained
++    assert updated.synthesis.startswith("ESCALATED (low confidence). Request: ")
++    assert len(updated.synthesis.split("\n")) == 3
++
++
++def test_the_prompt_asks_for_the_parts_and_no_sentence_limit():
++    prompt = prompt_composer.generic_prompt("synthesis")
++
++    assert ('"synthesis": "Request: <what the resident intended to do>\\nWhy rejected: '
++            '<why the packet was rejected>\\nHow to fix: <what the resident must do now '
++            'to fix it>"') in prompt
++    assert "There is no limit on sentences." in prompt
++    assert "MAXIMUM 3 sentences" not in prompt
++    assert "at most 3 sentences" not in prompt
++
++
++# ======================================================================
++# The Synthesis node
++# ======================================================================
++
++class _Recorder:
++    def __init__(self, reply):
++        self.reply = reply
++        self.prompts = []
++
++    def invoke(self, request):
++        self.prompts.append(request["messages"][-1].content)
++        return {"messages": [AIMessage(content=self.reply)]}
++
++
++class _Counter:
++    def __init__(self):
++        self.seen = []
++
++    def labels(self, **labels):
++        self.seen.append(labels)
++        return self
++
++    def inc(self, *_a, **_k):
++        pass
++
++
++def _synthesize(monkeypatch, agent):
++    from unittest.mock import MagicMock
++
++    monkeypatch.setattr(orch, "_agent", None)
++    monkeypatch.setattr(orch, "get_llm", lambda _tier: MagicMock())
++    monkeypatch.setattr(orch, "build_agent", lambda *a, **k: agent)
++    monkeypatch.setattr(orch, "get_checkpointer", lambda: None)
++    return orch._build_agent().builder.nodes["synthesize"].runnable.func
++
++
++def _state(pack, *codes):
++    return {"payload": {"eventId": "evt-1", "packetMetaData": {"enrolmentType": "U"},
++                        "packetExecutionSummary": {"errorData": [
++                            {"type": "BUSINESS_EXCEPTION", "errorReasonCode": code}
++                            for code in codes]}},
++            "service_pack": pack, "pilot": False, "logs": "a log line",
++            "investigation": "the approved findings", "retry_count": 1}
++
++
++@pytest.fixture(autouse=True)
++def _fresh_registry():
++    sr.reset()
++    yield
++    sr.reset()
++
++
++def test_a_demographic_packet_is_given_the_procedures_for_each_of_its_codes(monkeypatch):
++    agent = _Recorder(_reply(PARTS))
++    synthesize = _synthesize(monkeypatch, agent)
++
++    synthesize(_state("enu-demographic", "RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED",
++                      "RESIDENT_HOF_AGE_INVALID", "RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED"))
++    prompt = agent.prompts[0]
++
++    assert prompt.startswith("Create the final JSON casebook based strictly on this "
++                             "approved investigation:\nthe approved findings\n\n"
++                             f"{prompt_composer.SOP_GUIDANCE_HEADING}\n")
++    assert ("chosen for the reason codes RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED, "
++            "RESIDENT_HOF_AGE_INVALID.") in prompt
++    assert "#### How a name is written in Aadhaar" in prompt
++    assert "#### Head of family (HoF) based enrolment and update" in prompt
++    assert "#### Date of birth update" not in prompt
++
++
++@pytest.mark.parametrize("pack, code", [
++    ("enu-biometric", "RESIDENT_POI_DOCUMENT_INVALID"),
++    ("enu-demographic", "RESIDENT_MOBILE_ASSOCIATION_LIMIT_EXCEED"),
++])
++def test_a_packet_with_no_procedures_for_its_codes_is_given_none(monkeypatch, pack, code):
++    agent = _Recorder(_reply(PARTS))
++    synthesize = _synthesize(monkeypatch, agent)
++
++    synthesize(_state(pack, code))
++
++    assert agent.prompts[0] == ("Create the final JSON casebook based strictly on "
++                                "this approved investigation:\nthe approved findings")
++
++
++def test_procedures_that_cannot_be_read_cost_the_section_not_the_packet(monkeypatch):
++    def broken(*_a, **_k):
++        raise RuntimeError("no snapshot")
++
++    monkeypatch.setattr(prompt_composer, "sop_sections", broken)
++    agent = _Recorder(_reply(PARTS))
++    synthesize = _synthesize(monkeypatch, agent)
++
++    result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
++
++    assert prompt_composer.SOP_GUIDANCE_HEADING not in agent.prompts[0]
++    assert json.loads(result["synthesis"])["synthesis"] == PARTS
++
++
++@pytest.mark.parametrize("synthesis, counted", [
++    (PARTS, False),
++    (PARTS.replace("\n", " "), False),                   # put right by the parser
++    ("The resident asked; it failed; bring a document.", True),
++])
++def test_a_reply_without_the_parts_is_kept_and_counted(monkeypatch, synthesis, counted):
++    calls = _Counter()
++    monkeypatch.setattr(metrics, "LLM_CALLS", calls)
++    agent = _Recorder(_reply(synthesis))
++    synthesize = _synthesize(monkeypatch, agent)
++
++    result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
++    written = json.loads(result["synthesis"])
++
++    assert len(agent.prompts) == 1, "no extra call is made for the layout"
++    assert written["action"] == "RESIDENT_PACKET_RESUBMIT"
++    assert written["synthesis"] == normalise_synthesis(synthesis)
++    unstructured = [labels for labels in calls.seen
++                    if labels.get("outcome") == "unstructured"]
++    assert bool(unstructured) is counted
++    assert all(labels["node"] == "synthesis" for labels in unstructured)
++
++
++def test_the_repair_prompt_restates_the_parts(monkeypatch):
++    class _TwoReplies(_Recorder):
++        def invoke(self, request):
++            self.prompts.append(request["messages"][-1].content)
++            reply = "not json" if len(self.prompts) == 1 else _reply(PARTS)
++            return {"messages": [AIMessage(content=reply)]}
++
++    agent = _TwoReplies("")
++    synthesize = _synthesize(monkeypatch, agent)
++
++    result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
++
++    assert "'Request: <what the resident intended to do>'" in agent.prompts[1]
++    assert json.loads(result["synthesis"])["synthesis"] == PARTS
