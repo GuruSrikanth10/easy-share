@@ -1,0 +1,3659 @@
+diff --git a/.env.example b/.env.example
+index c9bb651..9fac497 100644
+--- a/.env.example
++++ b/.env.example
+@@ -116,11 +116,13 @@ AGENT_DB_RULES_PASSWORD=
+ # =============================================================================
+ # The services
+ # =============================================================================
+-# One block per service key: a gRPC read API the tools call. A service is off
+-# unless its ..._ENABLED is true; while it is off its tools are not listed and
+-# nothing calls it. While it is on, TARGET is required, or the server refuses
+-# to start. The channel is plain-text gRPC, as the ENU services serve it
+-# inside the cluster, and never goes through a proxy.
++# One block per service key: a gRPC or HTTP read API the tools call. A
++# service is off unless its ..._ENABLED is true; while it is off its tools
++# are not listed and nothing calls it. While it is on, a gRPC service needs
++# its TARGET and an HTTP service its URL, or the server refuses to start.
++# Neither kind ever goes through a proxy, whatever HTTP_PROXY, HTTPS_PROXY
++# or ALL_PROXY say. A gRPC channel is plain text, as the ENU services serve
++# gRPC inside the cluster.
+ #
+ # Optional for every key, with their defaults:
+ #   AGENT_SVC_<KEY>_TIMEOUT_SECONDS=10      the deadline of each call
+@@ -140,6 +142,16 @@ AGENT_DB_RULES_PASSWORD=
+ AGENT_SVC_RISA_ENABLED=false
+ AGENT_SVC_RISA_TARGET=
+ 
++# --- packet_extractor: the packet-extractor API, which reads a packet by refId
++# Tools: demo_get_packet_details. Its own switch alone: it needs neither the
++# process DB nor RISA.
++# URL is the API's base URL, http:// or https://, with no query or fragment,
++# e.g. http://<service>.<namespace>:<port>; the tool calls
++# <URL>/readPacket/v4.1?refId=<refId>. HTTP, not gRPC: a host:port alone, as
++# a TARGET is, is refused at boot. Redirects are not followed.
++AGENT_SVC_PACKET_EXTRACTOR_ENABLED=false
++AGENT_SVC_PACKET_EXTRACTOR_URL=
++
+ # =============================================================================
+ # Redaction of tool results (the names packet-CRM uses for its logs)
+ # =============================================================================
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index b3b9986..3e8409c 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -8,9 +8,10 @@ to run and deploy it; PLAN.md, what is done and what is left.
+ One process per pod: uvicorn serving a Starlette app built by the MCP SDK
+ (`mcp` 2.2.0, `MCPServer`), behind a bearer-token check. It lists the tools
+ whose databases and services are switched on, and runs them against MySQL
+-through read-only sessions, or against a gRPC read API (resident-info-search-
+-api, for enu-demographic's tools). It holds no state between requests: any
+-replica answers any request.
++through read-only sessions, or against a read API: over gRPC
++(resident-info-search-api) or HTTP (the packet-extractor API), for
++enu-demographic's tools. It holds no state between requests: any replica
++answers any request.
+ 
+ ```
+ caller (packet-CRM's mcp_client)
+@@ -27,25 +28,29 @@ server.audited(entry)  -- deadline, call record, audit line, metrics
+    v
+ registry wrapper  -- an exception becomes a "failed and returned no data" line
+    v
+-tool function (tools/...)  -- fixed SELECTs or named gRPC calls, redaction
+-   |                                        |
+-   v                                        v
+-database.Database  -- breaker, retry,      grpc_services.GrpcService  -- breaker,
+-pool, READ ONLY session, caps              retry of UNAVAILABLE, deadline, caps
+-   v                                        v
+-MySQL                                      gRPC service (resident-info-search-api)
++tool function (tools/...)  -- fixed SELECTs or named calls, redaction
++   |                          |                           |
++   v                          v                           v
++database.Database          grpc_services.GrpcService   http_services.HttpService
++  breaker, retry, pool,      breaker, retry of           breaker, retry when
++  READ ONLY session, caps    UNAVAILABLE, deadline,      unreachable, deadline,
++                             caps                        body limit, caps
++   v                          v                           v
++MySQL                      gRPC service                HTTP service
++                           (resident-info-search-api)  (packet-extractor API)
+ ```
+ 
+ ## 2. Modules
+ 
+ | Module | Holds |
+ |---|---|
+-| `server.py` | `build_server` (registers every enabled tool, wrapped by `audited`; `/health`, `/ready`, `/metrics`), `build_app` (the SDK's app behind `BearerAuth`), `boot_errors`, `serve`, `listing`, `run_tool` |
++| `server.py` | `build_server` (registers every enabled tool, wrapped by `audited`; `/health`, `/ready`, `/metrics`), `build_app` (the SDK's app behind `BearerAuth`), `boot_errors`, `serve`, `listing`, `run_tool`, `services` (every declared service, gRPC and HTTP) |
+ | `auth.py` | `CallerTokens` (the tokens file, reloaded when it changes), `BearerAuth` (ASGI middleware), the caller context variable |
+ | `audit.py` | the audit lines, `outcome_of` |
+ | `registry.py` | `Toolset`, `@agent_tool`, `Tool` (in-process run with the SDK's argument model), discovery of `tools/` |
+ | `database.py` | `declare` / `Database` (one per key), `CallRecord` / `recording`, `fit` (the output cap), argument and value helpers, `redact` |
+ | `grpc_services.py` | `declare` / `GrpcService` (one per service key): the channel, breaker, retry, deadline, failure lines; `NotFound`, `CallFailed` |
++| `http_services.py` | `declare` / `HttpService` (one per service key): the client, breaker, retry, deadline, body limit, JSON body, failure lines; `Endpoint`, `NotFound`, `CallFailed`, `UnusableAnswer` |
+ | `protos/` | the vendored .proto files of the services the tools call, one subpackage per service, and the Python generated from them (`scripts/generate_protos.py`) |
+ | `redaction.py` | `redact_text` and the personal-data keys, copied from packet-CRM's log pipeline |
+ | `resilience.py` | the lock-free `CircuitBreaker`, `retry_transient`, `is_access_denied` |
+@@ -55,7 +60,7 @@ MySQL                                      gRPC service (resident-info-search-ap
+ | `tools/common/` | `request_tracker.py`, `rules.py` |
+ | `tools/_refid_index.py` | index_master and the read of one refId's entry, for enu-biometric's toolsets that resolve a refId to its UID |
+ | `tools/enu_biometric/` | enu-biometric's tools; modules starting with `_` are helpers that declare a database key and its toolset |
+-| `tools/enu_demographic/` | enu-demographic's tools, which call resident-info-search-api; `_risa.py` declares the service key and the toolset, and reads a refId's UID from request_tracker |
++| `tools/enu_demographic/` | enu-demographic's tools, which call resident-info-search-api and the packet-extractor API; `_risa.py` declares RISA's service key and toolset, and reads a refId's UID from request_tracker; `_packet_extractor.py` declares the packet-extractor API's, and `packet_details.py` holds the allowlist its tool copies |
+ 
+ ## 3. The contract
+ 
+@@ -74,7 +79,7 @@ hashes it into its prompt fingerprint (its MULTI_SERVICE_PLAN.md D13). So:
+ - `tests/contract/tools_listing.json` pins the listing with every database
+   and service on. The 17 tools that came from packet-CRM (commit 432ed04)
+   list there exactly as packet-CRM's server listed them;
+-  `get_rules_by_reason_code` and enu-demographic's five `demo_` tools were
++  `get_rules_by_reason_code` and enu-demographic's six `demo_` tools were
+   added here.
+ - Results are text. A lookup that did not run is one line ending "This is an
+   evidence gap, not a finding.", returned as an ordinary result (`isError`
+@@ -95,12 +100,12 @@ hashes it into its prompt fingerprint (its MULTI_SERVICE_PLAN.md D13). So:
+    timed-out line at once (`abandon_on_cancel`); the thread finishes its
+    lookup, bounded by the connect and read timeouts, and its answer is
+    dropped.
+-4. The tool runs its lookups through `Database.attempt` / `run_lookup`, or
+-   its calls through `GrpcService.attempt` / `run_lookup`. Each statement or
+-   call goes through the key's breaker, then a retry of transient errors,
+-   then the pool or the channel. The layers note in the record which
+-   databases and services the call tried, how many rows it read, and, when
+-   a lookup did not run, why.
++4. The tool runs its lookups through `Database.attempt` / `run_lookup`, or its
++   calls through `GrpcService`'s or `HttpService`'s `attempt` / `run_lookup`.
++   Each statement or call goes through the key's breaker, then a retry of
++   transient errors, then the pool, the channel or the client. The layers note
++   in the record which databases and services the call tried, how many rows it
++   read, and, when a lookup did not run, why.
+ 5. `audited` works out the outcome (`audit.outcome_of`: the noted outcome,
+    else the registry's failure line, else `found: false`, else ok), writes
+    the audit line and counts the call.
+@@ -135,7 +140,7 @@ failures, for 60 s).
+   left out, and cuts the text only as a last resort. The rules tool does
+   neither: it returns every rule or a line saying why none were returned.
+ 
+-## 6. The service layer
++## 6. The gRPC service layer
+ 
+ For a system of record the tools reach through its own read API rather
+ than its tables: enu-demographic's tools call resident-info-search-api
+@@ -191,7 +196,7 @@ calls the key: one channel, one breaker (open after 3 failures, for 60 s).
+   demographic update's refId need not be in the index, since
+   enu-demographic takes the UID from the packet itself.
+ - **Nothing held back, nothing redacted (since 2026-12-15).** The `demo_`
+-  tools return the UID and whatever RISA sends, but the photos (section 7).
++  tools return the UID and whatever RISA sends, but the photos (section 8).
+   GetResidentInfo reads one table per top-level name in its field mask, and
+   a table with no row for the UID fails the whole call, so
+   `demo_get_uid_status` makes two calls: every field of the master row
+@@ -213,7 +218,77 @@ calls the key: one channel, one breaker (open after 3 failures, for 60 s).
+   column, which `demo_get_update_history` returns, the UID once rather than
+   per row.
+ 
+-## 7. Redaction
++## 7. The HTTP service layer
++
++For a system of record whose read API speaks HTTP and JSON rather than
++gRPC: `demo_get_packet_details` calls the packet-extractor API, which reads
++an ENU packet by its refId. `http_services.py` is `grpc_services.py`'s
++counterpart, with the same shape (`declare`, `services`, `validate`, and
++`call`, `attempt`, `run_lookup` and `finish` on the service) and the same
++guarantees; `grpc_services.py` is unchanged by it. One `HttpService` per
++service key, made by `http_services.declare` and shared by every toolset
++that calls the key: one client (one connection pool), one breaker (open
++after 3 failures, for 60 s).
++
++- **Endpoints.** A call names an `Endpoint` the tool module fixes: a name,
++  which the logs and the metrics give as the call's method (`readPacket`),
++  and a plain absolute path under the service's URL (`/readPacket/v4.1`),
++  both checked when the endpoint is made. GET only. The only other part of
++  a request is its query parameters, text the tool checked, which the
++  client encodes: no part of a URL is built from text by hand.
++- **Settings.** `AGENT_SVC_<KEY>_*`, the gRPC services' namespace: ENABLED,
++  URL (the base URL, http:// or https://), TIMEOUT_SECONDS (10),
++  MAX_OUTPUT_CHARS (16000). A key is off until `..._ENABLED`; `validate`
++  makes the boot fail when one is on without a URL, or with one that is not
++  a base URL (a host:port alone, as a gRPC TARGET is; a query; a fragment).
++  The value is never quoted: a URL can carry a password.
++- **Client.** `httpx2` (mcp brings it; pinned in requirements.txt), made on
++  first use with `trust_env=False`, so HTTP_PROXY, HTTPS_PROXY and
++  ALL_PROXY never reroute a call, and following no redirect. Every call has
++  a deadline for the whole call, the body included, not only for each wait
++  on the network, and reads a body up to `MAX_BODY_BYTES` (32 MiB).
++- **Answers.** A 2xx body is JSON, returned parsed: an empty body as None,
++  and JSON text quoted as one JSON string (a service that hands its JSON to
++  its converter as a String) parsed a second time. A body that is not JSON
++  is a failure. A tool that cannot use what the service answered raises
++  `UnusableAnswer`, which `attempt` reports as a failure in the tool's own
++  words, with no value from the answer.
++- **Failures.** `call` raises `NotFound` for a 404, an answer the tool
++  reports as found false, and `CallFailed` for anything else. `attempt`
++  turns every failure into its line: switched off, invalid argument,
++  breaker open, refused call (401, 403), past the deadline, failed (naming
++  the HTTP status, or what went wrong: not JSON, a body over the limit, the
++  client's exception). Only a call that could not reach the service -- no
++  connection, or one that broke before the answer was read -- is retried,
++  twice, 2 to 10 s apart, as gRPC's UNAVAILABLE is. A 404, any other 4xx
++  but 408 and 429, a refused call and a body over the limit do not count
++  against the breaker: the service answered.
++- **Quiet.** Neither the request nor the body is logged, and a failed
++  call's body is not even read. A failure is logged with its method, its
++  HTTP status and the `X-Request-Id` sent with the call (a new uuid4 per
++  attempt); a call that got no answer at all, with the client's own text as
++  `reason`, redacted and cut at 300 characters, which says why (a name that
++  does not resolve, a refused connection).
++- **The packet, allowlisted.** readPacket answers with the whole packet:
++  the resident profile, and beside it the biometric captures, the photos,
++  the document scans, and the operator's, the centre's and the client's
++  audit data. `demo_get_packet_details` copies only the fields its
++  allowlist names (`packet_details._allowlisted`): every one is present,
++  null when the packet holds no value for it, and each object comes
++  without the packet's `valid` schema flags. Nothing is redacted, as with
++  the other `demo_` tools (section 8): the allowlist is what keeps the rest
++  out. The refId must be letters, digits and hyphens, checked before any
++  call, and a packet whose `referenceId` is not the refId asked for is
++  never returned. What the API answers for a refId it has no packet for is
++  not known yet, so a 404, an empty or `null` body and an answer without
++  `packet` are each found false. The update bitmap (`bitmapInd`) and the
++  enums (`mode`, `linkIdType`) are returned raw; `_risa.BIT_NAMES` is there
++  to decode the bitmap later.
++- **No UID, no other key.** The tool takes the refId alone, so unlike the
++  RISA tools it answers for a new enrolment, which has no UID yet, and it
++  is served on the API's own switch alone, without the process DB or RISA.
++
++## 8. Redaction
+ 
+ `database.redact` is applied by each tool to what it returns (not by the
+ layer, and not by the rules tool, whose rows hold no resident data and would
+@@ -223,8 +298,10 @@ enu-demographic's rejections are about those details, the model is hosted
+ internally and the calling service is to encrypt the data. Which details to
+ redact is the business's decision, to be made before production (PLAN.md);
+ calling `redact` on their results again, with `REDACT_JSON_KEYS` set to the
+-keys chosen, is how it would come back. Pod logs and the audit log are
+-unchanged: neither ever holds a result. It masks:
++keys chosen, is how it would come back. `demo_get_packet_details` is
++unredacted too: what keeps the packet's biometrics, photos, document scans
++and operator data out of its answer is its allowlist (section 7). Pod logs
++and the audit log are unchanged: neither ever holds a result. It masks:
+ 
+ - a `uid` key's value outright;
+ - the value under a personal-data key (`redaction.json_keys()`: names,
+@@ -235,7 +312,7 @@ unchanged: neither ever holds a result. It masks:
+   `K8S_REDACT_EXTRA_PATTERNS`), with refIds and the tool's allowlist
+   shielded.
+ 
+-## 8. Authentication and the audit log
++## 9. Authentication and the audit log
+ 
+ - Tokens: `MCP_CALLER_TOKENS_FILE`, a JSON object of caller -> token (each at
+   least 32 characters, no two alike). Read at boot (a bad file stops the
+@@ -248,47 +325,62 @@ unchanged: neither ever holds a result. It masks:
+   A `tool_call` line names the databases (`databases`) and services
+   (`services`) the call tried.
+ 
+-## 9. Settings and boot
++## 10. Settings and boot
+ 
+ `server.boot_errors` collects the registry's discovery errors, the server's
+ settings (`config.validate`), the tokens (`auth.validate`), the databases'
+-(`database.validate`) and the services' (`grpc_services.validate`). `serve`
+-and `check` refuse to start on any. `/ready` lists the databases and
+-services switched on, and does not check that they answer.
++(`database.validate`) and the services' (`grpc_services.validate`,
++`http_services.validate`). `serve` and `check` refuse to start on any.
++`/ready` lists the databases and services switched on, gRPC and HTTP alike
++(`server.services`), and does not check that they answer.
+ 
+-## 10. Tests
++## 11. Tests
+ 
+ - Every database tool runs against SQLite with its tables' DDL columns, the
+   shards as attached databases, and the layer's MySQL-only parts tested on
+   their own.
+-- The `demo_` tools and the service layer run against resident-info-search-
+-  api faked in-process (`tests/fake_risa.py`): a real gRPC server on a
+-  loopback port, answering with the generated messages, the API's NOT_FOUND
+-  messages and error-code trailer, its field-mask semantics, and its
+-  NOT_FOUND for a resident with no address record. It works out the name
+-  history and the enrolment's DOB and date from its origin-tracker rows and
+-  history-master rows as RISA's source does, the fallback on the master DOB
+-  and the code-less UNKNOWN for two completed new enrolments included. Its
+-  records hold the
+-  resident's details and the staff codes, and the tests check they come back
+-  as held, none masked and none left out but the photos.
++- The RISA `demo_` tools and the gRPC service layer run against
++  resident-info-search-api faked in-process (`tests/fake_risa.py`): a real
++  gRPC server on a loopback port, answering with the generated messages, the
++  API's NOT_FOUND messages and error-code trailer, its field-mask semantics,
++  and its NOT_FOUND for a resident with no address record. It works out the
++  name history and the enrolment's DOB and date from its origin-tracker rows
++  and history-master rows as RISA's source does, the fallback on the master
++  DOB and the code-less UNKNOWN for two completed new enrolments included. Its
++  records hold the resident's details and the staff codes, and the tests check
++  they come back as held, none masked and none left out but the photos.
++- `demo_get_packet_details` and the HTTP service layer run against the
++  packet-extractor API faked in-process (`tests/fake_packet_extractor.py`):
++  a real HTTP/1.1 server on a loopback port, answering readPacket from what
++  a test put in, with statuses, dropped connections and slow bodies queued
++  on demand, and recording each call's path, query and headers. Its sample
++  answer (`tests/fixtures/read_packet_v4_1.json`) is a test packet's as
++  received, but for the resident's UID and name and the operator's and the
++  client machine's identifiers, which are dummy values, and the document
++  scans and photos, which hold marker strings. The tests check that every
++  allowlisted field comes back as the packet holds it, and that no marker,
++  and no biometric, photo, operator, GPS or centre key, does; and the
++  layer's guarantees: the deadline over a slow body, the retry with a new
++  request id, the breaker and what it does not count, the proxy bypass
++  against a dead HTTP_PROXY, and the boot check.
+ - The contract test compares the live listing with the contract file.
+ - `tests/conftest.py` stubs `load_dotenv` and clears every database,
+   service, server and redaction setting at the start of the session.
+ - Over HTTP: the auth tests and the toolset tests start the real app on a
+   loopback port in-process.
+ 
+-## 11. Rules a change must keep
++## 12. Rules a change must keep
+ 
+ 1. A tool's docstring, signature, toolset or guidance changes only on
+    purpose, with the contract file regenerated in the same change.
+ 2. Tools take no SQL. Values are bound; an identifier is spliced only after
+-   `identifier`. Likewise no method name: a gRPC call names a method of the
+-   vendored descriptor, in the tool module.
++   `identifier`. Likewise no method name and no URL: a gRPC call names a
++   method of the vendored descriptor, and an HTTP call an `Endpoint`, in the
++   tool module, with its values as query parameters the client encodes.
+ 3. No tool returns a UID or a resident's personal details, and a tool
+    calling a service asks it for no personal field it can avoid -- except
+    enu-demographic's `demo_` tools, which return both unredacted until the
+-   business decides what to redact (section 7, PLAN.md). Every UID tool
++   business decides what to redact (section 8, PLAN.md). Every UID tool
+    takes a refId and resolves it itself.
+ 4. A lookup that did not run never reads like an empty result.
+ 5. Nothing that names an agent or a service decides who may use a tool.
+diff --git a/Dockerfile b/Dockerfile
+index 36228f2..10914b8 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -89,9 +89,10 @@ USER appuser
+ EXPOSE 8080
+ 
+ # ---- Unset Proxy for Runtime ----
+-# The server only answers requests, and reaches the databases and the gRPC
+-# services it calls (resident-info-search-api) directly; it makes no outbound
+-# call through a proxy, and its gRPC channels ignore proxy settings anyway.
++# The server only answers requests, and reaches the databases and the
++# services it calls (resident-info-search-api over gRPC, the packet-extractor
++# API over HTTP) directly; it makes no outbound call through a proxy, and its
++# gRPC channels and HTTP clients ignore proxy settings anyway.
+ ENV HTTP_PROXY="" \
+     HTTPS_PROXY=""
+ 
+diff --git a/README.md b/README.md
+index 902c3fa..89bdc80 100644
+--- a/README.md
++++ b/README.md
+@@ -9,16 +9,16 @@ is this packet in the pipeline", "which ABIS candidates did it match", "is the
+ resident's Aadhaar active", "what rules produce this reason code". This
+ server is where those tools live. It reads the ENU databases through
+ read-only sessions -- or, where a system of record has its own read API,
+-asks that API (resident-info-search-api, for enu-demographic's tools) --
+-redacts what it returns (enu-demographic's tools excepted, for now: see
+-[Security](#security)), and answers over MCP to any calling service that
+-holds a token.
++asks that API (resident-info-search-api and the packet-extractor API, for
++enu-demographic's tools) -- redacts what it returns (enu-demographic's tools
++excepted, for now: see [Security](#security)), and answers over MCP to any
++calling service that holds a token.
+ 
+ It was split out of packet-CRM, where the same tools ran as a child process
+ of the API (packet-CRM `DB_TOOLS_SPLIT_PLAN.md`). The 17 tools were ported
+ from packet-CRM commit 432ed04 with only their imports changed, and they list
+ byte-for-byte as they did there. The rules tool is new, and so are
+-enu-demographic's five tools.
++enu-demographic's six tools.
+ 
+ - [The tools](#the-tools)
+ - [The contract](#the-contract)
+@@ -50,17 +50,19 @@ is off its tools are not listed at all.
+ | `bio_get_reject_master_entry` | `reject_master_db` | `reject_master` (`AGENT_DB_REJECT_MASTER_*`) |
+ | `get_rules_by_reason_code` | `rules` | `rules` (`AGENT_DB_RULES_*`) |
+ | `demo_get_uid_status`, `demo_get_update_history`, `demo_get_mbu_status`, `demo_get_name_history`, `demo_get_enrolment_dob` | `resident_info_search_api` | service `risa` (`AGENT_SVC_RISA_*`), and `process` |
++| `demo_get_packet_details` | `packet_extractor_api` | service `packet_extractor` (`AGENT_SVC_PACKET_EXTRACTOR_*`) |
+ 
+ `bio_` tools read enu-biometric's own data and carry its prefix; `demo_`
+-tools read the resident's master data as enu-demographic checks a packet
+-against it, and carry its prefix; the other two mean the same for every
+-service. Every tool takes a refId (or a SID, or a reason code), never a UID.
++tools read what enu-demographic checks a packet with -- the packet as it was
++submitted, and the resident's master data -- and carry its prefix; the other
++two mean the same for every service. Every tool takes a refId (or a SID, or
++a reason code), never a UID.
+ None returns a UID, a name, a mobile number or an address, except the
+ `demo_` tools: they return the UID and the resident's details unredacted
+ until the business decides what to redact (below, and PLAN.md).
+ 
+-The `demo_` tools call resident-info-search-api (RISA), the gRPC read API
+-over the UID database, instead of reading its tables. Each reads its
++Five of the `demo_` tools call resident-info-search-api (RISA), the gRPC
++read API over the UID database, instead of reading its tables. Each reads its
+ refId's UID from `request_tracker` (in the process DB) first -- not from
+ index_master, where the `bio_` UID tools look, since a demographic update's
+ refId need not be in the index (enu-demographic takes the UID from the
+@@ -86,6 +88,17 @@ packet itself) -- and then asks RISA for:
+   beside the master DOB now, which enu-demographic's DOB age-group checks
+   read in place of the master DOB for an update-client packet.
+ 
++`demo_get_packet_details` reads the packet instead: it asks the
++packet-extractor API (readPacket, over HTTP) for the packet as it was
++submitted, which is what enu-demographic validated -- the update bitmap and
++the DGN flag, the new name, date of birth, gender, address, mobile, email
++and head of family, and the proof and attached documents. It copies these
++from an allowlist, so the biometrics, the photos, the document scans and the
++operator's and the centre's data, which the API sends as well, never come
++back. It takes the refId alone and needs no UID, so it answers for a new
++enrolment too, and it needs neither the process DB nor RISA. Read beside
++`demo_get_uid_status`, it shows what the packet would have changed.
++
+ Tables RISA does not read (enu-demographic's own stage tracker, for one)
+ have no `demo_` tool yet.
+ 
+@@ -149,7 +162,7 @@ On Windows, set `PYTHONPATH=src` with `set` (cmd) or `$env:PYTHONPATH="src"`
+ start on any of it: a tool module that does not import, a bad setting,
+ missing or invalid caller tokens (or `MCP_AUTH=off`, for a run on your own
+ machine), a database switched on without its HOST, USERNAME or PASSWORD, or
+-a service switched on without its TARGET.
++a service switched on without its TARGET (gRPC) or a base URL (HTTP).
+ 
+ To try a tool without a server -- the quickest way to develop one:
+ 
+@@ -178,9 +191,9 @@ no code change to use this one. In packet-CRM's settings:
+   `tools.<role>` lists. No pack lists `get_rules_by_reason_code`: packet-CRM
+   reads the rules itself. The enu-demographic pack's investigator lists
+   `get_request_tracker_status` and the first three `demo_` tools (packet-CRM
+-  commit d59a481); it gets `demo_get_name_history` and
+-  `demo_get_enrolment_dob` once their names are added to
+-  `tools.investigator` in packet-CRM's
++  commit d59a481); it gets `demo_get_name_history`,
++  `demo_get_enrolment_dob` and `demo_get_packet_details` once their names
++  are added to `tools.investigator` in packet-CRM's
+   `src/service_packs/enu-demographic/service.json`.
+ 
+ Check it from packet-CRM: `python -m src.tools.mcp_client list` shows
+@@ -213,7 +226,7 @@ bundled server did.
+   outright. Bound values never appear in error text (`hide_parameters`).
+   The rules are not redacted: they hold no resident data, and masking would
+   change the rule. Nor, for now, are the `demo_` tools' results: see
+-  resident-info-search-api, below.
++  resident-info-search-api and the packet-extractor API, below.
+ - **A refused grant is reported as such.** MySQL errors 1044, 1045, 1142 and
+   1143 are not retried, do not open a breaker, and come back as "the account
+   is not allowed to read what this lookup needs", so a missing grant does
+@@ -235,6 +248,18 @@ bundled server did.
+   business's decision, still to be made (PLAN.md). The UID and the details
+   are still in no log line and no audit line: the audit log never holds a
+   result.
++- **The packet-extractor API.** `demo_get_packet_details` calls its
++  readPacket, a GET, with the refId as a query parameter the client encodes
++  (letters, digits and hyphens only, checked before the call), never
++  through a proxy and following no redirect. It sends no credentials, only
++  an `X-Request-Id`; whether the API asks for any is still to be confirmed,
++  and until then who may reach it is the NetworkPolicy's to decide. The API
++  answers with the whole packet, biometrics, photos, document scans and the
++  operator's and the centre's data included; the tool returns only what its
++  allowlist names (the UID the packet is linked to among them), unredacted
++  as the other `demo_` tools' answers are, and never a packet whose
++  referenceId is not the refId asked for. Neither the request nor the
++  answer is logged.
+ 
+ ### Database accounts
+ 
+@@ -255,8 +280,8 @@ table-level grant would allow it. Column-level grants on the columns the
+ tools' statements name (in each tool module) close that; whether to require
+ them is for IS.
+ 
+-The `risa` service needs no account here: RISA reads the UID database with
+-its own.
++The services need no database account here: RISA reads the UID database
++with its own, and the packet-extractor API reads its packets itself.
+ 
+ ## Observability
+ 
+@@ -302,12 +327,14 @@ described in `.env.example`.
+ - **Connections.** Each replica holds up to `POOL_SIZE + MAX_OVERFLOW`
+   (5 + 5) connections per database it uses, so a database sees up to
+   replicas x 10. Size each key's pool for what its database allows. Each
+-  replica holds one gRPC channel (one HTTP/2 connection) per service it
+-  calls.
++  replica holds one gRPC channel (one HTTP/2 connection) per gRPC service it
++  calls, and one HTTP client, with its own pool of keep-alive connections,
++  per HTTP service.
+ - **Network.** The NetworkPolicy lets in only the calling services and
+   Prometheus, and out only the databases, the services and DNS. The
+-  firewall must also let these pods reach each database, and
+-  resident-info-search-api's gRPC port.
++  firewall must also let these pods reach each database,
++  resident-info-search-api's gRPC port and the packet-extractor API's HTTP
++  port.
+ - **Switch databases and services on one at a time**, watching
+   `db_breaker_state`, `service_breaker_state` and the calls' outcomes.
+ - **When resident-info-search-api cannot be reached.** A `demo_` call that
+@@ -339,6 +366,26 @@ described in `.env.example`.
+   RISA's pod and pod port, after the Service's address is translated), or
+   a firewall. After three failed calls the breaker stays open for 60 s, and
+   calls fail fast (`breaker_open`) until it closes.
++- **When the packet-extractor API cannot be reached.** A
++  `demo_get_packet_details` call whose "A tool service call failed" log
++  line has no `status` got no answer at all: its `problem` names the
++  client's exception, and its `reason`, the client's own text, says why.
++  - `ConnectError`: a name that does not resolve, or a port nothing listens
++    on (`Connection refused`). From another namespace, name the API's
++    Service `<service>.<namespace>`.
++  - `RemoteProtocolError`: the connection was closed with no answer, or
++    answered with something that is not HTTP/1.1 -- a gRPC port, for one.
++  - `ConnectTimeout` (`timed_out`): the connection is being dropped on the
++    way, most often by a NetworkPolicy or a firewall. `ReadTimeout`: the
++    API did not answer within `AGENT_SVC_PACKET_EXTRACTOR_TIMEOUT_SECONDS`.
++
++  A line with a `status` is the API answering. 401 or 403
++  (`access_denied`): it wants credentials this server does not send. Any
++  other status, or a 200 whose `problem` says what was wrong with the body
++  (`not JSON`, a body over the limit, `past the deadline`), is for the
++  API's team, with the line's `request_id`: it was sent as `X-Request-Id`,
++  to find the call in the API's logs. A refId the API has no packet for is
++  not a failure: the tool answers found false.
+ 
+ ## Developing
+ 
+@@ -347,8 +394,10 @@ described in `.env.example`.
+ 
+ The tests run every database tool against SQLite, with each table's columns
+ from its DDL, so a statement naming a column that does not exist fails, and
+-the `demo_` tools against resident-info-search-api faked in-process on a
+-real gRPC channel (`tests/fake_risa.py`). They clear every setting that
++the RISA `demo_` tools against resident-info-search-api faked in-process on
++a real gRPC channel (`tests/fake_risa.py`), and `demo_get_packet_details`
++against the packet-extractor API faked in-process on a real loopback HTTP
++server (`tests/fake_packet_extractor.py`). They clear every setting that
+ selects a code path (`tests/conftest.py`), so a local `.env` never changes
+ their verdict.
+ 
+diff --git a/requirements.txt b/requirements.txt
+index dd8af45..fb030e9 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -27,6 +27,11 @@ cryptography==50.0.2
+ # (scripts/generate_protos.py).
+ grpcio==1.86.0
+ protobuf==7.37.0
++# The HTTP client for the HTTP services the tools call (the packet-extractor
++# API). mcp brings it too (httpx2>=2.5.0); pinned at the version installed
++# with mcp 2.2.0, so the client does not change with the next install.
++# packet-CRM does not pin it.
++httpx2==2.17.1
+ 
+ # --- Resilience ---
+ tenacity==9.1.4
+diff --git a/src/samadhaan_db_mcp/__main__.py b/src/samadhaan_db_mcp/__main__.py
+index 3af3f95..2f10732 100644
+--- a/src/samadhaan_db_mcp/__main__.py
++++ b/src/samadhaan_db_mcp/__main__.py
+@@ -56,7 +56,7 @@ def main(argv=None) -> int:
+                          help="switch every declared database and service on before listing")
+     args = parser.parse_args(argv)
+ 
+-    from samadhaan_db_mcp import database, grpc_services, registry, server
++    from samadhaan_db_mcp import database, registry, server
+ 
+     try:
+         if args.command == "serve":
+@@ -76,7 +76,7 @@ def main(argv=None) -> int:
+             if args.all_databases:
+                 for db in database.databases():
+                     os.environ[db.setting("ENABLED")] = "true"
+-                for service in grpc_services.services():
++                for service in server.services():
+                     os.environ[service.setting("ENABLED")] = "true"
+             sys.stdout.write(server.listing_json(asyncio.run(server.listing())))
+             return 0
+diff --git a/src/samadhaan_db_mcp/http_services.py b/src/samadhaan_db_mcp/http_services.py
+new file mode 100644
+index 0000000..2d9bc62
+--- /dev/null
++++ b/src/samadhaan_db_mcp/http_services.py
+@@ -0,0 +1,564 @@
++"""
++The HTTP service layer: the HTTP read APIs the tools call, as
++grpc_services.py is for the gRPC ones, with the same shape and the same
++guarantees.
++
++A toolset module declares the service it calls with `declare` and makes its
++calls through the returned `HttpService`; every tool built on it inherits
++these guarantees:
++
++- Named calls only, and GET only. A call names an `Endpoint` the tool module
++  fixes: a name, which the logs and the metrics give as the call's method,
++  and a path under the service's URL. The only other part of a request is
++  the query parameters, values the tool checked, which the client encodes:
++  no part of a URL comes from the model, and none is built from text by
++  hand. Tools call only endpoints that read.
++- Bounded. Every call has a deadline (`<PREFIX>_TIMEOUT_SECONDS`) for the
++  whole call, the body included, not only for each wait on the network; a
++  body is read up to MAX_BODY_BYTES; and a result shrinks to fit
++  `<PREFIX>_MAX_OUTPUT_CHARS` as a database lookup's does.
++- Isolated per service. One client (one connection pool) and one circuit
++  breaker per service key, each with its own switch and settings, so one
++  service's outage opens only that service's breaker, and two toolsets
++  calling one service share its client.
++- Retried only when unreachable. A connection that cannot be made, or that
++  breaks before the answer is read, is retried twice, 2 to 10 s apart, as
++  gRPC's UNAVAILABLE is. Any other failure would only come back again, and
++  a call past its deadline would only be slower.
++- Honest about what did not run. A call that got no answer it can use is
++  one line ending "This is an evidence gap, not a finding." 404 is an
++  answer, not a failure: `call` raises `NotFound` for the tool to report as
++  found false. A 404, any other 4xx about the request (all but 408 and
++  429), a refused call (401, 403) and a body over MAX_BODY_BYTES do not
++  count against the breaker: the service answered.
++- Quiet about values. Neither the request nor the body is logged. A failure
++  is logged with its method, its HTTP status and the request id sent with
++  the call (`X-Request-Id`). A call that got no answer at all is logged with
++  the client's own text as its `reason`, redacted and cut, since that text
++  says why (a name that does not resolve, a refused connection).
++- Accounted. Each call notes its service in the call's record, which the
++  audit line names under `services`, and counts in
++  service_calls_total{service, method, outcome}.
++
++A 2xx answer's body is JSON, and `call` returns it parsed: an empty body as
++None, and a body that is JSON text quoted as one JSON string (a service
++that hands its JSON to its converter as a String) parsed a second time. A
++body that is not JSON is a failure. A tool that cannot use what the service
++answered raises `UnusableAnswer`, which `attempt` reports as a failure too.
++
++A service is keyed by a short name, in the same AGENT_SVC_ namespace as
++the gRPC services. Its settings are `AGENT_SVC_<KEY>_*`: ENABLED, URL (the
++service's base URL, http:// or https://), TIMEOUT_SECONDS (default 10) and
++MAX_OUTPUT_CHARS (default 16000). A service is off unless its ENABLED is
++true; a toolset built on it passes `enabled=service.is_enabled`, so while it
++is off its tools are not served, and while it is on without a URL the
++server does not start. The client follows no redirect and never goes
++through a proxy, whatever HTTP_PROXY, HTTPS_PROXY or ALL_PROXY say.
++"""
++import json
++import os
++import re
++import threading
++import time
++import uuid
++from dataclasses import dataclass
++from typing import Any, Callable, Optional
++from urllib.parse import urlsplit
++
++from samadhaan_db_mcp.env import float_env, get_bool_env, int_env
++
++import httpx2
++import pybreaker
++from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
++
++from samadhaan_db_mcp import metrics
++from samadhaan_db_mcp.database import (
++    ACCESS_DENIED,
++    BREAKER_OPEN,
++    FAILED,
++    INVALID_ARGUMENT,
++    SWITCHED_OFF,
++    InvalidArgument,
++    fit,
++    note_outcome,
++    note_service,
++)
++from samadhaan_db_mcp.logging_config import get_logger
++from samadhaan_db_mcp.redaction import redact_text
++from samadhaan_db_mcp.resilience import CircuitBreaker
++
++logger = get_logger(__name__)
++
++#: A service key: part of every setting's name and of its breaker's name.
++_KEY = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
++
++DEFAULT_TIMEOUT_SECONDS = 10.0
++
++#: As a database lookup's (database.DEFAULT_MAX_OUTPUT_CHARS).
++DEFAULT_MAX_OUTPUT_CHARS = 16000
++
++#: Settings a service cannot be called without, checked at boot while it is on.
++REQUIRED_SETTINGS = ("URL",)
++
++#: The header a call's request id is sent under.
++REQUEST_ID_HEADER = "X-Request-Id"
++
++#: How a call ended, besides database.py's outcome names: as grpc_services.py's.
++OK = "ok"
++NOT_FOUND = "not_found"
++TIMED_OUT = "timed_out"
++
++#: The longest body a call reads: a packet with its document scans and
++#: photos is megabytes, and a body several times this would not fit the
++#: pod's memory once parsed.
++MAX_BODY_BYTES = 32 * 1024 * 1024
++
++#: The longest part of the client's own text a failure's log line carries.
++MAX_REASON_CHARS = 300
++
++#: Statuses of a call the service refused: a configuration fault, not an outage.
++_REFUSED = frozenset({401, 403})
++
++#: The 4xx statuses that are not about the request: the server gave up
++#: waiting for it (408), or asks for fewer calls (429). They count against
++#: the breaker; every other 4xx is the service answering.
++_NOT_ABOUT_THE_REQUEST = frozenset({408, 429})
++
++#: An endpoint's name, the method label of its metrics.
++_ENDPOINT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
++
++#: An endpoint's path: one or more segments of characters a URL carries as
++#: they are, so the client has nothing to escape and nothing to resolve.
++_PATH = re.compile(r"^(/[A-Za-z0-9._~-]+)+$")
++
++
++@dataclass(frozen=True)
++class Endpoint:
++    """One endpoint of a service, which the tool module fixes: its name, for
++    the logs and the metrics, and its path under the service's URL. The
++    layer calls it with GET only."""
++
++    name: str
++    path: str
++
++    def __post_init__(self):
++        if not isinstance(self.name, str) or not _ENDPOINT_NAME.match(self.name):
++            raise ValueError(f"Endpoint name {self.name!r} must match {_ENDPOINT_NAME.pattern}.")
++        if (not isinstance(self.path, str) or not _PATH.match(self.path)
++                or any(segment in (".", "..") for segment in self.path.split("/"))):
++            raise ValueError(f"Endpoint path {self.path!r} must be a plain absolute path, "
++                             f"e.g. /readPacket/v4.1.")
++
++
++class NotFound(Exception):
++    """The service answered 404: it holds nothing for the request.
++
++    An answer, not a failure: the tool catches it and reports found false.
++    The body is never read.
++    """
++
++    def __init__(self, method: str):
++        super().__init__(f"{method} answered 404")
++        self.method = method
++
++
++class CallFailed(Exception):
++    """A call the service answered with a status other than 2xx and 404, or
++    with a body that cannot be read, or did not answer at all."""
++
++    def __init__(self, method: str, request_id: str, *, status: Optional[int] = None,
++                 problem: Optional[str] = None, unreachable: bool = False,
++                 timed_out: bool = False, too_large: bool = False,
++                 reason: Optional[str] = None):
++        super().__init__(f"{method} failed ({_said(status, problem)})")
++        self.method = method
++        #: Sent with the call as X-Request-Id.
++        self.request_id = request_id
++        #: The HTTP status; None when no answer came.
++        self.status = status
++        #: What went wrong besides the status: the client's exception's name
++        #: when no answer came, or what is wrong with the body. Never a value.
++        self.problem = problem
++        #: No connection, or one that broke before the answer was read: retried.
++        self.unreachable = unreachable
++        self.timed_out = timed_out
++        #: A body over MAX_BODY_BYTES: one record's, so not an outage.
++        self.too_large = too_large
++        #: The client's own text for a call that got no answer, for the log:
++        #: redacted and cut.
++        self.reason = reason
++
++
++class UnusableAnswer(Exception):
++    """An answer the tool cannot use: the service answered, but not with
++    what was asked for. Raised by a tool, never by the layer; `attempt`
++    reports it as a failure. `what` is the tool's own words, and carries no
++    value from the answer."""
++
++    def __init__(self, method: str, what: str):
++        super().__init__(f"{method} answered with {what}")
++        self.method = method
++        self.what = what
++
++
++def _said(status: Optional[int], problem: Optional[str]) -> str:
++    """A failure as its line gives it: "HTTP 500", "HTTP 200, not JSON",
++    "ConnectError"."""
++    parts = ([f"HTTP {status}"] if status is not None else []) + ([problem] if problem else [])
++    return ", ".join(parts) or "no answer"
++
++
++def _unreachable(error: BaseException) -> bool:
++    return isinstance(error, CallFailed) and error.unreachable
++
++
++#: A call that could not reach the service is retried twice, 2 to 10 s apart,
++#: as gRPC's UNAVAILABLE is; after the last attempt the failure itself is
++#: raised.
++_retry_unreachable = retry(
++    stop=stop_after_attempt(3),
++    wait=wait_exponential(multiplier=1, min=2, max=10),
++    retry=retry_if_exception(_unreachable),
++    reraise=True,
++)
++
++
++def _reason(error: BaseException) -> Optional[str]:
++    """The client's own text for a call that got no answer, which says why;
++    redacted and cut, since it could quote what it was given."""
++    return redact_text(" ".join(str(error).split())).text[:MAX_REASON_CHARS] or None
++
++
++class HttpService:
++    """One HTTP service the tools call: its settings, its client, its breaker.
++
++    Made by `declare`, never directly, so that every toolset calling one
++    service key gets the same object -- and with it the same client and the
++    same breaker.
++    """
++
++    def __init__(self, key: str, *, label: str, default_timeout_seconds: float,
++                 default_max_output_chars: int):
++        self.key = key
++        #: How messages name it, e.g. "packet-extractor API".
++        self.label = label
++        self.default_timeout_seconds = default_timeout_seconds
++        self.default_max_output_chars = default_max_output_chars
++        self.env_prefix = f"AGENT_SVC_{key.upper()}"
++        self.breaker = CircuitBreaker(fail_max=3, reset_timeout=60, name=self.breaker_name,
++                                      exclude=[self._not_an_outage])
++        self._lock = threading.Lock()
++        self._http: Optional[httpx2.Client] = None
++        # Retried inside the breaker: only a call that still fails counts.
++        self._retrying_invoke = _retry_unreachable(self._invoke)
++
++    # -- settings ----------------------------------------------------------
++
++    def setting(self, name: str) -> str:
++        """The name of one of this service's settings, e.g.
++        AGENT_SVC_PACKET_EXTRACTOR_URL."""
++        return f"{self.env_prefix}_{name}"
++
++    @property
++    def breaker_name(self) -> str:
++        return f"{self.env_prefix.lower()}_breaker"
++
++    def is_enabled(self) -> bool:
++        return get_bool_env(self.setting("ENABLED"), False)
++
++    def url(self) -> str:
++        return os.environ.get(self.setting("URL"), "").strip()
++
++    def timeout_seconds(self) -> float:
++        return float_env(self.setting("TIMEOUT_SECONDS"), self.default_timeout_seconds)
++
++    def max_output_chars(self) -> int:
++        return int_env(self.setting("MAX_OUTPUT_CHARS"), self.default_max_output_chars)
++
++    def setting_errors(self) -> list:
++        """Boot errors for a service that is on but cannot be called: a
++        missing URL, or one that is not a base URL (a host:port alone, as a
++        gRPC service's TARGET is, for one). The value is not quoted: a URL
++        can carry a password."""
++        if not self.is_enabled():
++            return []
++        errors = [f"{self.setting('ENABLED')}=true requires {self.setting(name)} to be set."
++                  for name in REQUIRED_SETTINGS
++                  if not os.environ.get(self.setting(name), "").strip()]
++        url = self.url()
++        if url and not _is_base_url(url):
++            errors.append(f"{self.setting('URL')} must be an http:// or https:// URL with a "
++                          f"host, and no query or fragment.")
++        return errors
++
++    # -- the client --------------------------------------------------------
++
++    def _client(self) -> httpx2.Client:
++        """This service's client, made on first use."""
++        with self._lock:
++            if self._http is None:
++                url = self.url()
++                if not url:
++                    raise ValueError(f"{self.setting('URL')} is not set.")
++                # trust_env=False: never through a proxy, whatever the
++                # environment's proxy settings say.
++                self._http = httpx2.Client(base_url=url, trust_env=False,
++                                           follow_redirects=False)
++            return self._http
++
++    def reset_client(self) -> None:
++        """Close the client and forget it. For tests."""
++        with self._lock:
++            client, self._http = self._http, None
++        if client is not None:
++            client.close()
++
++    # -- one call ----------------------------------------------------------
++
++    def call(self, endpoint: Endpoint, params: dict) -> Any:
++        """GET one endpoint of the service and return its body, parsed as
++        JSON: None for an empty body.
++
++        `params` are the query parameters, text by name, which the tool has
++        checked. Retried when the service cannot be reached, and guarded by
++        this service's own breaker. Raises NotFound when the service answers
++        404; any other failure raises, for `attempt` to report.
++        """
++        if not isinstance(endpoint, Endpoint):
++            raise TypeError("call() takes an Endpoint the tool module fixes.")
++        if not all(isinstance(name, str) and isinstance(value, str)
++                   for name, value in params.items()):
++            raise TypeError("Query parameters are text, by name.")
++        note_service(self.key)
++        try:
++            body = self.breaker.call(self._retrying_invoke, endpoint, dict(params))
++        except pybreaker.CircuitBreakerError:
++            self._count(endpoint.name, BREAKER_OPEN)
++            raise
++        except NotFound:
++            self._count(endpoint.name, NOT_FOUND)
++            raise
++        except CallFailed as failure:
++            self._count(endpoint.name, self.outcome_of(failure))
++            raise
++        except Exception:
++            self._count(endpoint.name, FAILED)
++            raise
++        self._count(endpoint.name, OK)
++        return body
++
++    def _invoke(self, endpoint: Endpoint, params: dict) -> Any:
++        method = endpoint.name
++        request_id = str(uuid.uuid4())
++        timeout = self.timeout_seconds()
++        deadline = time.monotonic() + timeout
++        try:
++            # The client's timeout bounds each wait on the network; the
++            # deadline, the whole call.
++            with self._client().stream("GET", endpoint.path, params=params,
++                                       headers={REQUEST_ID_HEADER: request_id},
++                                       timeout=timeout) as response:
++                status = response.status_code
++                if status == 404:
++                    raise NotFound(method)
++                if not 200 <= status < 300:
++                    raise CallFailed(method, request_id, status=status)
++                body = _read(response, method, request_id, deadline)
++        except httpx2.TimeoutException as error:
++            raise CallFailed(method, request_id, problem=type(error).__name__, timed_out=True,
++                             reason=_reason(error)) from None
++        except (httpx2.NetworkError, httpx2.RemoteProtocolError) as error:
++            # No connection, or one that broke before the answer was read
++            # (the server closing it, a reset): a GET can be sent again.
++            raise CallFailed(method, request_id, problem=type(error).__name__,
++                             unreachable=True, reason=_reason(error)) from None
++        except httpx2.RequestError as error:
++            raise CallFailed(method, request_id, problem=type(error).__name__,
++                             reason=_reason(error)) from None
++        return _parse(body, method, request_id, status)
++
++    def _not_an_outage(self, error: BaseException) -> bool:
++        """What the breaker does not count: the service answered."""
++        if isinstance(error, NotFound):
++            return True
++        if isinstance(error, CallFailed):
++            status = error.status
++            return error.too_large or (status is not None and 400 <= status < 500
++                                       and status not in _NOT_ABOUT_THE_REQUEST)
++        return False
++
++    def outcome_of(self, failure: CallFailed) -> str:
++        if failure.status in _REFUSED:
++            return ACCESS_DENIED
++        if failure.timed_out:
++            return TIMED_OUT
++        return FAILED
++
++    def _count(self, method: str, outcome: str) -> None:
++        metrics.SERVICE_CALLS.labels(service=self.key, method=method, outcome=outcome).inc()
++
++    # -- running a lookup --------------------------------------------------
++
++    @property
++    def disabled_message(self) -> str:
++        return (f"The {self.label} tools are switched off ({self.setting('ENABLED')} "
++                f"is not true), so nothing was read. This is an evidence gap, not a "
++                f"finding.")
++
++    def run_lookup(self, build: Callable[[], dict], *, list_key: Optional[str] = None,
++                   keep_from_end: bool = False) -> str:
++        """Run `build` and return its result as JSON text; failures as one line.
++
++        As `Database.run_lookup`: a failure line never reads like an empty
++        result.
++        """
++        result, failure = self.attempt(build)
++        if failure is not None:
++            return failure
++        return self.finish(result, list_key=list_key, keep_from_end=keep_from_end)
++
++    def attempt(self, build: Callable[[], dict]) -> tuple:
++        """Run `build`: (its result, None), or (None, the line saying why
++        nothing was read)."""
++        if not self.is_enabled():
++            note_outcome(SWITCHED_OFF)
++            return None, self.disabled_message
++        try:
++            return build(), None
++        except InvalidArgument as e:
++            note_outcome(INVALID_ARGUMENT)
++            return None, f"Invalid argument: {e} Nothing was read."
++        except pybreaker.CircuitBreakerError:
++            note_outcome(BREAKER_OPEN)
++            logger.error("A tool service's circuit breaker is open; failing fast",
++                         service=self.key)
++            return None, (f"The {self.label} is failing and its circuit breaker is open, "
++                          f"so nothing was read. This is an evidence gap, not a finding.")
++        except CallFailed as failure:
++            outcome = self.outcome_of(failure)
++            note_outcome(outcome)
++            logger.error("A tool service call failed", service=self.key,
++                         method=failure.method, status=failure.status,
++                         problem=failure.problem, request_id=failure.request_id,
++                         reason=failure.reason)
++            return None, self._failure_line(failure, outcome)
++        except UnusableAnswer as answer:
++            note_outcome(FAILED)
++            logger.error("A tool service answer could not be used", service=self.key,
++                         method=answer.method, what=answer.what)
++            return None, (f"The {self.label} answered with {answer.what}, so none of it "
++                          f"is returned. This is an evidence gap, not a finding.")
++        except Exception as e:
++            note_outcome(FAILED)
++            # Redacted: an error about the body can quote it.
++            logger.error("A tool service call failed", service=self.key,
++                         error=redact_text(f"{type(e).__name__}: {e}").text)
++            return None, (f"The {self.label} call failed ({type(e).__name__}), so nothing "
++                          f"was read. This is an evidence gap, not a finding.")
++
++    def _failure_line(self, failure: CallFailed, outcome: str) -> str:
++        if outcome == ACCESS_DENIED:
++            return (f"The {self.label} refused this server's call (HTTP {failure.status}), "
++                    f"so nothing was read. This is an evidence gap, not a finding.")
++        if outcome == TIMED_OUT:
++            return (f"The {self.label} did not answer within {self.timeout_seconds():g} "
++                    f"seconds ({self.setting('TIMEOUT_SECONDS')}), so nothing was read. "
++                    f"This is an evidence gap, not a finding.")
++        return (f"The {self.label} call failed ({_said(failure.status, failure.problem)}), "
++                f"so nothing was read. This is an evidence gap, not a finding.")
++
++    def finish(self, result: dict, *, list_key: Optional[str] = None,
++               keep_from_end: bool = False) -> str:
++        """Serialise `result` to fit this service's output cap; see database.fit."""
++        return fit(result, limit=self.max_output_chars(),
++                   setting=self.setting("MAX_OUTPUT_CHARS"), list_key=list_key,
++                   keep_from_end=keep_from_end)
++
++
++def _is_base_url(url: str) -> bool:
++    try:
++        parts = urlsplit(url)
++        # Raises ValueError for a port that is not a number from 0 to 65535.
++        port = parts.port
++    except ValueError:
++        return False
++    return (parts.scheme in ("http", "https") and bool(parts.hostname) and port != 0
++            and not parts.query and not parts.fragment)
++
++
++def _read(response: httpx2.Response, method: str, request_id: str, deadline: float) -> bytes:
++    """The body, read until it ends, MAX_BODY_BYTES is passed, or the
++    deadline is."""
++    body = bytearray()
++    for chunk in response.iter_bytes():
++        body += chunk
++        if len(body) > MAX_BODY_BYTES:
++            raise CallFailed(method, request_id, status=response.status_code,
++                             problem=f"a body over {MAX_BODY_BYTES} bytes", too_large=True)
++        if time.monotonic() > deadline:
++            raise CallFailed(method, request_id, status=response.status_code,
++                             problem="past the deadline", timed_out=True)
++    return bytes(body)
++
++
++def _parse(body: bytes, method: str, request_id: str, status: int) -> Any:
++    """A 2xx answer's body as JSON: None when it is empty; parsed a second
++    time when it is JSON text quoted as one JSON string."""
++    if not body.strip():
++        return None
++    try:
++        value = json.loads(body)
++        if isinstance(value, str):
++            inner = value.strip()
++            value = json.loads(inner) if inner else None
++    except ValueError:
++        # JSONDecodeError, and UnicodeDecodeError for bytes that are no text.
++        raise CallFailed(method, request_id, status=status, problem="not JSON") from None
++    return value
++
++
++# ---------------------------------------------------------------------------
++# The services this process knows
++# ---------------------------------------------------------------------------
++
++_services: dict = {}
++_services_lock = threading.Lock()
++
++
++def declare(key: str, *, label: str, default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
++            default_max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS) -> HttpService:
++    """The service `key`, made on first declaration and shared after it.
++
++    A second declaration with the same settings returns the same object; one
++    that disagrees is two toolsets describing one service differently, which
++    is refused rather than letting whichever imported first win.
++    """
++    if not isinstance(key, str) or not _KEY.match(key):
++        raise ValueError(f"Service key {key!r} must match {_KEY.pattern}.")
++    described = (label, default_timeout_seconds, default_max_output_chars)
++    with _services_lock:
++        existing = _services.get(key)
++        if existing is not None:
++            if (existing.label, existing.default_timeout_seconds,
++                    existing.default_max_output_chars) != described:
++                raise ValueError(f"Service {key!r} is declared twice with different "
++                                 f"settings.")
++            return existing
++        made = HttpService(key, label=label, default_timeout_seconds=default_timeout_seconds,
++                           default_max_output_chars=default_max_output_chars)
++        _services[key] = made
++        return made
++
++
++def services() -> list:
++    """Every declared service, by key."""
++    with _services_lock:
++        return [_services[key] for key in sorted(_services)]
++
++
++def validate() -> list:
++    """Boot errors: every service that is on has what it needs to be called."""
++    errors = []
++    for service in services():
++        errors.extend(service.setting_errors())
++    return errors
+diff --git a/src/samadhaan_db_mcp/metrics.py b/src/samadhaan_db_mcp/metrics.py
+index f425c42..511d62c 100644
+--- a/src/samadhaan_db_mcp/metrics.py
++++ b/src/samadhaan_db_mcp/metrics.py
+@@ -53,9 +53,10 @@ DB_POOL_IN_USE = Gauge(
+ 
+ SERVICE_CALLS = Counter(
+     f"{PREFIX}_service_calls_total",
+-    "Calls to a service the tools call (grpc_services.py), by service key, method "
+-    "and outcome: ok, not_found, failed, breaker_open, access_denied or timed_out. "
+-    "A retried call counts once.",
++    "Calls to a service the tools call (grpc_services.py, http_services.py), by "
++    "service key, method (a gRPC method, or an HTTP endpoint's name) and outcome: ok, "
++    "not_found, failed, breaker_open, access_denied or timed_out. A retried call "
++    "counts once.",
+     ("service", "method", "outcome"),
+ )
+ 
+@@ -88,14 +89,14 @@ _BREAKER_STATES = {"closed": 0, "half-open": 1, "open": 2}
+ 
+ def sample() -> None:
+     """Refresh the sampled gauges from the declared databases and services."""
+-    from samadhaan_db_mcp import database, grpc_services
++    from samadhaan_db_mcp import database, grpc_services, http_services
+ 
+     for db in database.databases():
+         DB_ENABLED.labels(database=db.key).set(1 if db.is_enabled() else 0)
+         DB_BREAKER_STATE.labels(database=db.key).set(
+             _BREAKER_STATES.get(db.breaker.current_state, 0))
+         DB_POOL_IN_USE.labels(database=db.key).set(db.connections_in_use())
+-    for service in grpc_services.services():
++    for service in [*grpc_services.services(), *http_services.services()]:
+         SERVICE_ENABLED.labels(service=service.key).set(1 if service.is_enabled() else 0)
+         SERVICE_BREAKER_STATE.labels(service=service.key).set(
+             _BREAKER_STATES.get(service.breaker.current_state, 0))
+diff --git a/src/samadhaan_db_mcp/server.py b/src/samadhaan_db_mcp/server.py
+index 6f54d6d..223b422 100644
+--- a/src/samadhaan_db_mcp/server.py
++++ b/src/samadhaan_db_mcp/server.py
+@@ -32,7 +32,16 @@ import json
+ import sys
+ import time
+ 
+-from samadhaan_db_mcp import audit, auth, config, database, grpc_services, metrics, registry
++from samadhaan_db_mcp import (
++    audit,
++    auth,
++    config,
++    database,
++    grpc_services,
++    http_services,
++    metrics,
++    registry,
++)
+ from samadhaan_db_mcp.logging_config import get_logger
+ 
+ logger = get_logger(__name__)
+@@ -96,6 +105,12 @@ def audited(entry: registry.Entry):
+     return call
+ 
+ 
++def services() -> list:
++    """Every declared service, gRPC (grpc_services.py) and HTTP
++    (http_services.py)."""
++    return [*grpc_services.services(), *http_services.services()]
++
++
+ def boot_errors() -> list:
+     """Everything that stops the server from starting: the tool modules, the
+     server's own settings, the authentication settings, and every switched-on
+@@ -105,6 +120,7 @@ def boot_errors() -> list:
+     errors.extend(auth.validate())
+     errors.extend(database.validate())
+     errors.extend(grpc_services.validate())
++    errors.extend(http_services.validate())
+     return errors
+ 
+ 
+@@ -149,8 +165,8 @@ def build_server():
+         return JSONResponse({"status": "ready", "tools": len(served),
+                              "databases": [db.key for db in database.databases()
+                                            if db.is_enabled()],
+-                             "services": [service.key for service in grpc_services.services()
+-                                          if service.is_enabled()]})
++                             "services": sorted(service.key for service in services()
++                                                if service.is_enabled())})
+ 
+     @server.custom_route(config.METRICS_PATH, methods=["GET"])
+     async def metrics_route(_request: Request) -> Response:
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py b/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py
+index 48c851a..4bb7de7 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/__init__.py
+@@ -1,14 +1,15 @@
+ """
+ enu-demographic's own tools (MULTI_SERVICE_PLAN.md D8).
+ 
+-They read the resident's master data the way enu-demographic validates a
+-packet against it, so every tool is named with the service's `tool_prefix`,
+-`demo_`. The package name is the service name with its hyphen turned into an
+-underscore, which a Python package name needs. Which agents are given them
+-is listed in the service's pack (packet-CRM's
+-`src/service_packs/enu-demographic/service.json`), not here.
++They read what enu-demographic validates a packet with -- the packet as it
++was submitted, and the resident's master data it is checked against -- so
++every tool is named with the service's `tool_prefix`, `demo_`. The package
++name is the service name with its hyphen turned into an underscore, which a
++Python package name needs. Which agents are given them is listed in the
++service's pack (packet-CRM's `src/service_packs/enu-demographic/service.json`),
++not here.
+ 
+-They call resident-info-search-api (RISA), the read API over the UID
++Most call resident-info-search-api (RISA), the read API over the UID
+ database, instead of reading its tables:
+ 
+ - `_risa.py`: the `resident_info_search_api` toolset, the `risa` key of the
+@@ -30,5 +31,17 @@ database, instead of reading its tables:
+   new_enrollment_date -- the DOB the resident enrolled with and when,
+   beside the master DOB now.
+ 
++One calls the packet-extractor API, which reads a packet by its refId, over
++HTTP:
++
++- `_packet_extractor.py`: the `packet_extractor_api` toolset, and the
++  `packet_extractor` key of the HTTP service layer it calls
++  (`samadhaan_db_mcp/http_services.py`). It needs no UID, so it answers for
++  a new enrolment too, and is served on the API's own switch alone.
++- `packet_details.py`: readPacket -- the packet as it was submitted: what it
++  asked to change, the values it sent and the documents it carried, copied
++  from an allowlist, so the biometrics, the photos, the document scans and
++  the operator's and the centre's data never come back.
++
+ Nothing they return is redacted, the UID included (`_risa.py` says why).
+ """
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/_packet_extractor.py b/src/samadhaan_db_mcp/tools/enu_demographic/_packet_extractor.py
+new file mode 100644
+index 0000000..53723d0
+--- /dev/null
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/_packet_extractor.py
+@@ -0,0 +1,75 @@
++"""
++The packet-extractor API, and the toolset that reads a packet as it was
++submitted.
++
++A helper, not a tool module -- the leading underscore keeps discovery from
++scanning it. `packet_details.py` imports it. The packet-extractor API reads
++an ENU packet by its refId (readPacket) and answers with the packet as
++JSON: the resident profile the enrolment client wrote -- what the packet
++asks to change, the values it sends, the proofs it names -- with the
++documents it carries, and beside them the biometrics, the photos, and the
++operator's, the centre's and the client's audit data. It is the
++`packet_extractor` key of the HTTP service layer
++(`samadhaan_db_mcp/http_services.py`): its own settings
++(AGENT_SVC_PACKET_EXTRACTOR_*), its own client and its own circuit breaker
++(agent_svc_packet_extractor_breaker).
++
++The resident_info_search_api tools (_risa.py) read the resident's master
++record as it is now; this one reads the packet that enu-demographic
++validated. It takes the refId alone and needs no UID, so it answers for a
++new enrolment too, and it needs neither the process DB nor RISA: it is
++served while the API's own switch, AGENT_SVC_PACKET_EXTRACTOR_ENABLED, is on.
++
++Nothing it returns is redacted, as nothing the other demo_ tools return is
++(_risa.py says why). What keeps the biometrics, the photos, the document
++scans and the operator's and the centre's data out is packet_details.py's
++allowlist: the tool copies the fields it names, and nothing else.
++"""
++from samadhaan_db_mcp import http_services
++from samadhaan_db_mcp.http_services import (  # noqa: F401 -- re-exported
++    Endpoint,
++    NotFound,
++    UnusableAnswer,
++)
++from samadhaan_db_mcp.registry import Toolset
++
++#: The service this toolset calls. Its settings are AGENT_SVC_PACKET_EXTRACTOR_*.
++PACKET_EXTRACTOR = http_services.declare("packet_extractor", label="packet-extractor API")
++
++ENV_ENABLED = PACKET_EXTRACTOR.setting("ENABLED")
++
++#: GET <URL>/readPacket/v4.1?refId=<refId>: the packet, in version 4.1 of
++#: the packet's JSON.
++READ_PACKET = Endpoint("readPacket", "/readPacket/v4.1")
++
++GUIDANCE = """\
++demo_get_packet_details asks the packet-extractor API, read-only, for one
++packet by its refId (packetMetaData.refId) and returns the demographic part
++of it as it was submitted, unredacted: what the packet asked to change (the
++update bitmap), the values it sent (the name, date of birth, gender,
++address, mobile, email and head of family) and the documents it carried.
++That is what enu-demographic validated. Pick the tool by the question:
++
++- What did the packet ask for, with which values and proofs:
++  demo_get_packet_details.
++- What does the resident's record hold now, and what does it allow: the
++  resident-info-search-api tools (demo_get_uid_status and the others).
++
++Read the two side by side to see what the packet would have changed: its
++values against the master record's. It needs no UID, so it also answers
++for a new enrolment, which has no master record yet."""
++
++PACKET_EXTRACTOR_API = Toolset(
++    name="packet_extractor_api",
++    guidance=GUIDANCE,
++    # The API's own switch alone: the tool needs no other database or service.
++    enabled=PACKET_EXTRACTOR.is_enabled,
++    # readPacket only reads.
++    read_only=True,
++)
++
++
++def read_packet(refid: str):
++    """readPacket: the API's answer, parsed; None for an empty one. NotFound
++    when it answers 404."""
++    return PACKET_EXTRACTOR.call(READ_PACKET, {"refId": refid})
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py b/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py
+new file mode 100644
+index 0000000..c7a63e3
+--- /dev/null
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py
+@@ -0,0 +1,209 @@
++"""
++A packet's demographic part as it was submitted, through the
++packet-extractor API's readPacket: what it asked to change, the values it
++sent and the documents it carried, unredacted (_packet_extractor.py).
++
++enu-demographic validates the packet, not the master record: the update
++bitmap says which fields the packet changes, and each check reads the
++packet's new value (and its proof) against the record. The RISA tools give
++the record; this tool gives the packet. readPacket answers with the whole
++packet -- the resident profile, and the biometric captures, the photos, the
++document scans and the operator's, the centre's and the client's audit
++data beside it -- and the tool copies only the fields of its allowlist
++(`_details`): every key of the result is there, null when the packet holds
++no value for it, and nothing else is.
++
++What the API answers for a refId it has no packet for is not known yet: a
++404, an empty or `null` body, and an answer without `packet` are each read
++as found false. A packet whose referenceId is not the refId asked for is
++never returned.
++
++Raw values are returned as sent, not decoded: the update bitmap
++(`bitmapInd`, a string of bits), and the numbers of `mode` and
++`linkIdType`. RISA's bit names (_risa.BIT_NAMES) are there to decode the
++bitmap later.
++"""
++import re
++
++from samadhaan_db_mcp.database import InvalidArgument, as_list, refid_arg
++from samadhaan_db_mcp.registry import agent_tool
++from samadhaan_db_mcp.tools.enu_demographic._packet_extractor import (
++    PACKET_EXTRACTOR,
++    PACKET_EXTRACTOR_API,
++    READ_PACKET,
++    NotFound,
++    UnusableAnswer,
++    read_packet,
++)
++
++#: A refId as the API is asked for it: letters, digits and hyphens.
++_REFID = re.compile(r"[A-Za-z0-9-]+")
++
++#: The resident profile's extended attributes returned, picked by their `key`.
++ATTRIBUTES = ("isException", "exceptionBitmap", "nameUpdateType")
++
++#: The enrolment client's own flags of what the packet changed.
++CHANGED = ("nameChanged", "dobChanged", "genderChanged", "addressChanged", "relNameChanged",
++           "photoChanged", "biometricsChanged", "childUpdate")
++
++#: The name, and the language of its local-language twin.
++NAME = ("resName", "localResName", "langCode")
++
++#: The address, as codes and names.
++ADDRESS = ("state", "stateName", "district", "districtName", "subDistrict", "subDistrictName",
++           "vtc", "vtcName", "pincode", "poName", "country", "countryName", "line1", "line2")
++
++RESIDENCY = ("isNRI", "isResForeigner", "nationalityCode")
++
++#: The proofs the packet names (verification.document).
++PROOFS = ("poi", "poa", "pob", "por", "pof", "pod", "other")
++
++
++@agent_tool(PACKET_EXTRACTOR_API)
++def demo_get_packet_details(refid: str) -> str:
++    """The packet as it was submitted, unredacted: what it asked to change, and the values and documents it carried (packet-extractor API readPacket).
++
++    These are the facts enu-demographic validated that a failure's payload
++    lacks: the update bitmap, the DGN flag (isException), the new name, date
++    of birth, gender, address, mobile, email and head of family, and the
++    proof documents. It is the packet, not the resident's master record,
++    which demo_get_uid_status reads. It takes the refId alone and needs no
++    UID, so it answers for a new enrolment (N) too. found false: the API has
++    no packet for the refId.
++
++    - bitmapInd: the update bitmap, raw (as sent), not decoded here.
++      extendedAttributes: isException (the DGN flag), exceptionBitmap and
++      nameUpdateType, as sent (text); null when the packet has none.
++    - changed: the enrolment client's own flags (nameChanged, dobChanged,
++      genderChanged, addressChanged, relNameChanged, photoChanged,
++      biometricsChanged, childUpdate). They can disagree with the bitmap,
++      and enu-demographic goes by the bitmap: a packet has been seen with
++      nameChanged false and the name's bit set.
++    - name (resName, localResName, langCode); dob, gender, mobile and email,
++      each as the packet holds it; address (state, district, subDistrict,
++      vtc and pincode, the codes with their ...Name, poName, country and
++      countryName, line1, line2); headOfFamily (relation, parents, and
++      proof: the head-of-family proof); residency (isNRI, isResForeigner,
++      nationalityCode); death (dod, deceasedProfile, activationType). null
++      where the packet sent no value.
++    - The proof of birth the DOB checks read is dob.pob.documentId, not
++      proofDocuments.pob.
++    - proofDocuments: poi, poa, pob, por, pof, pod and other, each
++      {documentId, documentType}, or null when the packet names none.
++      documentType is the document's name as the enrolment client recorded
++      it. attachedDocuments: the documents the packet carries, as
++      [{id, docType}]; the scans themselves are not returned.
++    - sid, serviceRequestDate and enrolmentDate; linkId (the UID the packet
++      is linked to) and linkIdType; mode. mode and linkIdType are raw
++      numbers, not decoded here.
++
++    refid: the packet's refId (packetMetaData.refId).
++    """
++    return PACKET_EXTRACTOR.run_lookup(lambda: _details(refid), list_key="attachedDocuments")
++
++
++def _details(refid) -> dict:
++    refid = _refid(refid)
++    try:
++        answer = read_packet(refid)
++    except NotFound:
++        return {"refid": refid, "found": False}
++    if answer is None:
++        return {"refid": refid, "found": False}
++    if not isinstance(answer, dict):
++        raise UnusableAnswer(READ_PACKET.name, "something other than a JSON object")
++    packet = answer.get("packet")
++    if packet is None:
++        return {"refid": refid, "found": False}
++    if not isinstance(packet, dict):
++        raise UnusableAnswer(READ_PACKET.name, "a packet that is not a JSON object")
++    if str(packet.get("referenceId") or "").strip().lower() != refid.lower():
++        raise UnusableAnswer(READ_PACKET.name,
++                             "a packet whose referenceId is not the refId asked for")
++    return _allowlisted(refid, packet)
++
++
++def _refid(value) -> str:
++    """The refId, checked before any call: it goes into the API's query."""
++    refid = refid_arg(value)
++    if not _REFID.fullmatch(refid):
++        raise InvalidArgument("refid may hold only letters, digits and hyphens.")
++    return refid
++
++
++def _allowlisted(refid: str, packet: dict) -> dict:
++    """The result, built from the fields the allowlist names and nothing else."""
++    profile = _at(packet, "residentProfile")
++    return {
++        "refid": refid,
++        "found": True,
++        "sid": _at(profile, "sid"),
++        "serviceRequestDate": _at(profile, "serviceRequestDate"),
++        "enrolmentDate": _at(profile, "enrolmentDate"),
++        "linkId": _at(profile, "linkedEnrolment", "linkId"),
++        "linkIdType": _at(profile, "linkedEnrolment", "linkIdType", "type"),
++        "mode": _at(profile, "mode", "type"),
++        "bitmapInd": _at(profile, "bitmapInd"),
++        "extendedAttributes": _attributes(profile),
++        "changed": {name: _at(profile, name) for name in CHANGED},
++        "name": {name: _at(profile, name) for name in NAME},
++        "dob": _at(profile, "dob"),
++        "gender": _at(profile, "gender"),
++        "mobile": _at(profile, "mobile"),
++        "email": _at(profile, "email"),
++        "address": {name: _at(profile, name) for name in ADDRESS},
++        "headOfFamily": {
++            "relation": _at(profile, "relation"),
++            "parents": _at(profile, "parents"),
++            "proof": _at(profile, "verification", "headOfFamily"),
++        },
++        "residency": {name: _at(profile, name) for name in RESIDENCY},
++        "death": {
++            "dod": _at(profile, "dod"),
++            "deceasedProfile": _at(packet, "deceasedProfile"),
++            "activationType": _at(packet, "auditInfo", "activationType"),
++        },
++        "proofDocuments": {name: _proof(_at(profile, "verification", "document", name))
++                           for name in PROOFS},
++        "attachedDocuments": [{"id": _at(document, "id"), "docType": _at(document, "docType")}
++                              for document in as_list(_at(packet, "documents", "document"))],
++    }
++
++
++def _at(value, *path):
++    """The value at `path` under `value`, without its `valid` keys; None
++    where a step is missing or is not an object."""
++    for key in path:
++        if not isinstance(value, dict):
++            return None
++        value = value.get(key)
++    return _without_valid(value)
++
++
++def _without_valid(value):
++    """`value` with every `valid` key dropped, at any depth: the packet's
++    schema flag on each of its elements, which says nothing of the value."""
++    if isinstance(value, dict):
++        return {key: _without_valid(item) for key, item in value.items() if key != "valid"}
++    if isinstance(value, list):
++        return [_without_valid(item) for item in value]
++    return value
++
++
++def _attributes(profile) -> dict:
++    """The extended attributes in ATTRIBUTES, by key, values as sent; the
++    first of a key the packet holds twice."""
++    picked: dict = {}
++    for attribute in as_list(_at(profile, "extendedAttributes", "attribute")):
++        key = _at(attribute, "key")
++        if key in ATTRIBUTES and key not in picked:
++            picked[key] = _at(attribute, "value")
++    return {key: picked.get(key) for key in ATTRIBUTES}
++
++
++def _proof(document):
++    """A proof the packet names: its document id and type, or None."""
++    if not isinstance(document, dict):
++        return None
++    return {"documentId": document.get("documentId"),
++            "documentType": document.get("documentType")}
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 987a8aa..694a3ad 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -72,6 +72,29 @@ def fake_risa(monkeypatch):
+     fake.stop()
+ 
+ 
++@pytest.fixture
++def fake_packet_extractor(monkeypatch):
++    """The packet-extractor API faked in this process
++    (fake_packet_extractor.py), with the `packet_extractor` service switched
++    on and pointed at it. Its retry does not wait, as fake_risa's does not."""
++    import tenacity
++    from fake_packet_extractor import FakePacketExtractor
++    from samadhaan_db_mcp.tools.enu_demographic._packet_extractor import PACKET_EXTRACTOR
++
++    fake = FakePacketExtractor()
++    monkeypatch.setenv(PACKET_EXTRACTOR.setting("ENABLED"), "true")
++    monkeypatch.setenv(PACKET_EXTRACTOR.setting("URL"), fake.start())
++    for name in ("TIMEOUT_SECONDS", "MAX_OUTPUT_CHARS"):
++        monkeypatch.delenv(PACKET_EXTRACTOR.setting(name), raising=False)
++    monkeypatch.setattr(PACKET_EXTRACTOR._retrying_invoke.retry, "wait", tenacity.wait_none())
++    PACKET_EXTRACTOR.reset_client()
++    PACKET_EXTRACTOR.breaker.close()
++    yield fake
++    PACKET_EXTRACTOR.reset_client()
++    PACKET_EXTRACTOR.breaker.close()
++    fake.stop()
++
++
+ @pytest.fixture
+ def caller_tokens(tmp_path, monkeypatch):
+     """A tokens file for two callers, named by MCP_CALLER_TOKENS_FILE.
+diff --git a/tests/contract/tools_listing.json b/tests/contract/tools_listing.json
+index 7fa502c..6f2a1c2 100644
+--- a/tests/contract/tools_listing.json
++++ b/tests/contract/tools_listing.json
+@@ -23,6 +23,30 @@
+     },
+     "name": "bio_get_refid_index"
+   },
++  {
++    "_meta": {
++      "uidai.crm/guidance": "demo_get_packet_details asks the packet-extractor API, read-only, for one\npacket by its refId (packetMetaData.refId) and returns the demographic part\nof it as it was submitted, unredacted: what the packet asked to change (the\nupdate bitmap), the values it sent (the name, date of birth, gender,\naddress, mobile, email and head of family) and the documents it carried.\nThat is what enu-demographic validated. Pick the tool by the question:\n\n- What did the packet ask for, with which values and proofs:\n  demo_get_packet_details.\n- What does the resident's record hold now, and what does it allow: the\n  resident-info-search-api tools (demo_get_uid_status and the others).\n\nRead the two side by side to see what the packet would have changed: its\nvalues against the master record's. It needs no UID, so it also answers\nfor a new enrolment, which has no master record yet.",
++      "uidai.crm/toolset": "packet_extractor_api"
++    },
++    "annotations": {
++      "readOnlyHint": true
++    },
++    "description": "The packet as it was submitted, unredacted: what it asked to change, and the values and documents it carried (packet-extractor API readPacket).\n\nThese are the facts enu-demographic validated that a failure's payload\nlacks: the update bitmap, the DGN flag (isException), the new name, date\nof birth, gender, address, mobile, email and head of family, and the\nproof documents. It is the packet, not the resident's master record,\nwhich demo_get_uid_status reads. It takes the refId alone and needs no\nUID, so it answers for a new enrolment (N) too. found false: the API has\nno packet for the refId.\n\n- bitmapInd: the update bitmap, raw (as sent), not decoded here.\n  extendedAttributes: isException (the DGN flag), exceptionBitmap and\n  nameUpdateType, as sent (text); null when the packet has none.\n- changed: the enrolment client's own flags (nameChanged, dobChanged,\n  genderChanged, addressChanged, relNameChanged, photoChanged,\n  biometricsChanged, childUpdate). They can disagree with the bitmap,\n  and enu-demographic goes by the bitmap: a packet has been seen with\n  nameChanged false and the name's bit set.\n- name (resName, localResName, langCode); dob, gender, mobile and email,\n  each as the packet holds it; address (state, district, subDistrict,\n  vtc and pincode, the codes with their ...Name, poName, country and\n  countryName, line1, line2); headOfFamily (relation, parents, and\n  proof: the head-of-family proof); residency (isNRI, isResForeigner,\n  nationalityCode); death (dod, deceasedProfile, activationType). null\n  where the packet sent no value.\n- The proof of birth the DOB checks read is dob.pob.documentId, not\n  proofDocuments.pob.\n- proofDocuments: poi, poa, pob, por, pof, pod and other, each\n  {documentId, documentType}, or null when the packet names none.\n  documentType is the document's name as the enrolment client recorded\n  it. attachedDocuments: the documents the packet carries, as\n  [{id, docType}]; the scans themselves are not returned.\n- sid, serviceRequestDate and enrolmentDate; linkId (the UID the packet\n  is linked to) and linkIdType; mode. mode and linkIdType are raw\n  numbers, not decoded here.\n\nrefid: the packet's refId (packetMetaData.refId).",
++    "inputSchema": {
++      "properties": {
++        "refid": {
++          "title": "Refid",
++          "type": "string"
++        }
++      },
++      "required": [
++        "refid"
++      ],
++      "title": "demo_get_packet_detailsArguments",
++      "type": "object"
++    },
++    "name": "demo_get_packet_details"
++  },
+   {
+     "_meta": {
+       "uidai.crm/guidance": "These tools read enu-biometric's own working tables in uidprocessv2_2,\nread-only, by the packet's refId (`packetMetaData.refId` in the payload).\nPick the tool by the question:\n\n- Where is the packet in the biometric pipeline, is a substage stuck, how\n  long did a step take, was it retried: bio_get_packet_stage_summary, then\n  bio_get_packet_stage_timeline for the rows behind it.\n- Is the applicant parked, which candidates is it waiting for, which\n  applicants are waiting on a candidate: bio_get_parking_status.\n- Which candidates ABIS returned and with what scores: bio_get_abis_candidates.\n  What the service knew about each candidate when it decided:\n  bio_get_candidate_facts. Cross-match verdicts of a parked update packet:\n  bio_get_parking_match_verdicts. What the Update Checker said:\n  bio_get_update_checker_result. Which of these records exist:\n  bio_list_helper_records. Any other field of a record:\n  bio_get_helper_record_fields.\n\nNone of these tables holds the final approve/reject verdict; the reason code\nand the rule do. The tables are live, so rows written after the failure can\nbe present: compare their timestamps with the time of the failure. The\nservice also keeps working copies in Redis, which these tools do not read.\nFor a *_DATA_NOT_FOUND reason code (for example BIO_STAGE_TRACKER_DATA_NOT_FOUND,\nBIO_PARKING_QUEUE_STORE_DATA_NOT_FOUND or\nUPDATE_CHECKER_BIO_HELPER_CACHE_STORE_DATA_NOT_FOUND), a missing row agrees\nwith what the service reported. A row that is present now shows the record\nexists; say so with its timestamps instead of guessing why the service did\nnot find it.",
+diff --git a/tests/fake_packet_extractor.py b/tests/fake_packet_extractor.py
+new file mode 100644
+index 0000000..19ef292
+--- /dev/null
++++ b/tests/fake_packet_extractor.py
+@@ -0,0 +1,177 @@
++"""
++The packet-extractor API as the tests need it: an HTTP/1.1 server in this
++process, on a free loopback port, answering readPacket
++(GET /readPacket/v4.1?refId=<refId>) from what a test put in.
++
++- `packets` maps a refId to the body of its answer, sent with 200: a JSON
++  value, sent as JSON text, or bytes, sent as they are -- so a test can
++  send an empty body, `null`, an answer without `packet`, JSON quoted as a
++  JSON string, or text that is not JSON. What the API answers for a refId
++  it has no packet for is not known yet; this answers 404, with the JSON
++  error body a Spring service sends, and a test sends the other answers
++  through `packets`.
++- A test can queue what the next calls get (a status and a body; a
++  connection closed with no answer; a body sent slowly), and delay every
++  answer.
++- It records every call: the path, the query, and the headers by their
++  lower-case names.
++
++It is a real HTTP server on a real socket, so the query's encoding, the
++request id header, keep-alive, the deadline and the proxy bypass are all
++exercised for real.
++
++`sample()` is the sample answer of a test packet (fixtures/read_packet_v4_1.json):
++readPacket's answer for SAMPLE_REFID as received, but for the resident's
++UID and name, the operator's name, UID and id, and the client machine's id,
++which are dummy values, and the document scans and the photos, empty in
++the sample, which hold the marker strings in MARKERS, so a test can prove
++none of them comes back.
++"""
++import json
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++from urllib.parse import parse_qs, urlsplit
++
++PATH = "/readPacket/v4.1"
++
++SAMPLE = Path(__file__).parent / "fixtures" / "read_packet_v4_1.json"
++
++#: The sample packet's refId (its packet.referenceId).
++SAMPLE_REFID = "5665407e-da41-4fe8-b6ab-14e3c8bb2699"
++
++#: What the sample holds where the scans and the photos go.
++MARKERS = ("MARKER-DOCUMENT-SCAN-0", "MARKER-DOCUMENT-SCAN-1", "MARKER-DOCUMENT-SCAN-2",
++           "MARKER-DOCUMENT-SCAN-3", "MARKER-PHOTO", "MARKER-PHOTO-RAW-DATA",
++           "MARKER-EXCEPTION-PHOTO", "MARKER-EXCEPTION-PHOTO-RAW-DATA")
++
++#: The dummy values in the sample: the resident's, and the operator's and
++#: the client machine's.
++RESIDENT_UID = "999911112222"
++RESIDENT_NAME = "Asha Devi"
++RESIDENT_NAME_LOCAL = "ஆஷா தேவி"
++OPERATOR_VALUES = ("Test Operator", "999933334444", "Test_Operator", "TEST-MACHINE-0001")
++
++
++def sample() -> dict:
++    """A fresh copy of the sample answer, for a test to change."""
++    return json.loads(SAMPLE.read_text("utf-8"))
++
++
++class FakePacketExtractor:
++    def __init__(self):
++        #: refId -> the body of its 200 answer: a JSON value, or bytes.
++        self.packets: dict = {}
++        #: What the next calls get, in turn: see `answer`, `drop` and `slow`.
++        self.queued: list = []
++        #: Seconds to wait before answering any call.
++        self.delay = 0.0
++        #: Every call received: (path, query as a dict, headers by lower-case name).
++        self.calls: list = []
++        self.url = None
++        self._lock = threading.Lock()
++        self._server = None
++
++    def start(self) -> str:
++        fake = self
++
++        class Handler(BaseHTTPRequestHandler):
++            # Keep-alive, as the API's server speaks it.
++            protocol_version = "HTTP/1.1"
++
++            def do_GET(self):
++                fake._answer(self)
++
++            def log_message(self, *args):
++                pass
++
++        server = _QuietServer(("127.0.0.1", 0), Handler)
++        # A short poll, so that `stop` does not wait half a second per test.
++        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02},
++                         daemon=True).start()
++        self._server = server
++        self.url = f"http://127.0.0.1:{server.server_address[1]}"
++        return self.url
++
++    def stop(self) -> None:
++        if self._server is not None:
++            self._server.shutdown()
++            self._server.server_close()
++
++    def answer(self, status: int, body=b"", times: int = 1) -> None:
++        """Answer the next `times` calls with `status` and `body`."""
++        self.queued.extend([("answer", status, body)] * times)
++
++    def drop(self, times: int = 1) -> None:
++        """Close the connection of the next `times` calls with no answer."""
++        self.queued.extend([("drop",)] * times)
++
++    def slow(self, body, seconds: float, pieces: int = 20) -> None:
++        """Answer the next call with 200 and `body`, sent in `pieces` spread
++        over `seconds`: each piece arrives well within a read timeout, the
++        whole body does not."""
++        self.queued.append(("slow", body, seconds, pieces))
++
++    def requests(self) -> list:
++        """The refIds asked for, in order."""
++        return [query.get("refId") for _, query, _ in self.calls]
++
++    # -- answering -----------------------------------------------------------
++
++    def _answer(self, handler) -> None:
++        parts = urlsplit(handler.path)
++        query = {name: values[-1]
++                 for name, values in parse_qs(parts.query, keep_blank_values=True).items()}
++        with self._lock:
++            self.calls.append((parts.path, query,
++                               {name.lower(): value for name, value in handler.headers.items()}))
++            queued = self.queued.pop(0) if self.queued else None
++        if self.delay:
++            time.sleep(self.delay)
++        if queued is not None and queued[0] == "drop":
++            # Nothing written: the client reads a closed connection.
++            handler.close_connection = True
++            return
++        if queued is not None and queued[0] == "slow":
++            _, body, seconds, pieces = queued
++            data = _bytes(body)
++            _headers(handler, 200, len(data))
++            size = max(1, -(-len(data) // pieces))
++            for start in range(0, len(data), size):
++                handler.wfile.write(data[start:start + size])
++                handler.wfile.flush()
++                time.sleep(seconds / pieces)
++            return
++        if queued is not None:
++            _, status, body = queued
++        elif parts.path == PATH and query.get("refId") in self.packets:
++            status, body = 200, self.packets[query["refId"]]
++        else:
++            status, body = 404, {"timestamp": "2026-12-17T10:00:00.000+00:00", "status": 404,
++                                 "error": "Not Found", "path": parts.path}
++        data = _bytes(body)
++        _headers(handler, status, len(data))
++        handler.wfile.write(data)
++
++
++def _bytes(body) -> bytes:
++    if isinstance(body, bytes):
++        return body
++    return json.dumps(body, ensure_ascii=False).encode("utf-8")
++
++
++def _headers(handler, status: int, length: int) -> None:
++    handler.send_response(status)
++    handler.send_header("Content-Type", "application/json")
++    handler.send_header("Content-Length", str(length))
++    handler.end_headers()
++
++
++class _QuietServer(ThreadingHTTPServer):
++    daemon_threads = True
++
++    def handle_error(self, request, client_address):
++        # A client that gave up mid-answer (a test of the deadline) breaks
++        # the pipe; the test checks what the client saw.
++        pass
+diff --git a/tests/fixtures/read_packet_v4_1.json b/tests/fixtures/read_packet_v4_1.json
+new file mode 100644
+index 0000000..112ccf7
+--- /dev/null
++++ b/tests/fixtures/read_packet_v4_1.json
+@@ -0,0 +1,857 @@
++{
++    "packet": {
++        "valid": false,
++        "biometric": null,
++        "exceptionBiometric": null,
++        "residentProfile": {
++            "state": null,
++            "version": "4.1",
++            "valid": true,
++            "country": null,
++            "stateName": null,
++            "lostUidDetails": null,
++            "verification": {
++                "valid": true,
++                "headOfFamily": null,
++                "document": {
++                    "valid": true,
++                    "other": {
++                        "valid": true,
++                        "documentId": "DOC2369",
++                        "documentType": "Self Declaration Annexure I (Applicable for cases where the DoB is verified in Aadhaar FOR ADULTS)"
++                    },
++                    "por": null,
++                    "pof": null,
++                    "poa": null,
++                    "poi": {
++                        "valid": true,
++                        "documentId": "DOC2362",
++                        "documentType": "Certificate issued by Head of Shelter Home and District Social Welfare Officer ( only for disability related matters)"
++                    },
++                    "pob": null,
++                    "pod": null
++                },
++                "introducer": null,
++                "choiceValue": {
++                    "valid": true,
++                    "other": {
++                        "valid": true,
++                        "documentId": "DOC2369",
++                        "documentType": "Self Declaration Annexure I (Applicable for cases where the DoB is verified in Aadhaar FOR ADULTS)"
++                    },
++                    "por": null,
++                    "pof": null,
++                    "poa": null,
++                    "poi": {
++                        "valid": true,
++                        "documentId": "DOC2362",
++                        "documentType": "Certificate issued by Head of Shelter Home and District Social Welfare Officer ( only for disability related matters)"
++                    },
++                    "pob": null,
++                    "pod": null
++                }
++            },
++            "eid": null,
++            "dob": null,
++            "mode": {
++                "type": 1
++            },
++            "gender": null,
++            "relation": null,
++            "linkedEnrolment": {
++                "valid": true,
++                "linkId": "999911112222",
++                "linkIdType": {
++                    "type": 0
++                }
++            },
++            "localCountry": null,
++            "extendedAttributes": {
++                "valid": true,
++                "attribute": [
++                    {
++                        "value": "2026-08-20T12:28:00.000+00:00",
++                        "key": "pageLastUpdated",
++                        "valid": true
++                    },
++                    {
++                        "value": "true",
++                        "key": "isResumable",
++                        "valid": true
++                    },
++                    {
++                        "value": "true",
++                        "key": "isCancel",
++                        "valid": true
++                    },
++                    {
++                        "value": "",
++                        "key": "grievanceId",
++                        "valid": true
++                    },
++                    {
++                        "value": "false",
++                        "key": "isException",
++                        "valid": true
++                    },
++                    {
++                        "value": "",
++                        "key": "exceptionBitmap",
++                        "valid": true
++                    },
++                    {
++                        "value": "false",
++                        "key": "isProbe",
++                        "valid": true
++                    }
++                ],
++                "attributeCount": 7
++            },
++            "sid": "S137988446968020260820175441",
++            "biometricCapture": {
++                "valid": true,
++                "biometricCaptureTrail": [
++                    {
++                        "valid": true,
++                        "biometricCaptureCount": 1,
++                        "biometricCapture": [
++                            {
++                                "valid": true,
++                                "startDate": "2026-08-20T17:57:21",
++                                "endDate": "2026-08-20T17:57:25",
++                                "deviceInfo": {
++                                    "parameterCount": 12,
++                                    "valid": true,
++                                    "parameter": [
++                                        {
++                                            "name": "auto-capture-supported",
++                                            "value": "false",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "disable-auto-capture-supported",
++                                            "value": "false",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "device-model",
++                                            "value": "UIDAI Simulator",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "device-make",
++                                            "value": "UIDAI Simulator",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "graphical-feedback-supported",
++                                            "value": "false",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "firmware-revision",
++                                            "value": "1.0.0.1",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "detection-supported",
++                                            "value": "false",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "user-feedback-supported",
++                                            "value": "false",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "serial-num",
++                                            "value": "TI100001",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "video-supported",
++                                            "value": "false",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "modality",
++                                            "value": "Face",
++                                            "valid": true
++                                        },
++                                        {
++                                            "name": "device-uri",
++                                            "value": "127.0.0.1:6662",
++                                            "valid": true
++                                        }
++                                    ]
++                                },
++                                "bestAttempt": true,
++                                "cbeffIndex": "20000",
++                                "quality": 87,
++                                "bodyPartList": {
++                                    "valid": true,
++                                    "bodyPartCount": 1,
++                                    "bodyPart": [
++                                        {
++                                            "type": 2,
++                                            "valid": true,
++                                            "subType": 0
++                                        }
++                                    ]
++                                },
++                                "forced": false,
++                                "missingPartList": null,
++                                "deleted": false
++                            }
++                        ],
++                        "group": "face"
++                    }
++                ],
++                "biometricCaptureTrailCount": 1
++            },
++            "vtc": null,
++            "district": null,
++            "subDistrict": null,
++            "pincode": null,
++            "serviceRequestNumber": "S137/98844/69680",
++            "informationSharingConsent": true,
++            "biometricMatch": null,
++            "enrolmentDate": "2026-08-20T17:54:41",
++            "parents": null,
++            "email": null,
++            "langCode": null,
++            "vtcName": null,
++            "enrolmentNumber": null,
++            "resForeignerVerification": null,
++            "addressChanged": false,
++            "aid": null,
++            "applicationNumber": null,
++            "biometricsChanged": false,
++            "bitmapInd": "01000010000001000000100000000111",
++            "building": null,
++            "buildingLabel": null,
++            "careof": null,
++            "childUpdate": false,
++            "countryName": null,
++            "deceasedEnrolment": false,
++            "defaultPoName": null,
++            "districtName": null,
++            "dobChanged": false,
++            "emailVerified": false,
++            "exceptionBitmapInd": null,
++            "forceQaFlag": false,
++            "genderChanged": false,
++            "isNRI": false,
++            "isResForeigner": false,
++            "isdCode": null,
++            "landmark": null,
++            "landmarkLabel": null,
++            "languageChanged": false,
++            "line1": null,
++            "line2": null,
++            "line3": null,
++            "localAddressChanged": false,
++            "localAddressEdited": false,
++            "localBuilding": null,
++            "localBuildingLabel": null,
++            "localCareof": null,
++            "localDistrict": null,
++            "localLandmark": null,
++            "localLandmarkLabel": null,
++            "localLine1": null,
++            "localLine2": null,
++            "localLine3": null,
++            "localLocality": null,
++            "localLocalityLabel": null,
++            "localNameChanged": false,
++            "localNameEdited": false,
++            "localRelNameChanged": false,
++            "localRelNameEdited": false,
++            "localResName": "ஆஷா தேவி",
++            "localResOriginalName": null,
++            "localState": null,
++            "localStreet": null,
++            "localStreetLabel": null,
++            "localSubDistrict": null,
++            "localVtc": null,
++            "locality": null,
++            "localityLabel": null,
++            "mobile": null,
++            "mobileVerified": false,
++            "nameChanged": false,
++            "nationalityCode": null,
++            "noOfDocumentPages": 0,
++            "photoChanged": true,
++            "poName": null,
++            "poNameLocal": null,
++            "poType": null,
++            "relNameChanged": false,
++            "resName": "Asha Devi",
++            "resOriginalName": "Dfsgdfg",
++            "serviceRequestDate": "2026-08-20T17:54:41",
++            "street": null,
++            "streetLabel": null,
++            "subDistrictName": null
++        },
++        "levelOfIntroducer": 0,
++        "levelOfResident": 1,
++        "isIntroducerEODReview": false,
++        "isOperatorEODReview": false,
++        "isSupervisorEODReview": false,
++        "introducerInfo": null,
++        "documents": {
++            "valid": true,
++            "document": [
++                {
++                    "id": "DOC2362",
++                    "type": "PDF",
++                    "valid": true,
++                    "base64value": "MARKER-DOCUMENT-SCAN-0",
++                    "verificationResponse": null,
++                    "documentMetadata": null,
++                    "docType": "POI"
++                },
++                {
++                    "id": "DOC2369",
++                    "type": "PDF",
++                    "valid": true,
++                    "base64value": "MARKER-DOCUMENT-SCAN-1",
++                    "verificationResponse": null,
++                    "documentMetadata": null,
++                    "docType": "OTHER"
++                },
++                {
++                    "id": "DOC2386",
++                    "type": "PDF",
++                    "valid": true,
++                    "base64value": "MARKER-DOCUMENT-SCAN-2",
++                    "verificationResponse": null,
++                    "documentMetadata": null,
++                    "docType": "OTHER"
++                },
++                {
++                    "id": "DOC2387",
++                    "type": "PDF",
++                    "valid": true,
++                    "base64value": "MARKER-DOCUMENT-SCAN-3",
++                    "verificationResponse": null,
++                    "documentMetadata": null,
++                    "docType": "OTHER"
++                }
++            ],
++            "documentCount": 4
++        },
++        "deceasedProfile": null,
++        "levelOfIntroducerSignature": null,
++        "namespace": "http://www.uidai.gov.in/enrol/export/resident-demographics/4.2",
++        "auditInfo": {
++            "location": null,
++            "version": "3.3.4.2/10094-1",
++            "valid": true,
++            "gps": {
++                "valid": true,
++                "altitude": null,
++                "latitude": "0E-10",
++                "longitude": "0E-10",
++                "deviceInfo": null
++            },
++            "currentOperator": {
++                "name": "Test Operator",
++                "version": null,
++                "valid": true,
++                "timestamp": null,
++                "lvsDetails": null,
++                "sid": null,
++                "biometricCapture": null,
++                "uid": "999933334444",
++                "opid": "Test_Operator",
++                "consentToken": null
++            },
++            "currentSupervisor": null,
++            "startDate": "2026-08-20T17:54:46+05:30",
++            "endDate": "2026-08-20T17:58:00+05:30",
++            "extendedAttributes": null,
++            "stepTransitions": {
++                "valid": true,
++                "transition": [
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:56:06.296237756",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "SRNGeneration::Completed",
++                        "toStep": "DemoCapture::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:56:23.519133886",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "DemoCapture::Completed",
++                        "toStep": "POIValidation::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:57:09.206946759",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "POIValidation::Completed",
++                        "toStep": "POIValidation::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:57:27.421001342",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "POIValidation::Completed",
++                        "toStep": "FaceValidation::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:57:37.699144442",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "FaceValidation::Completed",
++                        "toStep": "OPTR_BIO_AUTH::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:57:40.921743254",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "OPTR_BIO_AUTH::Completed",
++                        "toStep": "Payment::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:58:01.769770184",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "Payment::Completed",
++                        "toStep": "ACKSLIP_UPLOAD::Completed",
++                        "action": null
++                    },
++                    {
++                        "valid": true,
++                        "timestamp": "2026-08-20T17:58:02.917776522",
++                        "actorId": null,
++                        "actorRole": null,
++                        "fromStep": "ACKSLIP_UPLOAD::Completed",
++                        "toStep": "UPC_PUBLISHED::Completed",
++                        "action": null
++                    }
++                ],
++                "transitionCount": 8
++            },
++            "updateType": {
++                "type": {
++                    "type": 3
++                },
++                "valid": true,
++                "updateMode": {
++                    "type": 0
++                }
++            },
++            "enrolmentType": null,
++            "clientVersion": "3.3.4.2/10094-1",
++            "registrarId": "000",
++            "clientId": "45879",
++            "registrarName": "UIDAI-Registrar",
++            "agencyId": "0000",
++            "agencyName": "UIDAI-EA",
++            "clientMachineId": "TEST-MACHINE-0001",
++            "activationType": null,
++            "deceasedReportingType": null,
++            "demoOverride": null,
++            "fingerCaptureList": null,
++            "irisCaptureList": null,
++            "photoCaptureList": {
++                "valid": true,
++                "photoCaptureCount": 1,
++                "photoCapture": [
++                    {
++                        "valid": true,
++                        "manualIntervention": {
++                            "type": 0
++                        },
++                        "qss": {
++                            "valid": true,
++                            "faceLandmarkList": {
++                                "valid": true,
++                                "landmarkCount": 2,
++                                "landmark": [
++                                    {
++                                        "value": 0,
++                                        "valid": true,
++                                        "landmarkType": {
++                                            "type": 1
++                                        },
++                                        "x": 308,
++                                        "y": 239
++                                    },
++                                    {
++                                        "value": 0,
++                                        "valid": true,
++                                        "landmarkType": {
++                                            "type": 0
++                                        },
++                                        "x": 407,
++                                        "y": 241
++                                    }
++                                ]
++                            },
++                            "faceQualityFeedbackList": {
++                                "valid": true,
++                                "faceQualityFeedback": [
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 0
++                                        },
++                                        "score": 61.75715446472168
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 2
++                                        },
++                                        "score": 99.02020263671875
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 3
++                                        },
++                                        "score": 0.15471906960010529
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 4
++                                        },
++                                        "score": -1.1573330163955688
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 10
++                                        },
++                                        "score": 100.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 14
++                                        },
++                                        "score": 45.999999046325684
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 11
++                                        },
++                                        "score": 100.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 5
++                                        },
++                                        "score": 77.1999979019165
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 6
++                                        },
++                                        "score": 100.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 7
++                                        },
++                                        "score": 100.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 8
++                                        },
++                                        "score": 83.50000381469727
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 9
++                                        },
++                                        "score": 80.90909004211426
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 18
++                                        },
++                                        "score": 90.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 17
++                                        },
++                                        "score": 100.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 16
++                                        },
++                                        "score": 96.40000343322754
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 1
++                                        },
++                                        "score": 87.13302612304688
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": "Not supported.",
++                                        "compliance": {
++                                            "type": 3
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 13
++                                        },
++                                        "score": 0.0
++                                    },
++                                    {
++                                        "valid": true,
++                                        "comments": null,
++                                        "compliance": {
++                                            "type": 0
++                                        },
++                                        "faceQualityAttribute": {
++                                            "type": 12
++                                        },
++                                        "score": 1.0
++                                    }
++                                ],
++                                "faceQualityFeedbackCount": 18
++                            },
++                            "overallComments": null,
++                            "overallCompliance": {
++                                "type": 0
++                            },
++                            "overallScore": 87.0
++                        },
++                        "endTime": "2026-08-20T17:57:25",
++                        "startTime": "2026-08-20T17:57:21"
++                    }
++                ]
++            }
++        },
++        "levelToSupervisors": null,
++        "levelToSupervisorSignatures": null,
++        "levelToOperators": {
++            "valid": true,
++            "levelToOperatorSupervisor": [
++                {
++                    "valid": true,
++                    "level": 1,
++                    "name": null,
++                    "version": null,
++                    "timestamp": null,
++                    "lvsDetails": null,
++                    "biometricCapture": null,
++                    "uid": null,
++                    "opid": null
++                }
++            ],
++            "levelToOperatorSupervisorCount": 1
++        },
++        "levelToOperatorSignatures": {
++            "valid": true,
++            "levelToSignature": [
++                {
++                    "type": "OPERTAOR",
++                    "valid": true,
++                    "level": 1,
++                    "isSignaturePresent": true
++                }
++            ],
++            "levelToSignatureCount": 1
++        },
++        "levelToMetaDataInfo": {
++            "valid": true,
++            "levelToMetaData": [
++                {
++                    "valid": true,
++                    "level": 1,
++                    "levelToMetadataType": {
++                        "type": 0
++                    }
++                }
++            ],
++            "levelToMetaDataCount": 1
++        },
++        "levelToReviewInfo": {
++            "valid": true,
++            "levelToReview": [
++                {
++                    "valid": true,
++                    "level": 1,
++                    "reviewInfo": {
++                        "version": null,
++                        "valid": true,
++                        "holdDate": null,
++                        "holdReason": null,
++                        "rejectReason": null,
++                        "reviewDate": null,
++                        "reviewStatus": {
++                            "type": 1
++                        },
++                        "reviewType": {
++                            "type": 0
++                        }
++                    }
++                }
++            ],
++            "levelToReviewCount": 1
++        },
++        "residentauthdetails": null,
++        "biometricFlag": false,
++        "isUpdate": false,
++        "qaRecordObjectId": 0,
++        "reporterProfile": null,
++        "storedResidentProfileData": null,
++        "priority": 0,
++        "reason": null,
++        "isOperatorAuthSuccess": false,
++        "isGuardianAuthSuccess": false,
++        "isResidentAuthSuccess": false,
++        "referenceId": "5665407e-da41-4fe8-b6ab-14e3c8bb2699",
++        "enrollmentPacketURI": {
++            "priority": 0,
++            "type": null,
++            "fileName": null,
++            "valid": false,
++            "dupFilesFolderUri": null,
++            "uri": null,
++            "enrolmentId": "S137988446968020260820175441",
++            "entityIdentifier": null
++        },
++        "digitalSignatureInfo": null,
++        "operatorAuthStatus": null,
++        "supervisorAuthStatus": null,
++        "introducerAuthStatus": null,
++        "creationDate": null,
++        "stageSkipInfo": {
++            "valid": true,
++            "skipTypeKey": "UC"
++        },
++        "reasonCode": null,
++        "packetProcesStatus": {
++            "type": 1
++        },
++        "cogentUpdateRequired": false,
++        "dqDispositionDate": null,
++        "dqErrorCodes": null,
++        "guardianAuthStatus": null,
++        "holdResolnCode": null,
++        "holdResolnEntryKey": 0,
++        "holdResolnProceed": false,
++        "holdResolnType": null,
++        "isAuthSuccess": false,
++        "issueOrRejectionDate": null,
++        "lostUID": false,
++        "mbBioUpdate": false,
++        "pktStageStatus": null,
++        "pktStatus": null,
++        "requestApplication": null,
++        "resendInfo": null,
++        "residentAuthStatus": null,
++        "residentUID": 0,
++        "entityIdentifier": null
++    },
++    "photo": "MARKER-PHOTO",
++    "photoRawData": "MARKER-PHOTO-RAW-DATA",
++    "exceptionPhotoRawData": "MARKER-EXCEPTION-PHOTO-RAW-DATA",
++    "exceptionPhoto": "MARKER-EXCEPTION-PHOTO",
++    "bestPhotoScore": 0,
++    "bestPhotoIndex": 20000,
++    "forcedQABy": null,
++    "forcedQAReasonCodes": null,
++    "migrationRequired": false
++}
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index af754e5..c3e4f67 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -5,7 +5,7 @@ import json
+ from pathlib import Path
+ 
+ from helpers import audit_lines
+-from samadhaan_db_mcp import database, grpc_services, registry
++from samadhaan_db_mcp import database, registry, server
+ from samadhaan_db_mcp.__main__ import main
+ 
+ PROCESS_DB_TOOLS = {"bio_get_packet_stage_summary", "bio_get_parking_status"}
+@@ -42,7 +42,7 @@ def test_listing_with_every_database_on_is_the_contract(monkeypatch, capsys):
+     # monkeypatch puts back each switch it set first, however it is left.
+     # The switches are the declared ones, so a new one cannot leak on.
+     registry.discover()
+-    for backend in [*database.databases(), *grpc_services.services()]:
++    for backend in [*database.databases(), *server.services()]:
+         monkeypatch.setenv(backend.setting("ENABLED"), "false")
+     assert main(["listing", "--all-databases"]) == 0
+     assert capsys.readouterr().out == CONTRACT.read_text("utf-8")
+diff --git a/tests/test_contract.py b/tests/test_contract.py
+index b7a1d5b..6121b3c 100644
+--- a/tests/test_contract.py
++++ b/tests/test_contract.py
+@@ -10,7 +10,8 @@ on, must be exactly tests/contract/tools_listing.json:
+   split (packet-CRM commit 432ed04) and are unchanged;
+ - get_rules_by_reason_code was added here, and so were enu-demographic's
+   demo_get_uid_status, demo_get_update_history and demo_get_mbu_status,
+-  and, on 2026-12-17, demo_get_name_history and demo_get_enrolment_dob.
++  and, on 2026-12-17, demo_get_name_history and demo_get_enrolment_dob,
++  and demo_get_packet_details, the first tool on an HTTP service.
+ 
+ A deliberate change -- a new tool, a reworded description or guidance, a new
+ argument -- is a prompt change for every caller. Make it here, regenerate the
+@@ -25,7 +26,7 @@ from pathlib import Path
+ 
+ import pytest
+ 
+-from samadhaan_db_mcp import database, grpc_services, registry, server
++from samadhaan_db_mcp import database, registry, server
+ 
+ CONTRACT = Path(__file__).parent / "contract" / "tools_listing.json"
+ 
+@@ -35,7 +36,7 @@ def every_database_on(monkeypatch):
+     """Every database and every service switched on: what `listing
+     --all-databases` does."""
+     registry.discover()
+-    for backend in [*database.databases(), *grpc_services.services()]:
++    for backend in [*database.databases(), *server.services()]:
+         monkeypatch.setenv(backend.setting("ENABLED"), "true")
+ 
+ 
+diff --git a/tests/test_http_services.py b/tests/test_http_services.py
+new file mode 100644
+index 0000000..2e36c85
+--- /dev/null
++++ b/tests/test_http_services.py
+@@ -0,0 +1,413 @@
++"""
++The HTTP service layer (samadhaan_db_mcp/http_services.py): the guarantees
++every tool calling an HTTP service inherits -- the switch, the deadline over
++the whole call, the body's size, the retry of an unreachable service, the
++breaker and what it does not count, the failure lines, the JSON body, the
++request id, the query's encoding, the proxy bypass, what is logged, and the
++boot check, /ready and the metrics.
++
++The service under test is the `packet_extractor` key, against the
++packet-extractor API faked in this process on a real loopback HTTP server
++(fake_packet_extractor.py).
++"""
++import json
++import socket
++import time
++import uuid
++
++import httpx2
++import pytest
++
++from fake_packet_extractor import PATH, SAMPLE_REFID
++from samadhaan_db_mcp import config, database, http_services, metrics, server
++from samadhaan_db_mcp.http_services import Endpoint
++from samadhaan_db_mcp.tools.enu_demographic import _packet_extractor
++
++SERVICE = _packet_extractor.PACKET_EXTRACTOR
++READ_PACKET = _packet_extractor.READ_PACKET
++METHOD = "readPacket"
++REFID = SAMPLE_REFID
++ANSWER = {"packet": {"referenceId": REFID}}
++
++
++def _lookup(refid: str = REFID):
++    """One lookup through the layer: the result and the call's record."""
++    with database.recording() as record_:
++        result = SERVICE.run_lookup(lambda: {"answer": _packet_extractor.read_packet(refid)})
++    return result, record_
++
++
++def _count(outcome: str) -> float:
++    return metrics.SERVICE_CALLS.labels(service="packet_extractor", method=METHOD,
++                                        outcome=outcome)._value.get()
++
++
++def _closed_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++def _point_at_nothing(monkeypatch):
++    monkeypatch.setenv(SERVICE.setting("URL"), f"http://127.0.0.1:{_closed_port()}")
++    SERVICE.reset_client()
++
++
++class _Logged:
++    """Stands in for the layer's logger: the lines it was given."""
++
++    def __init__(self):
++        self.lines = []
++
++    def error(self, event, **fields):
++        self.lines.append((event, fields))
++
++
++# ----------------------------------------------------------------------
++# A call
++# ----------------------------------------------------------------------
++
++def test_a_call_is_noted_counted_and_carries_a_request_id(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = ANSWER
++    before = _count("ok")
++
++    result, record_ = _lookup()
++
++    assert json.loads(result) == {"answer": ANSWER}
++    assert (record_.outcome, record_.services, record_.databases) == \
++        (None, ["packet_extractor"], [])
++    assert _count("ok") == before + 1
++    [(path, query, headers)] = fake_packet_extractor.calls
++    assert (path, query) == (PATH, {"refId": REFID})
++    assert uuid.UUID(headers["x-request-id"]).version == 4
++
++
++def test_the_query_is_encoded_by_the_client(fake_packet_extractor):
++    """A value is sent as a query parameter, never spliced into the URL: what
++    the server reads is the value, whatever it holds."""
++    awkward = "a b&refId=other#x/../y"
++    fake_packet_extractor.packets[awkward] = ANSWER
++    assert SERVICE.call(READ_PACKET, {"refId": awkward}) == ANSWER
++    [(path, query, _)] = fake_packet_extractor.calls
++    assert (path, query) == (PATH, {"refId": awkward})
++
++
++def test_not_found_is_an_answer_for_the_tool(fake_packet_extractor):
++    before = _count("not_found")
++    with pytest.raises(http_services.NotFound):
++        _packet_extractor.read_packet(REFID)
++    assert _count("not_found") == before + 1
++    assert SERVICE.breaker.fail_counter == 0
++
++
++@pytest.mark.parametrize("body, parsed", [
++    (ANSWER, ANSWER),
++    (json.dumps(json.dumps(ANSWER)).encode(), ANSWER),
++    (b"", None),
++    (b" \r\n", None),
++    (b"null", None),
++    (b'"null"', None),
++    (b'""', None),
++    (b"[1, 2]", [1, 2]),
++], ids=["json", "json_in_a_string", "empty", "blank", "null", "null_in_a_string",
++        "empty_string", "array"])
++def test_a_body_is_returned_as_json(fake_packet_extractor, body, parsed):
++    fake_packet_extractor.packets[REFID] = body
++    assert SERVICE.call(READ_PACKET, {"refId": REFID}) == parsed
++
++
++@pytest.mark.parametrize("body", [b"<html><body>Bad gateway</body></html>",
++                                  b'"not JSON inside"', b"\xff\xfe\xfd"],
++                         ids=["html", "text_in_a_string", "not_text"])
++def test_a_body_that_is_not_json_is_a_failure(fake_packet_extractor, body):
++    fake_packet_extractor.packets[REFID] = body
++    result, record_ = _lookup()
++    assert result == ("The packet-extractor API call failed (HTTP 200, not JSON), so nothing "
++                      "was read. This is an evidence gap, not a finding.")
++    assert record_.outcome == "failed"
++    assert SERVICE.breaker.fail_counter == 1
++
++
++def test_an_unreachable_service_is_retried_with_a_new_request_id(fake_packet_extractor):
++    """The connection closed with no answer, twice: the third call is answered."""
++    fake_packet_extractor.packets[REFID] = ANSWER
++    fake_packet_extractor.drop(times=2)
++
++    result, _ = _lookup()
++
++    assert json.loads(result) == {"answer": ANSWER}
++    ids = [headers["x-request-id"] for _, _, headers in fake_packet_extractor.calls]
++    assert len(ids) == len(set(ids)) == 3
++    assert SERVICE.breaker.fail_counter == 0
++
++
++def test_a_service_that_stays_unreachable_is_one_failure(fake_packet_extractor):
++    fake_packet_extractor.drop(times=3)
++
++    result, record_ = _lookup()
++
++    assert result == ("The packet-extractor API call failed (RemoteProtocolError), so nothing "
++                      "was read. This is an evidence gap, not a finding.")
++    assert record_.outcome == "failed"
++    assert len(fake_packet_extractor.calls) == 3
++    assert SERVICE.breaker.fail_counter == 1
++
++
++def test_a_refused_connection_is_retried_and_logged_with_the_clients_reason(
++        fake_packet_extractor, monkeypatch):
++    """Nothing listens on the port: the call never reached the service, and
++    the client's own text says why, so the log line carries it."""
++    logged = _Logged()
++    monkeypatch.setattr(http_services, "logger", logged)
++    _point_at_nothing(monkeypatch)
++
++    result, record_ = _lookup()
++
++    assert result == ("The packet-extractor API call failed (ConnectError), so nothing was "
++                      "read. This is an evidence gap, not a finding.")
++    assert record_.outcome == "failed"
++    assert SERVICE._retrying_invoke.statistics["attempt_number"] == 3
++    assert SERVICE.breaker.fail_counter == 1
++    [(event, fields)] = logged.lines
++    assert (event, fields["method"], fields["status"], fields["problem"]) == \
++        ("A tool service call failed", METHOD, None, "ConnectError")
++    assert "Connection refused" in fields["reason"]
++    assert len(fields["reason"]) <= http_services.MAX_REASON_CHARS
++    assert uuid.UUID(fields["request_id"])
++
++
++def test_an_outage_opens_the_breaker(fake_packet_extractor):
++    fake_packet_extractor.answer(500, b'{"error": "Internal Server Error"}', times=5)
++
++    outcomes = [_lookup()[1].outcome for _ in range(4)]
++
++    # The third failure trips the breaker, and pybreaker reports that call
++    # as the trip; the fourth never reaches the service.
++    assert outcomes == ["failed", "failed", "breaker_open", "breaker_open"]
++    assert len(fake_packet_extractor.calls) == 3
++    assert _lookup()[0] == ("The packet-extractor API is failing and its circuit breaker is "
++                            "open, so nothing was read. This is an evidence gap, not a finding.")
++
++
++@pytest.mark.parametrize("status", [400, 401, 403, 404, 405, 422])
++def test_an_answer_about_the_request_does_not_open_the_breaker(fake_packet_extractor, status):
++    fake_packet_extractor.answer(status, times=5)
++    for _ in range(5):
++        _lookup()
++    assert SERVICE.breaker.current_state == "closed"
++    assert len(fake_packet_extractor.calls) == 5
++
++
++@pytest.mark.parametrize("status", [408, 429, 502, 503])
++def test_a_server_that_gives_up_or_asks_for_fewer_calls_counts_as_failing(
++        fake_packet_extractor, status):
++    fake_packet_extractor.answer(status, times=3)
++    for _ in range(3):
++        _lookup()
++    assert SERVICE.breaker.current_state == "open"
++
++
++@pytest.mark.parametrize("status", [401, 403])
++def test_a_refused_call_is_reported_as_such(fake_packet_extractor, status):
++    fake_packet_extractor.answer(status)
++    result, record_ = _lookup()
++    assert result == (f"The packet-extractor API refused this server's call (HTTP {status}), "
++                      f"so nothing was read. This is an evidence gap, not a finding.")
++    assert record_.outcome == "access_denied"
++
++
++@pytest.mark.parametrize("status", [500, 302])
++def test_any_other_status_is_a_failure_that_names_it(fake_packet_extractor, status):
++    """A redirect is not followed: it could lead anywhere."""
++    fake_packet_extractor.answer(status, b"")
++    result, record_ = _lookup()
++    assert result == (f"The packet-extractor API call failed (HTTP {status}), so nothing was "
++                      f"read. This is an evidence gap, not a finding.")
++    assert record_.outcome == "failed"
++    assert len(fake_packet_extractor.calls) == 1
++
++
++def test_a_call_past_its_deadline(fake_packet_extractor, monkeypatch):
++    monkeypatch.setenv(SERVICE.setting("TIMEOUT_SECONDS"), "0.2")
++    fake_packet_extractor.packets[REFID] = ANSWER
++    fake_packet_extractor.delay = 1.0
++
++    result, record_ = _lookup()
++
++    assert result == ("The packet-extractor API did not answer within 0.2 seconds "
++                      "(AGENT_SVC_PACKET_EXTRACTOR_TIMEOUT_SECONDS), so nothing was read. "
++                      "This is an evidence gap, not a finding.")
++    assert record_.outcome == "timed_out"
++    # Not retried: a slow service would only be slower.
++    assert len(fake_packet_extractor.calls) == 1
++    assert SERVICE.breaker.fail_counter == 1
++
++
++def test_the_deadline_bounds_the_whole_call_not_each_read(fake_packet_extractor, monkeypatch):
++    """Each piece of the body arrives within the timeout, the whole body
++    would not: the call is given up at its deadline."""
++    monkeypatch.setenv(SERVICE.setting("TIMEOUT_SECONDS"), "0.5")
++    fake_packet_extractor.slow({"packet": {"referenceId": REFID, "pad": "x" * 2000}},
++                               seconds=3.0)
++
++    started = time.monotonic()
++    result, record_ = _lookup()
++
++    assert time.monotonic() - started < 2.0
++    assert record_.outcome == "timed_out"
++    assert result.startswith("The packet-extractor API did not answer within 0.5 seconds")
++
++
++def test_a_body_over_the_limit_is_a_failure_that_does_not_open_the_breaker(
++        fake_packet_extractor, monkeypatch):
++    """Too large is one record's answer, not an outage."""
++    monkeypatch.setattr(http_services, "MAX_BODY_BYTES", 1000)
++    fake_packet_extractor.packets[REFID] = {"packet": {"pad": "x" * 5000}}
++
++    results = [_lookup()[0] for _ in range(4)]
++
++    assert set(results) == {"The packet-extractor API call failed (HTTP 200, a body over 1000 "
++                            "bytes), so nothing was read. This is an evidence gap, not a "
++                            "finding."}
++    assert SERVICE.breaker.current_state == "closed"
++
++
++def test_what_the_service_said_is_never_logged(fake_packet_extractor, monkeypatch):
++    """A failure is logged with its method, status and request id. The
++    body, which may name the resident, is not even read."""
++    logged = _Logged()
++    monkeypatch.setattr(http_services, "logger", logged)
++    fake_packet_extractor.answer(500, b'{"error": "no packet for Asha Devi, 9876543210"}')
++
++    _lookup()
++
++    [(_, fields)] = logged.lines
++    [(_, _, headers)] = fake_packet_extractor.calls
++    assert fields == {"service": "packet_extractor", "method": METHOD, "status": 500,
++                      "problem": None, "request_id": headers["x-request-id"], "reason": None}
++
++
++def test_the_client_never_goes_through_a_proxy(fake_packet_extractor, monkeypatch):
++    """Whatever the environment says: a client that trusted it would send
++    even this loopback call to the dead proxy."""
++    for name in ("NO_PROXY", "no_proxy"):
++        monkeypatch.delenv(name, raising=False)
++    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy",
++                 "all_proxy"):
++        monkeypatch.setenv(name, f"http://127.0.0.1:{_closed_port()}")
++    fake_packet_extractor.packets[REFID] = ANSWER
++    with httpx2.Client(trust_env=True) as trusting, pytest.raises(httpx2.TransportError):
++        trusting.get(f"{fake_packet_extractor.url}{PATH}", params={"refId": REFID})
++    SERVICE.reset_client()
++
++    assert json.loads(_lookup()[0]) == {"answer": ANSWER}
++
++
++def test_switched_off_nothing_is_called(fake_packet_extractor, monkeypatch):
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "false")
++    result, record_ = _lookup()
++    assert result == ("The packet-extractor API tools are switched off "
++                      "(AGENT_SVC_PACKET_EXTRACTOR_ENABLED is not true), so nothing was read. "
++                      "This is an evidence gap, not a finding.")
++    assert (record_.outcome, record_.services) == ("switched_off", [])
++    assert fake_packet_extractor.calls == []
++
++
++# ----------------------------------------------------------------------
++# Endpoints
++# ----------------------------------------------------------------------
++
++@pytest.mark.parametrize("name, path", [
++    ("readPacket", "readPacket/v4.1"),
++    ("readPacket", "/readPacket/../admin"),
++    ("readPacket", "/readPacket/./v4.1"),
++    ("readPacket", "/readPacket?refId=x"),
++    ("readPacket", "/read packet"),
++    ("readPacket", "//other-host/readPacket"),
++    ("readPacket", "/"),
++    ("read packet", "/readPacket/v4.1"),
++    ("", "/readPacket/v4.1"),
++])
++def test_an_endpoint_is_a_name_and_a_plain_absolute_path(name, path):
++    with pytest.raises(ValueError):
++        Endpoint(name, path)
++
++
++def test_a_call_names_an_endpoint_and_passes_text(fake_packet_extractor):
++    with pytest.raises(TypeError, match="Endpoint"):
++        SERVICE.call("/readPacket/v4.1", {"refId": REFID})
++    with pytest.raises(TypeError, match="text"):
++        SERVICE.call(READ_PACKET, {"refId": 12345})
++    assert fake_packet_extractor.calls == []
++
++
++# ----------------------------------------------------------------------
++# Declaring a service
++# ----------------------------------------------------------------------
++
++def test_a_service_is_declared_once_and_shared():
++    assert http_services.declare("packet_extractor", label="packet-extractor API") is SERVICE
++    with pytest.raises(ValueError, match="declared twice"):
++        http_services.declare("packet_extractor", label="another label")
++    with pytest.raises(ValueError, match="must match"):
++        http_services.declare("Bad-Key", label="x")
++
++
++def test_its_settings_and_breaker_are_named_by_its_key():
++    assert SERVICE.setting("URL") == "AGENT_SVC_PACKET_EXTRACTOR_URL"
++    assert SERVICE.breaker_name == "agent_svc_packet_extractor_breaker"
++    assert SERVICE in http_services.services()
++    assert SERVICE in server.services()
++
++
++# ----------------------------------------------------------------------
++# Boot, /ready and the metrics
++# ----------------------------------------------------------------------
++
++def test_boot_refuses_a_service_switched_on_without_its_url(monkeypatch):
++    monkeypatch.setenv("MCP_AUTH", "off")
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "true")
++    monkeypatch.delenv(SERVICE.setting("URL"), raising=False)
++    assert server.boot_errors() == [
++        "AGENT_SVC_PACKET_EXTRACTOR_ENABLED=true requires AGENT_SVC_PACKET_EXTRACTOR_URL to be "
++        "set."]
++    monkeypatch.setenv(SERVICE.setting("URL"), "http://packet-extractor:8080")
++    assert server.boot_errors() == []
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "false")
++    monkeypatch.delenv(SERVICE.setting("URL"))
++    assert server.boot_errors() == []
++
++
++@pytest.mark.parametrize("url", ["packet-extractor:8080", "ftp://packet-extractor",
++                                 "http://", "http://packet-extractor:99999",
++                                 "http://packet-extractor:0", "http://packet-extractor/?a=b",
++                                 "https://packet-extractor/#top"])
++def test_boot_refuses_a_url_that_is_not_a_base_url(monkeypatch, url):
++    """A host:port alone, as a gRPC service's TARGET is, above all. The
++    value is not quoted: a URL can carry a password."""
++    monkeypatch.setenv("MCP_AUTH", "off")
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "true")
++    monkeypatch.setenv(SERVICE.setting("URL"), url)
++    assert server.boot_errors() == [
++        "AGENT_SVC_PACKET_EXTRACTOR_URL must be an http:// or https:// URL with a host, and "
++        "no query or fragment."]
++
++
++@pytest.mark.parametrize("url", ["http://packet-extractor:8080",
++                                 "https://packet-extractor.example/extractor/",
++                                 "http://10.0.0.5:30080"])
++def test_a_base_url_may_have_a_port_and_a_path(monkeypatch, url):
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "true")
++    monkeypatch.setenv(SERVICE.setting("URL"), url)
++    assert http_services.validate() == []
++
++
++def test_ready_and_metrics_name_the_services_switched_on(fake_packet_extractor, http_server,
++                                                         caller_tokens):
++    base = http_server(server.build_app("127.0.0.1"))
++    with httpx2.Client(trust_env=False, timeout=10) as client:
++        ready = client.get(base + config.READY_PATH).json()
++        scraped = client.get(base + config.METRICS_PATH).text
++    assert ready["services"] == ["packet_extractor"]
++    assert 'samadhaan_db_mcp_service_enabled{service="packet_extractor"} 1.0' in scraped
++    assert 'samadhaan_db_mcp_service_breaker_state{service="packet_extractor"} 0.0' in scraped
+diff --git a/tests/test_packet_details_tool.py b/tests/test_packet_details_tool.py
+new file mode 100644
+index 0000000..241da02
+--- /dev/null
++++ b/tests/test_packet_details_tool.py
+@@ -0,0 +1,459 @@
++"""
++enu-demographic's demo_get_packet_details
++(samadhaan_db_mcp/tools/enu_demographic/packet_details.py), which reads a
++packet as it was submitted from the packet-extractor API.
++
++The API is faked in this process on a real loopback HTTP server
++(fake_packet_extractor.py), answering with the sample answer of a test
++packet (fixtures/read_packet_v4_1.json), whose document scans and photos
++hold marker strings. The tool returns what its allowlist names,
++unredacted, and nothing else: so the tests check that every allowlisted
++field comes back as the packet holds it, and that no marker, and no
++biometric, photo, operator, GPS or centre key, does. The service layer's own
++guarantees are tested in test_http_services.py.
++"""
++import asyncio
++import json
++import socket
++from typing import Any
++
++import pytest
++
++from fake_packet_extractor import (
++    MARKERS,
++    OPERATOR_VALUES,
++    PATH,
++    RESIDENT_NAME,
++    RESIDENT_NAME_LOCAL,
++    RESIDENT_UID,
++    SAMPLE_REFID,
++    sample,
++)
++from helpers import audit_lines, mcp_session
++from samadhaan_db_mcp import config, metrics, registry, server
++from samadhaan_db_mcp.tools.enu_demographic import _packet_extractor
++
++TOOL = "demo_get_packet_details"
++REFID = SAMPLE_REFID
++SERVICE = _packet_extractor.PACKET_EXTRACTOR
++
++POI = ("Certificate issued by Head of Shelter Home and District Social Welfare Officer "
++       "( only for disability related matters)")
++OTHER = ("Self Declaration Annexure I (Applicable for cases where the DoB is verified in "
++         "Aadhaar FOR ADULTS)")
++
++#: Keys of the packet that must never come back: the biometrics, the photos,
++#: the document scans, and the operator's, the GPS's, the centre's and the
++#: client's audit data.
++NEVER = {"biometric", "exceptionBiometric", "biometricCapture", "biometricCaptureTrail",
++         "biometricMatch", "deviceInfo", "cbeffIndex", "photo", "photoRawData",
++         "exceptionPhoto", "exceptionPhotoRawData", "photoCaptureList", "bestPhotoScore",
++         "bestPhotoIndex", "base64value", "auditInfo", "currentOperator", "currentSupervisor",
++         "opid", "uid", "gps", "latitude", "longitude", "registrarId", "registrarName",
++         "agencyId", "agencyName", "clientId", "clientMachineId", "stepTransitions",
++         "levelToOperators", "levelToOperatorSignatures", "introducerInfo",
++         "enrollmentPacketURI", "residentUID"}
++
++
++def raw(**arguments) -> str:
++    return registry.get_tool(TOOL).invoke(arguments)
++
++
++def call(**arguments) -> Any:
++    """Invoke the tool as an agent would; parse JSON results."""
++    output = raw(**arguments)
++    try:
++        return json.loads(output)
++    except ValueError:
++        return output
++
++
++def keys(value) -> set:
++    """Every key of a parsed JSON value, at any depth."""
++    if isinstance(value, dict):
++        return set(value).union(*(keys(item) for item in value.values()))
++    if isinstance(value, list):
++        return set().union(*(keys(item) for item in value))
++    return set()
++
++
++def nulls(*names) -> dict:
++    return dict.fromkeys(names)
++
++
++#: The tool's answer for the sample packet, every allowlisted key with it.
++EXPECTED = {
++    "refid": REFID,
++    "found": True,
++    "sid": "S137988446968020260820175441",
++    "serviceRequestDate": "2026-08-20T17:54:41",
++    "enrolmentDate": "2026-08-20T17:54:41",
++    "linkId": RESIDENT_UID,
++    "linkIdType": 0,
++    "mode": 1,
++    "bitmapInd": "01000010000001000000100000000111",
++    "extendedAttributes": {"isException": "false", "exceptionBitmap": "",
++                           "nameUpdateType": None},
++    "changed": {"nameChanged": False, "dobChanged": False, "genderChanged": False,
++                "addressChanged": False, "relNameChanged": False, "photoChanged": True,
++                "biometricsChanged": False, "childUpdate": False},
++    "name": {"resName": RESIDENT_NAME, "localResName": RESIDENT_NAME_LOCAL, "langCode": None},
++    "dob": None,
++    "gender": None,
++    "mobile": None,
++    "email": None,
++    "address": nulls("state", "stateName", "district", "districtName", "subDistrict",
++                     "subDistrictName", "vtc", "vtcName", "pincode", "poName", "country",
++                     "countryName", "line1", "line2"),
++    "headOfFamily": nulls("relation", "parents", "proof"),
++    "residency": {"isNRI": False, "isResForeigner": False, "nationalityCode": None},
++    "death": nulls("dod", "deceasedProfile", "activationType"),
++    "proofDocuments": {"poi": {"documentId": "DOC2362", "documentType": POI},
++                       "poa": None, "pob": None, "por": None, "pof": None, "pod": None,
++                       "other": {"documentId": "DOC2369", "documentType": OTHER}},
++    "attachedDocuments": [{"id": "DOC2362", "docType": "POI"},
++                          {"id": "DOC2369", "docType": "OTHER"},
++                          {"id": "DOC2386", "docType": "OTHER"},
++                          {"id": "DOC2387", "docType": "OTHER"}],
++}
++
++
++# ======================================================================
++# What comes back
++# ======================================================================
++
++def test_every_allowlisted_field_comes_out_of_the_sample(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = sample()
++
++    output = raw(refid=REFID)
++
++    assert json.loads(output) == EXPECTED
++    # Unredacted: the UID and the names as the packet holds them, the local
++    # script as it is, not escaped.
++    for value in (RESIDENT_UID, RESIDENT_NAME, RESIDENT_NAME_LOCAL):
++        assert value in output
++    assert "[REDACTED" not in output
++    [(path, query, _)] = fake_packet_extractor.calls
++    assert (path, query) == (PATH, {"refId": REFID})
++
++
++def test_nothing_outside_the_allowlist_comes_back(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = sample()
++
++    output = raw(refid=REFID)
++
++    for value in (*MARKERS, *OPERATOR_VALUES):
++        assert value not in output
++    assert keys(json.loads(output)) == keys(EXPECTED)
++    assert not keys(json.loads(output)) & NEVER
++    # The packet's own schema flag, on every element of it.
++    assert "valid" not in keys(json.loads(output))
++
++
++def _filled() -> dict:
++    """The sample with every value the allowlist names and the sample leaves
++    null filled in. The sample shows none of these objects, so their shapes
++    are made up; each holds `valid` keys at more than one depth."""
++    answer = sample()
++    packet = answer["packet"]
++    profile = packet["residentProfile"]
++    profile.update({
++        "dob": {"valid": True, "day": 17, "month": 11, "year": 1987,
++                "status": {"valid": True, "type": 1},
++                "pob": {"valid": True, "documentId": "DOC3001",
++                        "documentType": "Birth Certificate"}},
++        "gender": {"valid": True, "type": 2},
++        "mobile": {"valid": True, "number": "9876543210", "verified": False},
++        "email": {"valid": True, "address": "asha@example.com"},
++        "relation": {"valid": True, "type": {"valid": True, "type": 3}, "name": "Ravi",
++                     "uid": "999955556666"},
++        "parents": {"valid": True, "list": [{"valid": True, "name": "Ravi"}]},
++        "state": "29", "stateName": "Karnataka", "district": "572",
++        "districtName": "Bengaluru Urban", "subDistrict": "5547",
++        "subDistrictName": "Bangalore North", "vtc": "803013", "vtcName": "Bengaluru",
++        "pincode": "560001", "poName": "Jayanagar", "country": "IN", "countryName": "India",
++        "line1": "14, 12th Main", "line2": "Jayanagar",
++        "langCode": "06", "isNRI": True, "nationalityCode": "IN", "dod": "2026-01-02",
++    })
++    profile["verification"]["headOfFamily"] = {"valid": True, "documentId": "DOC3002",
++                                               "documentType": "Ration card"}
++    profile["verification"]["document"]["pob"] = {"valid": True, "documentId": "DOC3001",
++                                                  "documentType": "Birth Certificate"}
++    profile["extendedAttributes"]["attribute"].append(
++        {"key": "nameUpdateType", "value": "MINOR", "valid": True})
++    packet["deceasedProfile"] = {"valid": True, "dod": "2026-01-02",
++                                 "reporter": {"valid": True, "relation": "SON"}}
++    packet["auditInfo"]["activationType"] = {"valid": True, "type": 1}
++    return answer
++
++
++def test_the_objects_come_as_sent_without_their_valid_keys(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = _filled()
++
++    result = call(refid=REFID)
++
++    assert result["dob"] == {"day": 17, "month": 11, "year": 1987, "status": {"type": 1},
++                             "pob": {"documentId": "DOC3001",
++                                     "documentType": "Birth Certificate"}}
++    assert (result["gender"], result["mobile"], result["email"]) == \
++        ({"type": 2}, {"number": "9876543210", "verified": False},
++         {"address": "asha@example.com"})
++    assert result["headOfFamily"] == {
++        "relation": {"type": {"type": 3}, "name": "Ravi", "uid": "999955556666"},
++        "parents": {"list": [{"name": "Ravi"}]},
++        "proof": {"documentId": "DOC3002", "documentType": "Ration card"}}
++    assert result["death"] == {"dod": "2026-01-02",
++                               "deceasedProfile": {"dod": "2026-01-02",
++                                                   "reporter": {"relation": "SON"}},
++                               "activationType": {"type": 1}}
++    assert result["address"] == {
++        "state": "29", "stateName": "Karnataka", "district": "572",
++        "districtName": "Bengaluru Urban", "subDistrict": "5547",
++        "subDistrictName": "Bangalore North", "vtc": "803013", "vtcName": "Bengaluru",
++        "pincode": "560001", "poName": "Jayanagar", "country": "IN", "countryName": "India",
++        "line1": "14, 12th Main", "line2": "Jayanagar"}
++    assert result["name"]["langCode"] == "06"
++    assert result["residency"] == {"isNRI": True, "isResForeigner": False,
++                                   "nationalityCode": "IN"}
++    assert result["extendedAttributes"] == {"isException": "false", "exceptionBitmap": "",
++                                            "nameUpdateType": "MINOR"}
++    # The proof of birth the DOB checks read, and the one among the proofs.
++    assert result["proofDocuments"]["pob"] == {"documentId": "DOC3001",
++                                               "documentType": "Birth Certificate"}
++    assert "valid" not in keys(result)
++
++
++def test_every_key_is_there_when_the_packet_holds_nothing_for_it(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = {"packet": {"referenceId": REFID}}
++    result = call(refid=REFID)
++    assert result == {
++        "refid": REFID, "found": True, "sid": None, "serviceRequestDate": None,
++        "enrolmentDate": None, "linkId": None, "linkIdType": None, "mode": None,
++        "bitmapInd": None,
++        "extendedAttributes": nulls("isException", "exceptionBitmap", "nameUpdateType"),
++        "changed": nulls(*EXPECTED["changed"]), "name": nulls(*EXPECTED["name"]),
++        "dob": None, "gender": None, "mobile": None, "email": None,
++        "address": EXPECTED["address"], "headOfFamily": EXPECTED["headOfFamily"],
++        "residency": nulls(*EXPECTED["residency"]), "death": EXPECTED["death"],
++        "proofDocuments": nulls(*EXPECTED["proofDocuments"]), "attachedDocuments": [],
++    }
++
++
++def test_the_body_parses_as_json_and_as_a_json_encoded_string(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = json.dumps(json.dumps(sample())).encode()
++    assert call(refid=REFID) == EXPECTED
++
++
++def test_the_refid_is_matched_whatever_its_case(fake_packet_extractor):
++    asked = REFID.upper()
++    fake_packet_extractor.packets[asked] = sample()
++    result = call(refid=asked)
++    assert (result["refid"], result["found"], result["sid"]) == (asked, True, EXPECTED["sid"])
++
++
++def test_a_long_list_of_documents_is_cut_to_fit(fake_packet_extractor, monkeypatch):
++    monkeypatch.setenv(SERVICE.setting("MAX_OUTPUT_CHARS"), "3000")
++    answer = sample()
++    answer["packet"]["documents"]["document"].extend(
++        {"id": f"DOC{9000 + n}", "type": "PDF", "valid": True, "base64value": "MARKER",
++         "docType": "OTHER"} for n in range(200))
++    fake_packet_extractor.packets[REFID] = answer
++
++    output = raw(refid=REFID)
++
++    assert len(output) <= 3000
++    result = json.loads(output)
++    assert result["attachedDocuments_left_out_to_fit"] > 0
++    assert len(result["attachedDocuments"]) + result["attachedDocuments_left_out_to_fit"] == 204
++    assert result["attachedDocuments"][0] == {"id": "DOC2362", "docType": "POI"}
++    assert result["bitmapInd"] == EXPECTED["bitmapInd"]
++
++
++# ======================================================================
++# No packet, another packet, no answer
++# ======================================================================
++
++@pytest.mark.parametrize("body", [None, b"", b"null", {"photo": "", "migrationRequired": False},
++                                  {"packet": None}],
++                         ids=["404", "empty", "null", "no_packet", "packet_null"])
++def test_no_packet_is_found_false(fake_packet_extractor, capsys, body):
++    if body is not None:
++        fake_packet_extractor.packets[REFID] = body
++
++    result = json.loads(server.run_tool(TOOL, {"refid": REFID}))
++
++    assert result == {"refid": REFID, "found": False}
++    [line] = audit_lines(capsys.readouterr().out)
++    assert (line["outcome"], line["services"]) == ("not_found", ["packet_extractor"])
++
++
++@pytest.mark.parametrize("reference_id", ["aaaaaaaa-0000-0000-0000-000000000000", None, ""])
++def test_another_packet_is_never_returned(fake_packet_extractor, capsys, reference_id):
++    answer = sample()
++    answer["packet"]["referenceId"] = reference_id
++    fake_packet_extractor.packets[REFID] = answer
++
++    result = server.run_tool(TOOL, {"refid": REFID})
++
++    assert result == ("The packet-extractor API answered with a packet whose referenceId is "
++                      "not the refId asked for, so none of it is returned. This is an evidence "
++                      "gap, not a finding.")
++    [line] = audit_lines(capsys.readouterr().out)
++    assert line["outcome"] == "failed"
++
++
++@pytest.mark.parametrize("body, what", [
++    ([sample()], "something other than a JSON object"),
++    (b"42", "something other than a JSON object"),
++    ({"packet": "packet"}, "a packet that is not a JSON object"),
++])
++def test_an_answer_that_is_not_a_packet_is_not_read_as_one(fake_packet_extractor, body, what):
++    fake_packet_extractor.packets[REFID] = body
++    assert raw(refid=REFID) == (f"The packet-extractor API answered with {what}, so none of "
++                                f"it is returned. This is an evidence gap, not a finding.")
++
++
++def _closed_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++def _fail_500(fake, monkeypatch):
++    fake.answer(500, b"")
++
++
++def _time_out(fake, monkeypatch):
++    monkeypatch.setenv(SERVICE.setting("TIMEOUT_SECONDS"), "0.2")
++    fake.packets[REFID] = sample()
++    fake.delay = 1.0
++
++
++def _refuse(fake, monkeypatch):
++    monkeypatch.setenv(SERVICE.setting("URL"), f"http://127.0.0.1:{_closed_port()}")
++    SERVICE.reset_client()
++
++
++@pytest.mark.parametrize("make, line, outcome", [
++    (_fail_500, "The packet-extractor API call failed (HTTP 500), so nothing was read. This "
++                "is an evidence gap, not a finding.", "failed"),
++    (_time_out, "The packet-extractor API did not answer within 0.2 seconds "
++                "(AGENT_SVC_PACKET_EXTRACTOR_TIMEOUT_SECONDS), so nothing was read. This is "
++                "an evidence gap, not a finding.", "timed_out"),
++    (_refuse, "The packet-extractor API call failed (ConnectError), so nothing was read. This "
++              "is an evidence gap, not a finding.", "failed"),
++], ids=["500", "timeout", "refused"])
++def test_a_call_that_failed_says_so(fake_packet_extractor, monkeypatch, capsys, make, line,
++                                    outcome):
++    make(fake_packet_extractor, monkeypatch)
++
++    assert server.run_tool(TOOL, {"refid": REFID}) == line
++
++    [audited] = audit_lines(capsys.readouterr().out)
++    assert (audited["outcome"], audited["services"]) == (outcome, ["packet_extractor"])
++    assert SERVICE.breaker.fail_counter == 1
++
++
++def test_the_refused_connection_was_retried(fake_packet_extractor, monkeypatch):
++    _refuse(fake_packet_extractor, monkeypatch)
++    raw(refid=REFID)
++    assert SERVICE._retrying_invoke.statistics["attempt_number"] == 3
++
++
++def test_three_failures_open_the_breaker(fake_packet_extractor):
++    fake_packet_extractor.answer(500, b"", times=3)
++    fake_packet_extractor.packets[REFID] = sample()
++
++    results = [raw(refid=REFID) for _ in range(4)]
++
++    assert results[3] == ("The packet-extractor API is failing and its circuit breaker is "
++                          "open, so nothing was read. This is an evidence gap, not a finding.")
++    # The fourth call never reached the API.
++    assert len(fake_packet_extractor.calls) == 3
++
++
++# ======================================================================
++# The argument
++# ======================================================================
++
++@pytest.mark.parametrize("refid, said", [
++    (" ", "refid is required."),
++    ("a" * 37, "refid is longer than the column (36 characters)."),
++    ("5665407e/../admin", "refid may hold only letters, digits and hyphens."),
++    ("5665407e da41", "refid may hold only letters, digits and hyphens."),
++    ("5665407e&refId=x", "refid may hold only letters, digits and hyphens."),
++    ("5665407e%20", "refid may hold only letters, digits and hyphens."),
++    ("5665407e_da41", "refid may hold only letters, digits and hyphens."),
++    ("५६६५४०७", "refid may hold only letters, digits and hyphens."),
++])
++def test_a_bad_refid_is_an_invalid_argument_and_nothing_is_asked(fake_packet_extractor,
++                                                                  capsys, refid, said):
++    assert server.run_tool(TOOL, {"refid": refid}) == f"Invalid argument: {said} Nothing was read."
++    assert fake_packet_extractor.calls == []
++    [line] = audit_lines(capsys.readouterr().out)
++    assert line["outcome"] == "invalid_argument"
++
++
++def test_the_refid_is_trimmed_before_it_is_asked_for(fake_packet_extractor):
++    fake_packet_extractor.packets[REFID] = sample()
++    assert call(refid=f"  {REFID}\n")["found"] is True
++    assert fake_packet_extractor.requests() == [REFID]
++
++
++# ======================================================================
++# Served, audited and counted
++# ======================================================================
++
++def test_the_call_is_audited_and_counted(fake_packet_extractor, capsys):
++    fake_packet_extractor.packets[REFID] = sample()
++    counter = metrics.SERVICE_CALLS.labels(service="packet_extractor", method="readPacket",
++                                           outcome="ok")
++    before = counter._value.get()
++
++    server.run_tool(TOOL, {"refid": REFID}, caller="packet_crm")
++
++    [line] = audit_lines(capsys.readouterr().out)
++    assert (line["caller"], line["outcome"], line["databases"], line["services"]) == \
++        ("packet_crm", "ok", [], ["packet_extractor"])
++    assert line["arguments"] == {"refid": REFID}
++    assert counter._value.get() == before + 1
++    [(_, _, headers)] = fake_packet_extractor.calls
++    assert headers["x-request-id"]
++
++
++def test_switched_off_it_is_not_listed_and_says_so(monkeypatch, capsys):
++    def served():
++        return {entry.tool.name for entry in registry.enabled_entries()}
++
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "false")
++    assert TOOL not in served()
++    assert server.run_tool(TOOL, {"refid": REFID}) == (
++        "The packet-extractor API tools are switched off (AGENT_SVC_PACKET_EXTRACTOR_ENABLED "
++        "is not true), so nothing was read. This is an evidence gap, not a finding.")
++    [line] = audit_lines(capsys.readouterr().out)
++    assert (line["outcome"], line["services"]) == ("switched_off", [])
++    # Its own switch alone: neither the process DB nor RISA is needed.
++    monkeypatch.setenv(SERVICE.setting("ENABLED"), "true")
++    monkeypatch.setenv("PROCESS_DB_ENABLED", "false")
++    monkeypatch.setenv("AGENT_SVC_RISA_ENABLED", "false")
++    assert TOOL in served()
++
++
++def test_it_is_listed_and_answers_over_mcp(fake_packet_extractor, http_server, caller_tokens):
++    """What packet-CRM's investigator would be offered, over HTTP with a
++    caller's token: the call runs on the server's worker thread."""
++    fake_packet_extractor.packets[REFID] = sample()
++    url = http_server(server.build_app("127.0.0.1")) + config.MCP_PATH
++
++    async def run():
++        async with mcp_session(url, caller_tokens["packet_crm"]) as client:
++            listed = {tool.name: tool for tool in (await client.list_tools()).tools}
++            result = await client.call_tool(TOOL, {"refid": REFID})
++            return listed, result
++
++    listed, result = asyncio.run(run())
++    assert listed[TOOL].meta[config.META_TOOLSET] == "packet_extractor_api"
++    assert listed[TOOL].meta[config.META_GUIDANCE] == _packet_extractor.GUIDANCE
++    assert listed[TOOL].annotations.read_only_hint is True
++    assert result.is_error is False
++    assert json.loads(result.content[0].text) == EXPECTED
+diff --git a/tests/test_registry.py b/tests/test_registry.py
+index e01cc31..12f17ab 100644
+--- a/tests/test_registry.py
++++ b/tests/test_registry.py
+@@ -36,7 +36,7 @@ SHIPPED = {
+     },
+     "enu_demographic": {"demo_get_uid_status", "demo_get_update_history",
+                         "demo_get_mbu_status", "demo_get_name_history",
+-                        "demo_get_enrolment_dob"},
++                        "demo_get_enrolment_dob", "demo_get_packet_details"},
+ }
+ 
+ #: Each service package's tool prefix: its pack's `tool_prefix`.
+diff --git a/tests/test_server.py b/tests/test_server.py
+index 196a007..0043bf5 100644
+--- a/tests/test_server.py
++++ b/tests/test_server.py
+@@ -18,7 +18,7 @@ from samadhaan_db_mcp.registry import Toolset, agent_tool
+ SWITCHES = ("PROCESS_DB_ENABLED", "AGENT_DB_PROCESS_V1_ENABLED",
+             "AGENT_DB_INDEX_MASTER_ENABLED", "AGENT_DB_UID_V2_ENABLED",
+             "AGENT_DB_REJECT_MASTER_ENABLED", "AGENT_DB_RULES_ENABLED",
+-            "AGENT_SVC_RISA_ENABLED")
++            "AGENT_SVC_RISA_ENABLED", "AGENT_SVC_PACKET_EXTRACTOR_ENABLED")
+ 
+ 
+ @pytest.fixture
