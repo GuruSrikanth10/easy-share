@@ -1,0 +1,2951 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 921063d..6caf259 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -832,6 +832,7 @@ agentic-resident-crm/
+ │   ├── test_mcp_client.py          # MCP client over real HTTP: catalog, roles, calls, outages
+ │   ├── test_mcp_server.py          # MCP server: listing, calls, health, readiness, the supervised local process
+ │   ├── test_agent_tool_evidence.py # Tool evidence through both lanes, the casebook and the fingerprint
++│   ├── test_prefetch.py            # The packs' `prefetch` tools: both stages, the prompts, the selection
+ │   ├── test_process_db_tools.py    # The process DB tools against the three tables (SQLite); the database layer
+ │   ├── test_request_tracker_tool.py # The request_tracker tool (SQLite): reading the row, lookup, privacy
+ │   ├── test_service_tools.py       # Tools per service and role: the packs' lists, start-up checks, subagent
+@@ -868,6 +869,8 @@ agentic-resident-crm/
+ │   │   ├── agent_factory.py        # Builds every agent as a deep agent: MCP tools, limits (section 3.5.1)
+ │   │   ├── rejection_context.py    # The direct lane's three prompts, in a fixed order, under
+ │   │   │                           #   REJECTION_PROMPT_MAX_CHARS (logs trimmed, nothing else)
++│   │   ├── prefetch.py             # The tools a pack names under `prefetch`, called by the
++│   │   │                           #   pipeline itself and shown to the agents (section 3.11)
+ │   │   ├── checkpointer.py         # Checkpointer backend: sqlite (default), postgres, or mysql
+ │   │   ├── mysql_saver.py          # The mysql saver, replacing a connection MySQL has closed
+ │   │   └── run_control.py          # Cancels a run the API stopped waiting for: its next model call,
+@@ -1929,7 +1932,7 @@ Instead of relying on an unpredictable LLM to orchestrate the subagents, the sys
+ 
+ 1. **Log Fetcher Node**: Cache-first (section 3.11). Reads `fetched_logs.txt` from `CasebookStorage` -- persisted by `POST /get-logs` before `/analyze-rejection` ever invokes the graph -- and uses it directly if present, with no live fetch. Only when that artifact is absent (a direct `/process-rejection` call, `local_run.py`, or any caller that invokes the graph without going through `/get-logs` first) does it fall back to fetching live: if `ENABLE_LOG_FETCHING=true`, `fetch_and_persist_logs` triggers the same log-reduction pipeline (`fetch_logs_for`) to pull relevant Kibana/Kubernetes traces using the `eventId` and persists the result for next time.
+ 2. **Runbook Lookup Node**: First resolves the packet's reason-code documentation, whatever the mode, and returns it for the Investigator to reuse. Then checks `RUNBOOK_MODE` (off/serve/shadow). If `serve`, it looks up a final runbook by `(reason_code, enrolment_type)` in `src/runbooks/final/<pack>/`, verifies its binding -- the DB rule fingerprint for a service with a rules table, the documentation entries' hash for one without (section 3.2.3, Phase 5) -- hasn't changed, and short-circuits the graph directly to `END` with the pre-built resolution (no LLM calls). In `shadow` mode, it records the runbook match but lets the agents run normally; `synthesis_node` later compares the two results and logs any divergence. If `off` (the default) or no runbook matches, it falls through to the Investigator.
+-3. **Investigator Node**: A deep agent (section 3.5.1). For a service whose pack names the rules table as its rule source, the rule is still fetched deterministically in Python before the call: `lookup_rule_by_reason_code` is invoked by the node itself, the result is filtered by `enrolmentType` using the pack's own filter, and the rule text is injected into the prompt. If the rule lookup fails or returns nothing, it falls back to `get_error_description` (from `tool_registry.py`) to inject hardcoded error definitions (e.g., for `RESIDENT_BIOMETRIC_UPDATE_IDENTIFY_FAILURE`). For a service with no rules table nothing here queries one, and the prompt carries a `Rule source` note instead (section 3.2.3). On top of that the agent gets the MCP tools the `investigator` role is given (section 3.5.1) -- the process DB tools when `PROCESS_DB_ENABLED=true`, otherwise none -- and every call it makes, including one inside a `task` subagent, is recorded into the `tool_evidence` state field (merged across retries), saved as the `tool_evidence.json` artifact, and listed in the casebook's `provenance.tool_calls`. A retry is shown the earlier attempts' tool results under `Evidence retrieved with tools`. The prompt is projected down to only the fields the Investigator needs (`eventId`, `packetMetaData`, `packetExecutionSummary`, `flowMetaData.stage`) rather than the full raw Kafka message. A retry sends the prior investigation and the Reviewer's feedback, and leaves out the payload, which is static and already reflected in that investigation -- but not the evidence: the logs and the earlier attempts' tool results go again, because the Reviewer's most common rejection is a finding the evidence does not support, and a retry asked to fix its citations with the citations removed cannot comply (G12). With the documentation switch off the retry also leaves out the rule; with it on, `build_retry_prompt` keeps the rule and the document. When `REJECTION_REASON_CODE_DOCS_ENABLED=true` the node additionally resolves the reason-code documentation for this packet (section 3.2.2) before anything else, stores it in graph state as `reason_code_doc` so every later node reuses the same version, counts the outcome on `reason_code_doc_lookups_total`, and builds both its prompts through `core/rejection_context.py` -- documentation and rule first, logs last, task restated after them, and only the logs trimmed when `REJECTION_PROMPT_MAX_CHARS` binds. With that switch off the prompts are byte-for-byte the ones described above. Either way it returns `investigator_path` `direct`, which the casebook's provenance records.
++3. **Investigator Node**: A deep agent (section 3.5.1). For a service whose pack names the rules table as its rule source, the rule is still fetched deterministically in Python before the call: `lookup_rule_by_reason_code` is invoked by the node itself, the result is filtered by `enrolmentType` using the pack's own filter, and the rule text is injected into the prompt. If the rule lookup fails or returns nothing, it falls back to `get_error_description` (from `tool_registry.py`) to inject hardcoded error definitions (e.g., for `RESIDENT_BIOMETRIC_UPDATE_IDENTIFY_FAILURE`). For a service with no rules table nothing here queries one, and the prompt carries a `Rule source` note instead (section 3.2.3). On top of that the agent gets the MCP tools the `investigator` role is given (section 3.5.1) -- the process DB tools when `PROCESS_DB_ENABLED=true`, otherwise none -- and every call it makes, including one inside a `task` subagent, is recorded into the `tool_evidence` state field (merged across retries), saved as the `tool_evidence.json` artifact, and listed in the casebook's `provenance.tool_calls`. A retry is shown the earlier attempts' tool results under `Evidence retrieved with tools`. For a pack with `prefetch` tools, every attempt, the first included, is shown what they returned first in that section (`prefetched_evidence`, section 3.11), and the agent is not given those tools. The prompt is projected down to only the fields the Investigator needs (`eventId`, `packetMetaData`, `packetExecutionSummary`, `flowMetaData.stage`) rather than the full raw Kafka message. A retry sends the prior investigation and the Reviewer's feedback, and leaves out the payload, which is static and already reflected in that investigation -- but not the evidence: the logs and the earlier attempts' tool results go again, because the Reviewer's most common rejection is a finding the evidence does not support, and a retry asked to fix its citations with the citations removed cannot comply (G12). With the documentation switch off the retry also leaves out the rule; with it on, `build_retry_prompt` keeps the rule and the document. When `REJECTION_REASON_CODE_DOCS_ENABLED=true` the node additionally resolves the reason-code documentation for this packet (section 3.2.2) before anything else, stores it in graph state as `reason_code_doc` so every later node reuses the same version, counts the outcome on `reason_code_doc_lookups_total`, and builds both its prompts through `core/rejection_context.py` -- documentation and rule first, logs last, task restated after them, and only the logs trimmed when `REJECTION_PROMPT_MAX_CHARS` binds. With that switch off the prompts are byte-for-byte the ones described above. Either way it returns `investigator_path` `direct`, which the casebook's provenance records.
+ 4. **Reviewer Node**: A distinct deep agent, built once at graph-construction time (not per review) and bound to the `complex` LLM tier (the cheaper `simple` tier was declined; section 3.2), that acts as a strict QC validator holding one tool (`add_learning_rule`). The tool no longer closes over the current `event_id`/investigation text per call -- it reads them from a pair of `contextvars.ContextVar`s that `reviewer_node` sets before each invocation, since each packet already runs on its own dedicated thread. `REJECTION_REVIEWER_EVIDENCE` defaults to **true**, so on the direct path it is now given the same evidence the Investigator had -- including what the Investigator's tools returned, as an `Evidence retrieved with tools` section, without which every finding resting on a tool result could only be rejected -- the rule, the enrolment type, the projected payload, the logs, and the stored document -- through `build_review_prompt`, rather than the investigation text alone. It could not otherwise check the citation it most often rejects for, while `ReviewerAgent.md` asked it to do exactly that; setting the variable to false restores the older prompt character for character. It returns `reviewer_path` alongside its verdict.
+ 5. **Conditional Router & Loop Guard**: A pure Python control edge that checks the Reviewer's output via `is_reviewer_approved()`: the first non-empty line, stripped of markdown, must *be* the verdict `APPROVED` -- optionally ending its sentence (`APPROVED.`, `APPROVED! ...`) -- not merely contain it or start with it. A substring match approved "NOT APPROVED"/"DISAPPROVED"; a prefix match approved "APPROVED: NO -- not grounded", "APPROVED? No." and "Approved with corrections: ..."; each is a rejection, as `ReviewerAgent.md` says anything but the one word is. A leading `<think>` block (a model served without a reasoning parser) is skipped. The routing rule is `review_decision()`, shared with the trace's account of each review: approved goes to Synthesis; otherwise, once `retry_count >= MAX_INVESTIGATION_RETRIES` it routes to the `escalate` node (preventing infinite LLM loops), else it loops back to the Investigator Node. A fresh (non-resumed) invocation always starts `retry_count` at 0, on a thread emptied of any earlier run (`invoke_fresh`, section 1.3.4), so a redelivered packet can never resume a stale checkpoint with the retry budget already exhausted, nor a packet run again inherit an old verdict.
+ 6. **Synthesis Node**: The final agent that takes the approved, heavily vetted technical diagnosis and writes its conclusion as the Synthesis contract's JSON: `rejection_description`, `request`, `why_rejected`, `how_to_fix`, `action`, `resident_action` and `confidence`. `synthesis`, the one string the casebook's earlier readers take, is built from the three parts in code (`models/synthesis.with_synthesis_parts`). That conclusion is all the casebook takes from an agent; `routes.py` fills every other field in code, from the payload, the evidence and the graph's state (section 3.8). It holds the `queue_for_replay` tool, except for a pilot service's packet, whose Synthesis is built without it (section 3.2.3, Phase 7). In shadow mode, it also compares its output to the runbook's pre-built resolution and logs a warning on any `action` divergence. When `REJECTION_SYNTHESIS_DOC_GUIDANCE=true` **and** the stored document both hit and carries `resolution_guidance`, the prompt gains a `### Resolution guidance from the reason code documentation` section holding those `- action: X | resident_action: Y | when: Z` lines; the validator has already checked the values against `ACTIONS` and `RESIDENT_ACTIONS`, so the model is never offered an action the contract would then reject. It has its own switch, **off by default**, so its effect on the chosen action can be measured apart from everything else the documentation changes. The repair prompt is untouched.
+@@ -2162,6 +2165,7 @@ Outputs are stored in `local_casesheets/casebook_<event_id>/`. This directory co
+ - `raw_logs_k8s.jsonl` / `log_snapshot_meta.json`: The Kubernetes evidence snapshot (section 3.10): every fetched line, redacted, before any reduction -- the complete record.
+ - `service_resolution.json`: The service the fetch stage placed the packet in, which the analysis stage reads back (section 3.2.3).
+ - `tool_evidence.json`: Every MCP tool call the Investigator made, with its result (section 3.5.1).
++- `prefetched_evidence.json`: What the tools the pack names under `prefetch` returned, called by the fetch stage and, for any with no answer, again by the analysis stage (section 3.11). Not named in the casebook, whose `provenance.tool_calls` stays the Investigator's own calls. It holds the resident's details for every packet of such a service.
+ - `outcome.json`: The operator's ground-truth verdict, written long after the packet is terminal (`POST /outcome/{event_id}`, section 4.2). Exempt from pruning (`prune_casesheets.PRESERVED_ON_PRUNE`).
+ 
+ > **Two log objects, not five.** `raw_logs.txt` is no longer written either. It was every fetched record rendered as text before the noise floor, and nothing read it back: for the Kubernetes source it was a line-for-line rendering of `raw_logs_k8s.jsonl`, which remains the complete record, and the Elasticsearch path now keeps no complete copy. It remains in `prune_casesheets.LOG_ARTEFACTS` so cases written before its removal are still cleaned up.
+@@ -2192,7 +2196,7 @@ implementation:
+ 
+ | Root | Written by | Holds |
+ |---|---|---|
+-| `casebook_<eventId>/` | the rejection lane | casebooks, status, log artifacts, `service_resolution.json`, `tool_evidence.json` |
++| `casebook_<eventId>/` | the rejection lane | casebooks, status, log artifacts, `service_resolution.json`, `tool_evidence.json`, `prefetched_evidence.json` |
+ | `packet_claims/` | `utils/packet_claims.py` | one create-only claim per rejected packet (section 1.3.4) |
+ | `dlt_cases/` | `/get-dlt-logs`, `/analyze-dlt` | DLT casebooks, `headers.json`, `trace.txt`, `parsed_trace.json`, `payload_summary.txt`, `fetched_logs.txt` (`.zst` under `COMPRESS_FETCHED_LOGS`), `deployed.json` |
+ | `dlt_claims/` | `dlt/claims.py` | one create-only claim per DLT record (section 4.4.2) |
+@@ -2393,6 +2397,27 @@ duplicate delivery on the *original* topic can't reopen a dedupe race on the
+ threadpool), not `async def`, since the work is bounded I/O, not a
+ multi-minute LLM call.
+ 
++**Prefetched tool evidence** (`src/core/prefetch.py`, PREFETCH_PLAN.md). After
++the logs, `/get-logs` calls the tools the packet's pack names under `prefetch`
++(`src/service_packs/README.md`) -- each with `{"refid": packetMetaData.refId}`,
++through `mcp_client.call`, the path an agent's call takes, which finds the
++tool's server without listing a documentation server (section 3.11.1) -- and saves the
++results beside the casebook as `prefetched_evidence.json`: one record per tool,
++with the tool's listing description, the result (cut at
++`MAX_RECORDED_RESULT_CHARS`), the outcome and the stage. A tool whose answer
++every packet needs costs no agent round trip this way, and it is read minutes
++after the rejection rather than whenever the analysis runs. The outcome is
++`answered` for a JSON object; a line of text (a lookup that read nothing),
++an MCP error result, a server that could not be called, a tool no server lists
++and a packet with no refId are `gap`, `tool_error`, `call_failed`,
++`unavailable` and `no_refid`. A redelivery calls only what has neither
++`answered` nor `no_refid`. Nothing in the step raises, so the route answers
++as before whatever the tools do. Counted by
++`agentic_resident_crm_prefetch_calls_total{service, tool, stage, outcome}`;
++each call is an "Agent tool call" log line with role `prefetch`.
++`enu-demographic` prefetches `demo_get_packet_details`, the packet as it was
++submitted.
++
+ **`POST /analyze-rejection`** (slow consumer's target): byte-for-byte the
+ same body as `/process-rejection` -- both call the same `_investigate_packet`
+ under the same metrics/in-flight-tracking wrappers, because that function has
+@@ -2416,6 +2441,20 @@ the artifact's presence (not its content) is what fetch_logs_node checks,
+ even the "disabled"/"no logs found" sentinel strings are cached and treated
+ as a completed fetch, never re-attempted.
+ 
++For a pack with `prefetch` tools, `fetch_logs_node` then loads
++`prefetched_evidence.json` in a `prefetch` trace step, calls once more each
++tool with no `answered` or `no_refid` record -- every tool, when nothing was
++saved -- saves the merged records, and puts them in the graph state as
++`prefetched_evidence`, apart from the Investigator's own `tool_evidence`
++(which is capped and trimmed oldest first). The Investigator's first pass
++and retries, and the Reviewer, are shown them first under "Evidence
++retrieved with tools", whole, each under its tool's description
++(`prefetch.evidence_text`); the trace output of a node leaves them out, as it
++does the tool evidence. No rejection agent is given a prefetched tool
++(`mcp_client.selection`). A pack without `prefetch` adds nothing to the state,
++and its prompts are byte-identical to before. A packet resumed from a
++checkpoint past `fetch_logs` runs without them.
++
+ **Local development:** `start.py` spawns the API and, by default, both
+ rejection consumers (`fast_consumer.py`, `slow_consumer.py`); section 3.11.1
+ covers running each lane and stage on an instance of its own. No special
+@@ -2477,7 +2516,8 @@ prints every error to stderr and exits 1:
+ - **A split lane needs `CASEBOOK_STORAGE_BACKEND=s3`.** When an instance runs
+   one stage of a lane but not the other, the two stages hand every packet over
+   through the casebook store. The fetch stage saves `fetched_logs.txt`,
+-  `status.json` and the packet's service resolution (in the DLT lane also the
++  `status.json`, the packet's service resolution and, for a pack with
++  `prefetch` tools, `prefetched_evidence.json` (in the DLT lane also the
+   headers, trace and deployed-version artifacts), and the analysis stage reads
+   them back. On local storage each instance has only its own disk, so the
+   analysis stage would find none of it and fetch the logs again itself, by
+@@ -2508,9 +2548,20 @@ Notes for separate Deployments:
+   topic's partition count sit idle. The three Deployments above share no
+   consumer group: each consumer runs on one of them only.
+ - Neither lane's agents are built until the first analysis (`get_agent()`,
+-  `get_dlt_agent()`), and only the analysis stage uses the agent tool server,
+-  so the fetch Deployment can set `AGENT_MCP_SERVE=false` and skip that
+-  process.
++  `get_dlt_agent()`), and only the analysis stage uses this repository's own
++  agent tool server, so the fetch Deployment can set `AGENT_MCP_SERVE=false`
++  and skip that process. The rejection fetch stage does call the packs'
++  `prefetch` tools (section 3.11), so the fetch Deployment needs
++  `AGENT_MCP_SERVERS` naming the server that serves them (samadhaan-db-mcp
++  for `demo_get_packet_details`), and `NO_PROXY` covering its address: a
++  server not on loopback is reached through any configured proxy. A
++  prefetch call reads only what could serve its tool (`mcp_client._locate`):
++  the agents' catalog when it is loaded and lists the tool, else where the
++  tool was found before, else the tools servers one at a time until one
++  lists it. It never lists a documentation server and never reloads the
++  agents' catalog, so a docs server that is down does not hold up the fetch
++  stage. Without the server, each packet records the tool as `unavailable`
++  and is analysed without it.
+ - `MAX_CONCURRENT_INVESTIGATIONS` (and `MAX_CONCURRENT_DLT_ANALYSES`) is read
+   per process, so set it per Deployment.
+ - More than one replica of the rejection analysis Deployment needs
+diff --git a/PREFETCH_PLAN.md b/PREFETCH_PLAN.md
+new file mode 100644
+index 0000000..55db093
+--- /dev/null
++++ b/PREFETCH_PLAN.md
+@@ -0,0 +1,421 @@
++# Prefetched Tool Evidence -- Implementation Plan
++
++- **Date:** 2026-12-17
++- **Status:** Built here on 2026-12-17, not committed. The full suite gives
++  3718 passed, 0 failed, 9 skipped and 1 xfailed (3676 passed before), and
++  ruff is clean. samadhaan-db-mcp has `demo_get_packet_details`, not yet
++  committed there. Sections 5 and 7 are still to do. The build goes beyond
++  this plan in five places:
++  - `mcp_client.call` does not use the agents' catalog the way 3.2 says.
++    That catalog lists every configured server, and reloading it while one
++    is down could hold up the fetch stage for up to the 60 s timeout. A
++    call finds its tool with `_locate` instead:
++    - from the agents' catalog when it is loaded and lists the tool, never
++      reloading it;
++    - else from where the tool was found before;
++    - else by listing the tools servers one at a time until one lists it.
++
++    It never lists a documentation server. A call that does not answer
++    forgets where its tool was.
++  - `mcp_client.fingerprint_material` hashes each prefetched tool's
++    description, since the agents are shown it. enu-demographic's prompt
++    fingerprint moves with it.
++  - `tools/grafana/build_dashboard.py` charts the new counter, as
++    `tests/test_grafana_dashboard.py` requires for every metric, and the
++    dashboard JSON is regenerated.
++  - `tests/conftest.py` gained `pack_copy`, which `list_tools` and the new
++    `prefetch_tools` share, so one test can use both.
++  - This repository's own tool server answers for a tool that raised with a
++    line of text, so its outcome is `gap`. `tool_error` is left for a
++    server that answers with an MCP error result.
++- **Scope:** A service pack can name tools that the rejection lane calls
++  itself, with the packet's refId, for every packet of that service. The
++  results go to the Investigator and the Reviewer as evidence. enu-demographic
++  is the first user, with `demo_get_packet_details`. The DLT lane,
++  samadhaan-db-mcp and the casebook schema do not change.
++- **Rules:** follow `.agents/AGENTS.md`: update ARCHITECTURE.md, no emojis,
++  no commit or push without permission.
++
++## 1. Why
++
++enu-demographic validates the packet as it was submitted, and the
++Investigator needs that packet for every enrolment type:
++
++- **N (new enrolment):** there is no UID yet, so the RISA tools find nothing.
++  The packet is the only source of the resident's details.
++- **U and Z (update, reactivation):** the RISA tools read the record before
++  the change, since a rejected update never reaches it. For these packets,
++  `demo_get_update_history`'s `this_packet` names the fields the packet
++  changed and the fields rejected. The values sent, the DOB type, the proof
++  of birth, the documents and the DGN flag are only in the packet.
++
++As an agent tool, the packet costs a model round trip on every packet, and
++the agent can skip it. It is also read when the analysis runs, which in
++production lags the rejection by hours. DEMOVAL reads packets from a shared
++cache. Whether readPacket reads the same cache, and how long a packet stays
++there, is not known (section 7).
++
++## 2. Decisions
++
++**D1. The pack names the tools, by exact name.** A new key, `prefetch`, in
++`service.json` holds a list of tool names, called in that order. The one
++contract is that each tool takes the packet's refId as `refid` and nothing
++else, as every `demo_` tool does. This applies to the rejection lane only.
++
++- A service that needs nothing leaves the key out.
++- A new service that needs its packet adds one line to its pack, plus its
++  own projection tool in samadhaan-db-mcp. No code here changes.
++
++**D2. The fetch stage calls them, after the logs.** `/get-logs` runs minutes
++after the rejection.
++
++- The logs come first, because pods keep them only for minutes.
++- The results are saved beside the casebook as `prefetched_evidence.json`,
++  as the logs are, so a split deployment hands them over through S3.
++- The analysis stage calls once more for any tool with no answer. This also
++  covers `/process-rejection`, `local_run.py`, and a fetch stage that could
++  not reach the server.
++
++**D3. Calls go through the MCP client, as an agent's call would.**
++`mcp_client` calls samadhaan-db-mcp; nothing here talks to readPacket. The
++result is exactly what an agent's call would return. Each call gets the usual
++"Agent tool call" log line, with role `prefetch`, and samadhaan-db-mcp's
++audit line.
++
++**D4. The results have their own state key and are never trimmed.** They live
++in `prefetched_evidence`, not in `tool_evidence`. Mixed into `tool_evidence`,
++the packet would be the first thing dropped:
++
++- `merge_evidence` keeps only the newest 30 records.
++- `render_evidence` drops the oldest first to fit
++  `AGENT_TOOL_EVIDENCE_MAX_CHARS`.
++
++Instead they are shown first in the "Evidence retrieved with tools" section,
++outside that budget. Each result is cut at `MAX_RECORDED_RESULT_CHARS`
++(16,000 characters), as an agent's result is. Because the section keeps its
++name, the rules that ReviewerAgent.md and COMMON_RULES give for tool results
++apply unchanged, and no generic prompt changes.
++
++**D5. No agent is given a prefetched tool.**
++
++- `mcp_client.selection` drops a pack's prefetch tools for the rejection
++  roles, whatever lists them (`AGENT_TOOLS_<ROLE>`, `AGENT_TOOLS_COMMON`).
++- The registry refuses a pack that lists a name both under `prefetch` and
++  under `tools.investigator`, `tools.reviewer` or `tools.synthesis`.
++- The tool's description from the server's listing is saved with its result
++  and shown above it. Its reading notes still reach the model: bitmapInd is
++  raw, the changed flags can disagree with the bitmap, and the proof of birth
++  is at `dob.pob.documentId`.
++- The description costs about what it cost in the tools list. The saving is
++  the round trip and the duplicate call.
++
++**D6. An answer is a JSON object.** samadhaan-db-mcp returns a JSON object for
++every lookup that ran, `found: false` included. A lookup that read nothing
++(switched off, timed out, breaker open, invalid argument) returns one line of
++text instead. The outcomes are:
++
++| Outcome | Meaning |
++|---|---|
++| `answered` | The call returned a JSON object |
++| `gap` | The call returned anything else |
++| `tool_error` | An MCP error result |
++| `call_failed` | The server could not be called |
++| `unavailable` | No configured server lists the tool |
++| `no_refid` | The payload has no refId; nothing was called |
++
++The analysis stage calls again, once, for every outcome except `answered` and
++`no_refid`. Every result is shown as it came back; a failure line already
++says it is an evidence gap.
++
++**D7. It never fails a packet.** Nothing raises out of the prefetch step in
++either stage. `/get-logs` still writes the status, publishes and answers as
++it does today. Each call is bounded by `AGENT_MCP_TIMEOUT_SECONDS` (60 s by
++default).
++
++**D8. The casebook schema does not change.**
++
++- The artifact sits beside the casebook under a fixed name, as
++  `tool_evidence.json` does.
++- `provenance.tool_calls` still means only the Investigator's own calls.
++- A casebook field that points to the artifact is later work (schema 2.2),
++  agreed with the service that displays casebook evidence.
++
++**D9. Personal data.** For every packet of the service, N packets included,
++the artifact holds the resident's name, DOB, address, mobile and email. So do
++the prompts and the Investigator's and Reviewer's model calls in Langfuse.
++The `demo_` tools return the same data today, but now it is on every packet.
++The open redaction decision covers it. Graph-node trace outputs leave it out
++(3.5).
++
++## 3. Changes
++
++### 3.1 Pack schema: `src/utils/service_registry.py`
++
++- Add `prefetch` to `_FILE_KEYS`. Parse it with `_string_list`: names only,
++  no duplicates, order kept.
++- These are errors:
++  - `_default` lists any tool. An unresolved packet has no service to fetch
++    for.
++  - A name is listed under `prefetch` and also under `tools.investigator`,
++    `tools.reviewer` or `tools.synthesis` (D5).
++- `_check_tool_lists` gives prefetch names the same checks as listed tools,
++  worded "prefetch lists ...":
++  - a name this repository does not have (a warning until
++    DB_TOOLS_SPLIT_PLAN.md Phase 3 drops it);
++  - a name with another service's prefix.
++
++  Prefetch names count as listed for the "No service pack lists the tool(s)"
++  warning.
++- Add `prefetch_tools(name, registry=None) -> tuple`, empty for no pack.
++- `src/service_packs/README.md`: add the key to the example and the field
++  table (D1, D5).
++
++### 3.2 MCP client: `src/tools/mcp_client.py`
++
++- `_call_text` also returns the outcome it already logs (`ok`, `tool_error`,
++  `call_failed`). `_langchain_tool` behaves as before.
++- Add `call(name, arguments)`.
++  - It finds the tool in `current_catalog()` and returns its text, its
++    outcome and its listing description.
++  - A tool that no server lists is `unavailable`, with the line: "No
++    configured tool server lists `<name>`, so nothing was read. Treat this as
++    an evidence gap, not a finding."
++  - It runs in the caller's `call_context`.
++- `selection`: for the rejection roles (`SERVICE_ROLES`) with a service, drop
++  the pack's `prefetch_tools`. Do this in the final scope filter, so it holds
++  after any `AGENT_TOOLS_*` override (D5).
++- Optional: the CLI's `list` command shows each pack's prefetch list.
++
++### 3.3 New module: `src/core/prefetch.py`
++
++- `ARTIFACT = "prefetched_evidence.json"`. It holds a JSON list with one
++  record per tool, in the pack's order:
++
++  ```json
++  {"tool": "demo_get_packet_details", "args": {"refid": "<refId>"},
++   "outcome": "answered", "result": "<text, at most 16,000 characters>",
++   "description": "<the tool's description from the listing>",
++   "stage": "fetch", "fetched_at": "<UTC time>"}
++  ```
++
++- `fetch(event_id, payload, pack, stage, names=None) -> list`
++  - The refId is `packetMetaData.refId`, stripped.
++  - It calls each name (all of the pack's, or `names`) through
++    `mcp_client.call`, inside `call_context(role="prefetch",
++    event_id=...)`.
++  - The outcome follows D6.
++- `load(storage, event_id)`: the list, or None when it is absent or
++  unreadable.
++- `save(storage, event_id, records)`: best effort. A failure logs a warning,
++  like `_persist_tool_evidence`.
++- `pending(records, pack) -> list`: the pack's tools that have no record, or
++  whose record is neither `answered` nor `no_refid`.
++- `merge(records, fresh)`: a fresh record replaces the old record for that
++  tool. The pack's order is kept.
++- `render(records) -> str`: "" for none; otherwise:
++
++  ```
++  Fetched by the pipeline for this packet before the investigation, with its
++  refId. These tools are not yours to call. Cite their results like any tool
++  result, by tool and field.
++
++  [P1] demo_get_packet_details {"refid": "<refId>"}
++  About this tool: <description>
++  <result>
++  ```
++
++- `evidence_text(prefetched, tool_evidence) -> str`: `render(prefetched)`,
++  then `mcp_client.render_evidence(tool_evidence)`, separated by a blank
++  line. It is "" when both are empty.
++- Metric: in `src/utils/metrics.py`, a counter beside `PACKET_LOG_FETCHES`,
++  labelled `service`, `tool`, `stage` and `outcome`. Record it through a
++  `@_never_raises` helper.
++
++### 3.4 Fetch stage: `src/api/routes.py`, `_fetch_logs`
++
++Add this after the logs block, before the status write:
++
++1. Take the pack from `service_registry.pack_for(service_resolution)`: the
++   pack the analysis will use, as the log search does.
++2. If it has prefetch tools:
++   - load the artifact;
++   - `fetch` the `pending` tools, with `stage="fetch"`;
++   - `merge` the results and `save` them.
++
++A redelivery whose tools have all answered makes no call. Put the whole step
++in a `try` that logs any error and carries on (D7).
++
++### 3.5 Analysis stage: `src/core/agent_orchestrator.py`
++
++- `GraphState`: add `prefetched_evidence: list`, with a comment like the one
++  on `tool_evidence`.
++- `fetch_logs_node`: on both return paths, after the logs, inside
++  `tracing.step("prefetch", as_type="retriever")`:
++  - take the pack the packet's agents use, as `_service_update` decides it;
++  - load the artifact;
++  - `fetch` the `pending` tools once, with `stage="analysis"`;
++  - when anything was called, `merge` the results and `save` them;
++  - return `prefetched_evidence` in the update;
++  - never raise.
++- `_UNTRACED_STATE`: add `prefetched_evidence`.
++- `investigator_node`: on every path, pass `prefetch.evidence_text(...)` as
++  the tool evidence:
++  - the first pass with docs on (`build_investigation_prompt`, 3.6);
++  - the retry with docs on;
++  - the two docs-off branches. On the first pass, add the section after the
++    logs, as the retry branch already does.
++- `reviewer_node`: use the same text in place of `render_evidence(...)`.
++- A packet resumed from a checkpoint already past `fetch_logs` (one in
++  flight at the deploy) has no such key, and runs as today.
++
++### 3.6 Prompts: `src/core/rejection_context.py`
++
++- `build_investigation_prompt(..., tool_evidence=None)`, placed through
++  `_with_tool_evidence`, as the retry and review builders already do.
++- Keep this invariant: a pack with no prefetch, and with no tool calls, gets
++  byte-identical prompts. Extend
++  `test_prompts_are_byte_identical_without_tool_evidence` to cover the first
++  pass.
++
++### 3.7 enu-demographic pack
++
++- `service.json`: add `"prefetch": ["demo_get_packet_details"]` beside
++  `tools`.
++- `investigator.md`, under "What you can and cannot see":
++  - Replace "It does not give the update bitmap, the DGN flag, the field
++    values, the master record or the documents. Do not state any of those as
++    facts about this packet unless the logs or a tool result show them."
++    with:
++
++    > The packet as submitted (its update bitmap, DGN flag, values and
++    > documents; not the master record) is demo_get_packet_details under
++    > "Evidence retrieved with tools", fetched before you start. Do not
++    > decode its bitmapInd: for U and Z, demo_get_update_history's
++    > this_packet names the fields changed and rejected. Where it is a gap
++    > or found false, state no packet value that the logs or another tool
++    > result do not show.
++
++  - Replace "No tool shows the DGN flag or whether an exemption was applied."
++    with "No tool shows whether a DGN or ECMP exemption was applied."
++- **Size:** the Investigator's pack text is policy.md plus investigator.md.
++  - It is 19,545 characters today and 19,755 after these edits.
++  - The limit is `SERVICE_PACK_MAX_CHARS`, 20,000 by default. Over it, the
++    API refuses to start.
++  - The reading notes stay in the tool's description (D5), not here, to keep
++    this change small.
++  - Only 245 characters are left, so any later addition must trim something
++    or raise the limit.
++- reviewer.md, synthesis.md and policy.md stay as they are. They speak of
++  tool results and of the payload, and both still hold.
++- Langfuse: upload `packs/enu-demographic/investigator` with
++  `python -m src.tools.upload_prompts` before an instance with
++  `PROMPT_SOURCE=langfuse` starts.
++
++### 3.8 Local replays: `local_test/crm.py`
++
++Add `prefetched_evidence.json` to `STAGE_ALWAYS`. A replay then reads the
++office's packet details, since this machine cannot reach readPacket. Where the
++file is missing, the live call is recorded as a gap.
++
++### 3.9 ARCHITECTURE.md
++
++- **3.11:** the fetch stage also saves `prefetched_evidence.json`, and the
++  analysis stage reads it.
++- **3.11.1:**
++  - The list of artifacts the stages hand over gains this one.
++  - Change "only the analysis stage uses the agent tool server". The fetch
++    stage now calls the packs' prefetch tools, so the fetch Deployment needs
++    `AGENT_MCP_SERVERS` naming the server that serves them. It can still set
++    `AGENT_MCP_SERVE=false`.
++- Also update the graph's `fetch_logs` node, the prompt sections, the
++  directory listing (`src/core/prefetch.py`) and the metrics list.
++
++## 4. Tests
++
++- **Registry:** the key parses; each error in 3.1; the warning wording;
++  `prefetch_tools`.
++- **Selection:** a prefetch tool is not offered to the rejection roles, even
++  when `AGENT_TOOLS_INVESTIGATOR` or `AGENT_TOOLS_COMMON` names it.
++- **`mcp_client.call`:** each outcome in D6, against the `tool_server`
++  fixture, with probe tools built like `evidence_probe` in
++  `tests/test_agent_tool_evidence.py`. Use probes that:
++  - return a JSON object;
++  - return a line of text;
++  - raise.
++
++  Also call with no server configured, and with a name no server lists.
++- **Fixture:** add `prefetch_tools` to `tests/conftest.py`, beside
++  `list_tools`. It writes `prefetch` into a copy of a pack.
++- **Fetch stage** (in the style of `tests/test_fetch_analyze_split.py`):
++  - the artifact is saved with the probe's result;
++  - a redelivery with answers makes no call;
++  - with a failing probe, the status is still `LOGS_FETCHED`, the packet is
++    published and the route answers `queued_for_analysis`;
++  - a pack without the key writes no artifact and makes no call.
++- **Analysis stage:**
++  - a saved answer is used with no call;
++  - a missing or failed record is called once, and the artifact is updated;
++  - the block is in the Investigator's first prompt, its retry and the
++    Reviewer's prompt;
++  - the block survives `AGENT_TOOL_EVIDENCE_MAX_CHARS` trimming of the
++    agent's results;
++  - the prefetched tool is not among the Investigator's tools.
++- **Pins:**
++  - `tests/test_service_tools.py`: the shipped packs' warnings gain the
++    prefetch line for enu-demographic.
++  - `tests/test_service_pack_enu_demographic.py`:
++    - `prefetch_tools` is `("demo_get_packet_details",)`;
++    - its owner is enu-demographic;
++    - it is in no role's tools;
++    - the registry still validates, which also guards the size in 3.7.
++- **Full suite:** compare with the baseline (3676 passed at 9a48049, 9
++  skipped, 1 strict xfail) by diffing the FAILED lines.
++  `test_the_source_says_what_it_skipped` can flake.
++
++## 5. Deploying
++
++1. **samadhaan-db-mcp first.** Commit and deploy the tool, with
++   `AGENT_SVC_PACKET_EXTRACTOR_ENABLED=true` and
++   `AGENT_SVC_PACKET_EXTRACTOR_URL` set to the extractor's in-cluster
++   address.
++2. **packet-CRM.** Both the fetch and the analysis instances need:
++   - `AGENT_MCP_SERVERS` naming samadhaan_db. The fetch instances did not
++     need it before.
++   - `NO_PROXY` covering samadhaan-db-mcp's address. The client goes
++     through a proxy for any server that is not on loopback.
++
++   Then upload the prompt (3.7).
++3. **A server that is down holds up only calls that need it.** As built, a
++   prefetch call never lists a documentation server and never reloads the
++   agents' catalog (see the status note). So the fetch instances may list
++   the same servers as the analysis instances.
++4. **Order.** If packet-CRM goes first, every packet records `unavailable`
++   and is analysed as today.
++5. **To turn it off:** set `AGENT_SVC_PACKET_EXTRACTOR_ENABLED=false` on
++   samadhaan-db-mcp. The tool is then not listed, each packet records
++   `unavailable`, and packets are analysed as today. Or remove the key from
++   the pack.
++6. **Watch:**
++   - the new counter, by outcome;
++   - the fetch stage's duration;
++   - samadhaan-db-mcp's service-call metric for `readPacket`.
++
++## 6. Not in this plan
++
++- The DLT lane.
++- Decoding the bitmap. samadhaan-db-mcp's `BIT_NAMES` can do this later.
++- Filters by enrolment type, for example prefetching `demo_get_uid_status`
++  for U and Z only.
++- Giving the packet to Synthesis for `resolution.request`.
++- A casebook field that points to the artifact (D8).
++- Redaction (D9).
++
++## 7. Open questions, for the office
++
++- How long readPacket still returns a packet after the rejection. This
++  decides how much D2's timing matters.
++- What readPacket answers for a refId it has no packet for. The tool reads a
++  404, an empty body, or an answer without `packet` as `found: false`. Any
++  other answer comes back as a gap.
++- The extractor's in-cluster address. The sample used a node IP and a
++  NodePort.
+diff --git a/src/api/routes.py b/src/api/routes.py
+index beaf0ae..64ef113 100644
+--- a/src/api/routes.py
++++ b/src/api/routes.py
+@@ -34,7 +34,7 @@ from src.core.agent_orchestrator import (
+     prompt_fingerprint,
+     traced_investigation,
+ )
+-from src.core import run_control
++from src.core import prefetch, run_control
+ from src.core.run_control import RunCancelled
+ from src.log_pipeline import scope as log_scope
+ from src.utils import packet_claims, service_registry, timestamps, tracing
+@@ -850,6 +850,10 @@ def _fetch_logs(signal: MessagePayload, intake: dict) -> dict:
+     if fresh:
+         service_registry.persist(storage, event_id, service_resolution)
+ 
++    # The pack is decided here the way the analysis stage will decide it, so
++    # the logs, the prefetched evidence and the analysis agree on the service.
++    pack = service_registry.pack_for(service_resolution)
++
+     # Under either name, so a flag changed since the first delivery does not
+     # fetch the logs a second time.
+     if log_artifacts.fetched_logs_exist(storage, event_id):
+@@ -857,13 +861,17 @@ def _fetch_logs(signal: MessagePayload, intake: dict) -> dict:
+     else:
+         # Only the packet's own service's logs are searched, and nothing for
+         # a packet no service could be placed in (MULTI_SERVICE_PLAN.md
+-        # Phase 6). The pack is decided here the way the analysis stage will
+-        # decide it, so the logs and the analysis agree on the service.
+-        log_service = log_scope.service_to_search(
+-            service_resolution, service_registry.pack_for(service_resolution))
++        # Phase 6).
++        log_service = log_scope.service_to_search(service_resolution, pack)
+         log.info("Fetching logs for the analysis queue", log_service=log_service)
+         fetch_and_persist_logs(event_id, signal_dict, service=log_service)
+ 
++    # The tools the pack has the pipeline call itself (src/core/prefetch.py):
++    # after the logs, which pods keep for minutes only, and before the queue,
++    # which the analysis stage may reach hours later. Saved beside the
++    # casebook; a redelivery calls only what has no answer yet. Never raises.
++    prefetch.gather(storage, event_id, signal_dict, pack, prefetch.STAGE_FETCH)
++
+     # Only advance status.json to LOGS_FETCHED from nothing/LOGS_FETCHED.
+     # /analyze-rejection may already have moved it to IN_PROGRESS (or a
+     # terminal status) by the time a redelivered original-topic message gets
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index ac210b9..dcaf128 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -9,7 +9,7 @@ from langgraph.graph import StateGraph, START, END
+ from langchain_core.messages import HumanMessage
+ 
+ from src.utils import metrics, prompt_store, reason_code_docs, service_registry, tracing
+-from src.core import prompt_composer, rejection_context, run_control
++from src.core import prefetch, prompt_composer, rejection_context, run_control
+ from src.core.run_control import RunCancelled
+ from src.log_pipeline import scope as log_scope
+ from src.core.agent_factory import build_agent
+@@ -378,6 +378,37 @@ def _service_update(state, event_id: str) -> dict:
+     return update
+ 
+ 
++def _prefetched_update(state, event_id: str) -> dict:
++    """The prefetched evidence to add to graph state, or {} for a pack with
++    no prefetch tools (src/core/prefetch.py).
++
++    What the fetch stage saved, with any tool it got no final answer from
++    called once more now -- or every tool, for a graph invoked with no fetch
++    stage before it. `state` must already hold the packet's pack. Never
++    raises: a packet whose evidence cannot be had is analysed without it.
++    """
++    pack = _pack_of(state)
++    tools = service_registry.prefetch_tools(pack)
++    if not tools:
++        return {}
++    with tracing.step("prefetch", as_type="retriever",
++                      input={"pack": pack, "tools": list(tools)}) as step:
++        records = prefetch.gather(get_casebook_storage(), event_id,
++                                  state.get("payload") or {}, pack,
++                                  prefetch.STAGE_ANALYSIS)
++        # Which tools answered and where, not what they returned: that is the
++        # resident's data, and it is in the agents' prompts already.
++        outcomes = [{"tool": record.get("tool"), "outcome": record.get("outcome"),
++                     "stage": record.get("stage")} for record in records]
++        if any(record.get("outcome") not in prefetch.FINAL for record in records) \
++                or len(records) < len(tools):
++            step.update(output=outcomes, level="WARNING",
++                        status_message="A prefetch tool read nothing")
++        else:
++            step.update(output=outcomes)
++    return {"prefetched_evidence": records}
++
++
+ def _service_resolution_of(state) -> dict:
+     """The packet's service resolution, from state or -- for a checkpoint
+     written before it was part of the state -- resolved from the payload.
+@@ -434,8 +465,10 @@ def _persist_tool_evidence(event_id: str, records: list, log) -> None:
+ #: The logs are already in every agent's prompt, the tool results are tool
+ #: observations of their own, the messages are the agent's, and the document
+ #: text is the investigator's input; repeated once per node they would make up
+-#: most of the trace.
+-_UNTRACED_STATE = ("logs", "messages", "tool_evidence", "reason_code_doc", "payload")
++#: most of the trace. The prefetched evidence is in the agents' prompts too,
++#: and its `prefetch` step records which tools answered.
++_UNTRACED_STATE = ("logs", "messages", "tool_evidence", "prefetched_evidence",
++                   "reason_code_doc", "payload")
+ 
+ 
+ def _traced_update(update) -> dict:
+@@ -716,6 +749,13 @@ class GraphState(TypedDict):
+     #: is given it as evidence -- it sees what the Investigator saw (D8) -- and
+     #: a retry is given it so a lookup is not repeated for nothing.
+     tool_evidence: list
++    #: What the tools the pack names under `prefetch` returned, called by the
++    #: pipeline itself before the Investigator (src/core/prefetch.py records).
++    #: Kept apart from `tool_evidence`, whose records are capped in number and
++    #: trimmed oldest first to a budget: these are shown first, whole, to
++    #: every attempt of the Investigator and to the Reviewer. Absent for a
++    #: pack with none.
++    prefetched_evidence: list
+     #: Which service the packet belongs to, and how that was decided
+     #: (`utils/service_registry`, MULTI_SERVICE_PLAN.md D1). Passed in by the
+     #: route with the payload; `fetch_logs_node` fills it for an invocation
+@@ -999,6 +1039,7 @@ def _build_agent():
+         # working exactly as before -- the graph's node set, edges, and
+         # thread_id=event_id checkpoint keying are unchanged either way.
+         service_update = _service_update(state, event_id)
++        known = {**state, **service_update}
+         # Plain or compressed, whichever /get-logs wrote; the casebook names
+         # the one actually read.
+         cached, artifact = log_artifacts.load_fetched_logs(get_casebook_storage(), event_id)
+@@ -1006,12 +1047,11 @@ def _build_agent():
+             log.info("Using logs persisted by the fast consumer", state="LOG_FETCHER",
+                      artifact=artifact)
+             return {"logs": cached, "logs_artifact": artifact,
+-                    **service_update}
++                    **service_update, **_prefetched_update(known, event_id)}
+ 
+         # The same service /get-logs would have searched: the packet's own,
+         # nothing for `_default`, and the environment's lists when `record`
+         # mode analyses it with another pack (MULTI_SERVICE_PLAN.md Phase 6).
+-        known = {**state, **service_update}
+         log_service = log_scope.service_to_search(
+             known.get("service_resolution"), known.get("service_pack"))
+         log.info("No persisted logs found; fetching live", state="LOG_FETCHER",
+@@ -1021,7 +1061,7 @@ def _build_agent():
+         # The name `fetch_and_persist_logs` just wrote under, which is the
+         # object a later run's cache branch above reads.
+         return {"logs": logs, "logs_artifact": log_artifacts.fetched_logs_name(),
+-                **service_update}
++                **service_update, **_prefetched_update(known, event_id)}
+ 
+     def runbook_lookup_node(state: GraphState):
+         payload = state.get("payload", {})
+@@ -1409,9 +1449,12 @@ def _build_agent():
+ 
+         doc_state = _resolve_reason_code_doc(state, payload, log)
+ 
+-        # What this packet's earlier attempts looked up with tools. Empty on
+-        # a first pass, and on every pass when no tool was used.
+-        prior_tool_evidence = mcp_client.render_evidence(state.get("tool_evidence"))
++        # What the pack's prefetch tools returned, fetched before this node,
++        # then what this packet's earlier attempts looked up with tools. Empty
++        # for a pack with no prefetch tools on a first pass, and on every pass
++        # when no tool was used either.
++        prior_tool_evidence = prefetch.evidence_text(
++            state.get("prefetched_evidence"), state.get("tool_evidence"))
+ 
+         if reason_code_docs.docs_enabled():
+             # Assembled in rejection_context, in a fixed order and under
+@@ -1430,6 +1473,7 @@ def _build_agent():
+                     doc_state=doc_state, db_rule=db_rule,
+                     enrolment_display=enrolment_type_display(payload, pack),
+                     payload_projection=_project_payload(payload), logs=logs,
++                    tool_evidence=prior_tool_evidence,
+                     service_note=note, rule_source=rule_source)
+             if log_trimmed:
+                 metrics.REJECTION_PROMPT_TRIMS.labels(node="investigator").inc()
+@@ -1469,6 +1513,9 @@ def _build_agent():
+ 
+             if logs and logs != "Log fetching disabled.":
+                 prompt += f"Elasticsearch Logs: {logs}\n\n"
++            if prior_tool_evidence:
++                prompt += (f"{rejection_context.TOOL_EVIDENCE} (cite these):\n"
++                           f"{prior_tool_evidence}\n\n")
+             if rule_source == rejection_context.RULES_DB:
+                 prompt += f"Database Rule Configuration:\n{db_rule}\n\n"
+             else:
+@@ -1521,9 +1568,11 @@ def _build_agent():
+         _current_service.set(service)
+         _current_pack.set(pack)
+ 
+-        # What the Investigator's tools returned: evidence the Reviewer must
+-        # see to check a finding that rests on it.
+-        tool_evidence = mcp_client.render_evidence(state.get("tool_evidence"))
++        # What the pack's prefetch tools and the Investigator's own tools
++        # returned: evidence the Reviewer must see to check a finding that
++        # rests on it.
++        tool_evidence = prefetch.evidence_text(state.get("prefetched_evidence"),
++                                               state.get("tool_evidence"))
+ 
+         # The Reviewer sees the evidence the Investigator had (D8, on by
+         # default). It was previously given the investigation text alone,
+diff --git a/src/core/prefetch.py b/src/core/prefetch.py
+new file mode 100644
+index 0000000..971fdcd
+--- /dev/null
++++ b/src/core/prefetch.py
+@@ -0,0 +1,224 @@
++"""
++Tool evidence the rejection lane fetches itself, before the agents run.
++
++A service pack names tools under `prefetch` (src/service_packs/README.md):
++tools whose answer every packet of the service needs, each taking the
++packet's refId and nothing else. The fetch stage calls them right after the
++logs, while the packet is fresh, and saves what they returned beside the
++casebook (ARTIFACT). The analysis stage loads that, calls once more any tool
++that has no final answer yet -- which also covers a graph invoked with no
++fetch stage before it -- and shows the results to the Investigator and the
++Reviewer first in their tool evidence. No agent of the rejection lane is
++given these tools (mcp_client.selection), so none is called twice for a
++packet.
++
++The calls go through mcp_client as an agent's would, so the result is the
++text an agent would have read, and each is logged as an "Agent tool call"
++with the role `prefetch`. Nothing here raises: a call that read nothing is an
++evidence gap, shown as one, and never stops a packet.
++"""
++import json
++from typing import Optional
++
++from src.tools import mcp_client
++from src.utils import metrics, service_registry, timestamps
++from src.utils.logging_config import get_logger
++
++logger = get_logger(__name__)
++
++#: Beside the casebook, as the fetched logs are: a JSON list of RECORDs, one
++#: per tool, in the pack's order.
++ARTIFACT = "prefetched_evidence.json"
++
++#: The role the calls are logged under.
++ROLE = "prefetch"
++
++#: Where a record was fetched.
++STAGE_FETCH = "fetch"
++STAGE_ANALYSIS = "analysis"
++
++#: How a call went. A tool server's lookup that ran answers with a JSON
++#: object, whatever it found; one that read nothing -- switched off, timed
++#: out, refused an argument -- answers with a line of text saying so.
++ANSWERED = "answered"
++GAP = "gap"
++TOOL_ERROR = mcp_client.OUTCOME_TOOL_ERROR
++CALL_FAILED = mcp_client.OUTCOME_CALL_FAILED
++UNAVAILABLE = mcp_client.OUTCOME_UNAVAILABLE
++NO_REFID = "no_refid"
++#: Outcomes no later call can change: every other one is called again, once,
++#: by the analysis stage.
++FINAL = (ANSWERED, NO_REFID)
++
++#: Opens the prefetched evidence in a prompt.
++HEADER = ("Fetched by the pipeline for this packet before the investigation, "
++          "with its refId. These tools are not yours to call. Cite their "
++          "results like any tool result, by tool and field.")
++
++
++def refid_of(payload) -> str:
++    """The packet's refId (packetMetaData.refId), or "" when it has none."""
++    meta = (payload or {}).get("packetMetaData") if isinstance(payload, dict) else None
++    value = meta.get("refId") if isinstance(meta, dict) else None
++    return str(value).strip() if value is not None else ""
++
++
++def outcome_of(called: mcp_client.Called) -> str:
++    """ANSWERED for a JSON object, GAP for any other answer, and otherwise
++    the call's own outcome."""
++    if called.outcome != mcp_client.OUTCOME_OK:
++        return called.outcome
++    try:
++        answer = json.loads(called.text)
++    except (TypeError, ValueError):
++        return GAP
++    return ANSWERED if isinstance(answer, dict) else GAP
++
++
++def _record(tool: str, refid: str, outcome: str, result: str, description: str,
++            stage: str) -> dict:
++    return {"tool": tool, "args": {"refid": refid}, "outcome": outcome,
++            "result": mcp_client.bounded_result(result), "description": description,
++            "stage": stage, "fetched_at": timestamps.utc_now()}
++
++
++def fetch(event_id: str, payload, pack: str, stage: str, names=None) -> list:
++    """Call the pack's prefetch tools -- or those of them in `names` -- for
++    one packet, in the pack's order: one record each. Never raises."""
++    wanted = [name for name in service_registry.prefetch_tools(pack)
++              if names is None or name in names]
++    refid = refid_of(payload)
++    records = []
++    for name in wanted:
++        if not refid:
++            records.append(_record(
++                name, refid, NO_REFID,
++                f"The packet has no refId, so the tool {name} was not called and "
++                f"nothing was read. Treat this as an evidence gap, not a finding.",
++                "", stage))
++            metrics.record_prefetch(pack, name, stage, NO_REFID)
++            continue
++        try:
++            with mcp_client.call_context(role=ROLE, event_id=event_id):
++                called = mcp_client.call(name, {"refid": refid})
++            outcome, text, description = outcome_of(called), called.text, called.description
++        except Exception as error:
++            # `call` does not raise; this keeps the promise if it ever does.
++            outcome, description = CALL_FAILED, ""
++            text = (f"The tool {name} could not be called "
++                    f"({type(error).__name__}), so nothing was read. Treat this "
++                    f"as an evidence gap, not a finding.")
++            logger.error("A prefetch call raised", event_id=event_id, tool=name,
++                         error=f"{type(error).__name__}: {error}")
++        records.append(_record(name, refid, outcome, text, description, stage))
++        metrics.record_prefetch(pack, name, stage, outcome)
++    return records
++
++
++def load(storage, event_id: str) -> Optional[list]:
++    """The saved records, or None when there are none or they cannot be read."""
++    try:
++        raw = storage.load_artifact(event_id, ARTIFACT)
++    except Exception as error:
++        logger.warning("Could not read the prefetched evidence", event_id=event_id,
++                       error=f"{type(error).__name__}: {error}")
++        return None
++    if not raw:
++        return None
++    try:
++        records = json.loads(raw)
++    except (TypeError, ValueError):
++        records = None
++    if not isinstance(records, list):
++        logger.warning("Ignoring unreadable prefetched evidence", event_id=event_id)
++        return None
++    return [record for record in records
++            if isinstance(record, dict) and isinstance(record.get("tool"), str)]
++
++
++def save(storage, event_id: str, records: list) -> bool:
++    """Keep the records beside the casebook. Best effort, like the tool
++    evidence: a failed save costs the analysis stage a second call, never
++    the packet."""
++    try:
++        storage.save_artifact(event_id, ARTIFACT,
++                              json.dumps(records, indent=2, ensure_ascii=False, default=str))
++        return True
++    except Exception as error:
++        logger.warning("Failed to persist the prefetched evidence", event_id=event_id,
++                       error=f"{type(error).__name__}: {error}")
++        return False
++
++
++def pending(records, pack: str) -> list:
++    """The pack's prefetch tools still to call: those with no record, or one
++    whose outcome a later call could change."""
++    outcomes = {record.get("tool"): record.get("outcome")
++                for record in records or () if isinstance(record, dict)}
++    return [name for name in service_registry.prefetch_tools(pack)
++            if outcomes.get(name) not in FINAL]
++
++
++def merge(records, fresh, pack: str) -> list:
++    """One record per tool the pack lists, in its order: the fresh one where
++    there is one, else the earlier one. A tool the pack no longer lists is
++    left out."""
++    by_tool = {record.get("tool"): record
++               for record in list(records or ()) + list(fresh or ())
++               if isinstance(record, dict)}
++    return [by_tool[name] for name in service_registry.prefetch_tools(pack)
++            if name in by_tool]
++
++
++def gather(storage, event_id: str, payload, pack: str, stage: str) -> list:
++    """The packet's prefetched evidence for the pack `pack`: what is saved,
++    with each tool still `pending` called once now and the result saved.
++    [] for a pack with no prefetch tools. Never raises."""
++    try:
++        if not service_registry.prefetch_tools(pack):
++            return []
++        saved = load(storage, event_id) or []
++        todo = pending(saved, pack)
++        if not todo:
++            return merge(saved, (), pack)
++        records = merge(saved, fetch(event_id, payload, pack, stage, names=todo), pack)
++        save(storage, event_id, records)
++        logger.info("Prefetched tool evidence", event_id=event_id, pack=pack,
++                    stage=stage, outcomes={record["tool"]: record.get("outcome")
++                                           for record in records})
++        return records
++    except Exception as error:
++        logger.error("Prefetching tool evidence failed; the packet goes on without it",
++                     event_id=event_id, pack=pack, stage=stage,
++                     error=f"{type(error).__name__}: {error}")
++        return []
++
++
++def render(records) -> str:
++    """The records as prompt text, after HEADER, each under its tool's
++    description; "" when there are none. Never cut to a budget: each result
++    was bounded when it was recorded."""
++    records = [record for record in (records or ())
++               if isinstance(record, dict) and record.get("tool")]
++    if not records:
++        return ""
++    blocks = [HEADER]
++    for index, record in enumerate(records, start=1):
++        arguments = json.dumps(record.get("args") or {}, sort_keys=True,
++                               default=str, ensure_ascii=False)
++        lines = [f"[P{index}] {record['tool']} {arguments}"]
++        description = str(record.get("description") or "").strip()
++        if description:
++            lines.append(f"About this tool: {description}")
++        lines.append(str(record.get("result", "")))
++        blocks.append("\n".join(lines))
++    return "\n\n".join(blocks)
++
++
++def evidence_text(prefetched, tool_evidence) -> str:
++    """The tool evidence of a prompt: the prefetched records, then what the
++    agent's own tools returned (mcp_client.render_evidence, which may leave
++    the oldest of those out to fit its budget). "" when there is neither."""
++    return "\n\n".join(part for part in (render(prefetched),
++                                         mcp_client.render_evidence(tool_evidence))
++                       if part)
+diff --git a/src/core/rejection_context.py b/src/core/rejection_context.py
+index 8a254ad..a3e2240 100644
+--- a/src/core/rejection_context.py
++++ b/src/core/rejection_context.py
+@@ -390,19 +390,24 @@ def _sources(doc_body, rule_source: str) -> str:
+ 
+ 
+ def build_investigation_prompt(*, doc_state, db_rule, enrolment_display,
+-                               payload_projection, logs, service_note=None,
+-                               rule_source=RULES_DB):
+-    """The Investigator's first pass. Returns (prompt, logs_were_trimmed)."""
++                               payload_projection, logs, tool_evidence=None,
++                               service_note=None, rule_source=RULES_DB):
++    """The Investigator's first pass. Returns (prompt, logs_were_trimmed).
++
++    `tool_evidence` is what the pipeline fetched with tools before the
++    Investigator ran (src/core/prefetch.py); with none, the prompt is the one
++    it was before there was any.
++    """
+     doc_body = _documentation_body(doc_state, rule_source)
+     sources = _sources(doc_body, rule_source)
+-    sections = _with_service(_with_documentation([
++    sections = _with_service(_with_tool_evidence(_with_documentation([
+         _rule_section(doc_state, db_rule, rule_source),
+         (ENROLMENT_TYPE, enrolment_display or ""),
+         (KAFKA_PAYLOAD, json.dumps(payload_projection)),
+         (LOGS, ""),
+         (TASK, _TASK_INVESTIGATION.format(sources=sources)
+          + _docs_tools_note(doc_state)),
+-    ], doc_body), service_note)
++    ], doc_body), tool_evidence), service_note)
+     return _fit(sections, _index_of(sections, LOGS), _logs_body(logs))
+ 
+ 
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 6365d2c..ad6d4d2 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -98,6 +98,7 @@ nothing.
+ | `logs.decision_vocabulary` | A regular expression, matched case-insensitively, OR-ed with the generic decision vocabulary for this service's packets and its catalog |
+ | `tools.<role>` | The exact names of the tools this service's agent of that role is given: `investigator`, `reviewer`, `synthesis`, `dlt_investigator`, `dlt_reviewer` or `dlt_synthesis`. A role not listed is given none (below) |
+ | `tools.exclude` | Tools this service's agents are never given, whatever else would: how to take away a documentation tool, which no pack lists |
++| `prefetch` | The exact names of the tools the rejection lane calls itself, in this order, for every packet of the service, before its agents run (below). Each takes the packet's refId as `refid` and nothing else. No rejection agent is given them, so none may also be listed under `tools.investigator`, `tools.reviewer` or `tools.synthesis`. Not for `_default` |
+ | `dlt.consumer_groups` | Kafka consumer groups whose dead-lettered records are this service's, compared exactly. Unique across services |
+ | `dlt.original_topics` | Anchored regexes over a dead-lettered record's original topic |
+ | `dlt.java_packages` | Java package prefixes of this service's code. The failure site's first frame a pack claims places the record, longest prefix first. Unique across services |
+@@ -232,6 +233,34 @@ A service's own tools live in `src/tools/agent_tools/<service_slug>/` (the
+ service name with non-alphanumerics as `_`); `enu-biometric`'s are the `bio_*`
+ tools.
+ 
++## Tools the pipeline calls itself: `prefetch`
++
++A tool whose answer every packet of the service needs is better called by the
++pipeline than offered to an agent. An agent spends a model round trip on each
++call, may skip it, and calls when the analysis runs, which can be hours after
++the rejection. `enu-demographic` names `demo_get_packet_details` here: the
++packet as it was submitted, which every one of its packets needs and no other
++source has.
++
++For each name under `prefetch`, `src/core/prefetch.py`:
++
++1. calls the tool in the fetch stage (`/get-logs`), right after the logs, with
++   `{"refid": packetMetaData.refId}`, through the MCP client as an agent's call
++   would go, and saves the results beside the casebook as
++   `prefetched_evidence.json`;
++2. in the analysis stage, loads them and calls once more any tool that read
++   nothing (a result that is not a JSON object), could not be called, or is
++   not served; a graph run with no fetch stage before it calls them all there;
++3. shows the results first under "Evidence retrieved with tools", each under
++   its tool's description, to every attempt of the Investigator and to the
++   Reviewer, never cut to `AGENT_TOOL_EVIDENCE_MAX_CHARS`.
++
++A call that reads nothing is an evidence gap and never stops a packet. A
++service that needs nothing fetched leaves the key out. The fetch stage needs
++`AGENT_MCP_SERVERS` naming the server that serves the tools (ARCHITECTURE.md
++3.11.1). Start-up warns of a listed name this repository does not have and of
++one named for another service, as for `tools`.
++
+ ## `_default`
+ 
+ It matches nothing, has no data of its own (`tool_prefix` is not allowed) and
+diff --git a/src/service_packs/enu-demographic/investigator.md b/src/service_packs/enu-demographic/investigator.md
+index 4a5f46b..554f833 100644
+--- a/src/service_packs/enu-demographic/investigator.md
++++ b/src/service_packs/enu-demographic/investigator.md
+@@ -11,10 +11,10 @@
+ 5. Any remaining business error rejects the packet. With none, the packet is written to the Solr index and passed; a Solr failure there is a technical failure that is retried, not a rejection.
+ 
+ ### What you can and cannot see
+-- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. It does not give the update bitmap, the DGN flag, the field values, the master record or the documents. Do not state any of those as facts about this packet unless the logs or a tool result show them.
++- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. The packet as submitted (its update bitmap, DGN flag, values and documents; not the master record) is demo_get_packet_details under "Evidence retrieved with tools", fetched before you start. Do not decode its bitmapInd: for U and Z, demo_get_update_history's this_packet names the fields changed and rejected. Where it is a gap or found false, state no packet value that the logs or another tool result do not show.
+ - The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
+-- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows whether a DGN or ECMP exemption was applied.
+ - demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code and the logs show: report it from them, and do not class the change yourself by comparing the names.
+ - demo_get_enrolment_dob, for a DOB age-group code (RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT): the check compares the resident's age group on the original enrolment date (new_enrollment_date) by the DOB on record with the age group by the packet's new DOB. For an update-client (UC) packet the DOB on record is the one the resident enrolled with (dob_in_new_enrollment); for any other packet it is the master DOB (dob). Where the two DOBs are equal, the tool cannot tell a DOB unchanged since enrolment from a missing history row, for which the master DOB is sent instead: say so rather than state that the DOB never changed.
+ 
+diff --git a/src/service_packs/enu-demographic/service.json b/src/service_packs/enu-demographic/service.json
+index 01ba07d..97062e0 100644
+--- a/src/service_packs/enu-demographic/service.json
++++ b/src/service_packs/enu-demographic/service.json
+@@ -40,6 +40,7 @@
+       "demo_get_enrolment_dob"
+     ]
+   },
++  "prefetch": ["demo_get_packet_details"],
+   "dlt": {
+     "consumer_groups": ["enu-demographic-cg"],
+     "original_topics": [
+diff --git a/src/tools/mcp_client.py b/src/tools/mcp_client.py
+index f3d9854..24b701c 100644
+--- a/src/tools/mcp_client.py
++++ b/src/tools/mcp_client.py
+@@ -58,6 +58,13 @@ holds `recording()` open, which is how the Investigator's tool results reach
+ the Reviewer. Every call, to either kind of server, is logged once ("Agent
+ tool call"), with the role and the packet or case the orchestrator named in
+ `call_context()`.
++
++The pipeline calls a tool itself with `call`: the tools a pack names under
++`prefetch` (src/core/prefetch.py), called for every packet of the service
++before its agents run. The call is the one an agent's would be, but finding
++the tool's server reads only what could serve it (`_locate`): never a
++documentation server, and never a reload of the whole catalog. No agent of
++the rejection lane is given such a tool (`selection`): it is shown the result.
+ """
+ import asyncio
+ import contextlib
+@@ -232,10 +239,13 @@ def current_catalog() -> Catalog:
+ 
+ 
+ def reset() -> None:
+-    """Forget the cached catalog. For tests."""
++    """Forget the cached catalog, and where `call` found its tools. For
++    tests."""
+     global _catalog
+     with _catalog_lock:
+         _catalog = None
++    with _located_lock:
++        _located.clear()
+ 
+ 
+ def load_catalog() -> Catalog:
+@@ -334,9 +344,25 @@ async def _list_tools(server: mcp_config.ServerConfig) -> list:
+     raise RuntimeError(f"the server returned more than {MAX_LISTING_PAGES} listing pages")
+ 
+ 
++#: How one call went, as its log line and `call` report it: the server
++#: answered, answered with an error result, or could not be called.
++OUTCOME_OK = "ok"
++OUTCOME_TOOL_ERROR = "tool_error"
++OUTCOME_CALL_FAILED = "call_failed"
++#: `call` only: no configured server lists the tool, so nothing was called.
++OUTCOME_UNAVAILABLE = "unavailable"
++
++
+ async def _call_text(server: mcp_config.ServerConfig, name: str, arguments: dict,
+                      context: Optional[dict] = None) -> str:
+-    """Call one tool and return its result as text; never raises.
++    """Call one tool and return its result as text; never raises."""
++    text, _outcome = await _call_outcome(server, name, arguments, context)
++    return text
++
++
++async def _call_outcome(server: mcp_config.ServerConfig, name: str, arguments: dict,
++                        context: Optional[dict] = None) -> tuple:
++    """Call one tool: (its result as text, the outcome); never raises.
+ 
+     Logs the call once, with `context` -- the caller's `call_context()`,
+     read in the caller's thread, since this may run on a helper thread
+@@ -354,13 +380,13 @@ async def _call_text(server: mcp_config.ServerConfig, name: str, arguments: dict
+         text = (f"The tool {name} could not be called on the {server.name} server "
+                 f"({type(cause).__name__}), so nothing was read. Treat this as an "
+                 f"evidence gap, not a finding.")
+-        _log_call(server, name, arguments, context, "call_failed", started, text,
++        _log_call(server, name, arguments, context, OUTCOME_CALL_FAILED, started, text,
+                   error=describe_error(e))
+-        return text
++        return text, OUTCOME_CALL_FAILED
+     text = _result_text(result)
+-    _log_call(server, name, arguments, context,
+-              "tool_error" if result.is_error else "ok", started, text)
+-    return text
++    outcome = OUTCOME_TOOL_ERROR if result.is_error else OUTCOME_OK
++    _log_call(server, name, arguments, context, outcome, started, text)
++    return text, outcome
+ 
+ 
+ def _log_call(server: mcp_config.ServerConfig, name: str, arguments: dict,
+@@ -432,6 +458,98 @@ def _run_sync(factory):
+         return pool.submit(lambda: asyncio.run(factory())).result()
+ 
+ 
++@dataclass(frozen=True)
++class Called:
++    """What `call` returns: the result as text, the outcome (OUTCOME_*), and
++    the tool's description as its server lists it ("" when none does)."""
++
++    text: str
++    outcome: str
++    description: str = ""
++
++
++def call(name: str, arguments: dict) -> Called:
++    """Call the tool `name` for the pipeline itself rather than for an agent
++    (src/core/prefetch.py); never raises.
++
++    The call an agent's would be: the server that lists the tool, the same
++    result text, and the one "Agent tool call" log line with the caller's
++    `call_context()`. It is not recorded as an agent's evidence. A
++    documentation tool is not evidence about a packet, so it is never
++    called here. Where the tool is served is found by `_locate`, which
++    reads only the servers that could serve it.
++    """
++    context = _call_context.get()
++    remote, failures = _locate(name)
++    if remote is None:
++        text = (f"No configured tool server lists the tool {name}, so nothing was "
++                f"read. Treat this as an evidence gap, not a finding.")
++        logger.warning("Agent tool call", tool=name, **(context or {}),
++                       outcome=OUTCOME_UNAVAILABLE, failed=failures)
++        return Called(text=text, outcome=OUTCOME_UNAVAILABLE)
++    text, outcome = _run_sync(
++        lambda: _call_outcome(remote.server, remote.name, arguments, context))
++    if outcome != OUTCOME_OK:
++        # The server may be gone, or no longer serve the tool: the next call
++        # looks again rather than trusting where it was found.
++        with _located_lock:
++            _located.pop(name, None)
++    return Called(text=text, outcome=outcome, description=remote.description)
++
++
++#: Where `call` found each tool it called: tool name -> RemoteTool. Kept for
++#: the process's life, as the agents' catalog is, and dropped for a tool
++#: whose call did not answer.
++_located: dict = {}
++_located_lock = threading.Lock()
++
++
++def _locate(name: str) -> tuple:
++    """(the tool `name` as a server lists it, or None; {server: why it could
++    not be listed}) for `call`.
++
++    Reads no more than it must. The agents' catalog, when one is loaded for
++    these servers and lists the tool, answers without a request, and is
++    never reloaded from here: a reload lists every server, and one that is
++    down -- a documentation server, say -- would hold up a call that never
++    needed it. Then a tool found earlier. Then the tools servers one at a
++    time, in their configured order, until one lists the tool: the same
++    server the catalog would take it from. A documentation server is never
++    asked.
++    """
++    try:
++        configured = tuple(mcp_config.servers())
++    except ValueError as error:
++        return None, {"AGENT_MCP_SERVERS": str(error)}
++    catalog = _catalog
++    if catalog is not None and catalog.servers == configured:
++        found = next((tool for tool in catalog.tools
++                      if tool.name == name and not tool.is_docs), None)
++        if found is not None:
++            return found, {}
++    with _located_lock:
++        found = _located.get(name)
++    if found is not None and found.server in configured:
++        return found, {}
++    failures: dict = {}
++    for server in mcp_config.of_kind(configured, mcp_config.KIND_TOOLS):
++        try:
++            listed = _run_sync(lambda server=server: _list_tools(server))
++        except Exception as e:
++            failures[server.name] = describe_error(e)
++            logger.error("Could not list an agent tool server while looking for a "
++                         "tool", server=server.name, url=server.url, tool=name,
++                         error=failures[server.name])
++            continue
++        tool = next((tool for tool in listed if tool.name == name), None)
++        if tool is not None and name not in RESERVED_TOOL_NAMES:
++            found = _remote_tool(server, tool)
++            with _located_lock:
++                _located[name] = found
++            return found, failures
++    return None, failures
++
++
+ # ---------------------------------------------------------------------------
+ # Tools for a role
+ # ---------------------------------------------------------------------------
+@@ -529,6 +647,12 @@ def selection(role: str, service: Optional[str] = None, *,
+         # After the override, never before it: AGENT_TOOLS_<ROLE> can narrow
+         # or replace a role's list, but not add a tool outside the scope.
+         chosen = [tool for tool in chosen if in_scope(tool, service)]
++        if role in SERVICE_ROLES:
++            # The pipeline calls the pack's prefetch tools itself and shows
++            # their results to these agents (src/core/prefetch.py); given one,
++            # an agent could only fetch the same answer again.
++            fetched = set(service_registry.prefetch_tools(service))
++            chosen = [tool for tool in chosen if tool.name not in fetched]
+     return chosen
+ 
+ 
+@@ -657,6 +781,16 @@ def fingerprint_material(service: Optional[str] = None) -> str:
+             lines.append(f"{role}\ttool\t{tool.server.name}\t{tool.name}\t"
+                          f"{tool.description}\t{schema}")
+         lines.append(f"{role}\tsection\t{prompt_section(role, scope)}")
++    # The pack's prefetch tools: no agent is given them, but each result is
++    # shown under its tool's description, which tells the agents how to read
++    # it. A tool no server lists is shown as a gap instead.
++    prefetched = service_registry.prefetch_tools(service) if service else ()
++    if prefetched:
++        served = {tool.name: tool for tool in current_catalog().tools if not tool.is_docs}
++        for name in prefetched:
++            tool = served.get(name)
++            lines.append(f"prefetch\ttool\t{tool.server.name if tool else ''}\t{name}\t"
++                         f"{tool.description if tool else OUTCOME_UNAVAILABLE}")
+     return "\n".join(lines)
+ 
+ 
+@@ -684,6 +818,9 @@ def describe() -> dict:
+                      for service in scopes()},
+         "roles": {role: [tool.name for tool in selection(role, catalog=catalog)]
+                   for role in DLT_ROLES},
++        # The tools the pipeline calls itself for each pack's packets.
++        "prefetch": {service: list(service_registry.prefetch_tools(service))
++                     for service in scopes()},
+     }
+ 
+ 
+@@ -773,6 +910,12 @@ def _bounded(text: str, limit: int) -> str:
+     return text[:max(0, limit - len(marker))] + marker
+ 
+ 
++def bounded_result(text: str) -> str:
++    """`text` cut to what a recorded tool result keeps,
++    MAX_RECORDED_RESULT_CHARS, saying so when it was cut."""
++    return _bounded(text, MAX_RECORDED_RESULT_CHARS)
++
++
+ def _evidence_key(record: dict) -> tuple:
+     return (record.get("tool"),
+             json.dumps(record.get("args"), sort_keys=True, default=str))
+diff --git a/src/utils/metrics.py b/src/utils/metrics.py
+index affcc67..83a9464 100644
+--- a/src/utils/metrics.py
++++ b/src/utils/metrics.py
+@@ -300,6 +300,17 @@ PACKET_LOG_FETCHES = _counter(
+     ("lane", "service", "outcome"),
+ )
+ 
++PREFETCH_CALLS = _counter(
++    "agentic_resident_crm_prefetch_calls_total",
++    "Tool calls the rejection lane makes itself, before the agents run, for "
++    "the tools a pack names under `prefetch` (src/core/prefetch.py): by the "
++    "pack, the tool, the stage (fetch, or analysis for a tool the fetch stage "
++    "got no answer from) and outcome: answered, gap (the tool read nothing), "
++    "tool_error, call_failed, unavailable (no configured server lists the "
++    "tool) and no_refid (the packet has none, so nothing was called).",
++    ("service", "tool", "stage", "outcome"),
++)
++
+ LOG_PODS = _counter(
+     "agentic_resident_crm_log_pods_total",
+     "Pods the Kubernetes log source covered, by outcome: read, failed (its "
+@@ -595,6 +606,13 @@ def record_packet_log_fetch(lane: str, service: Optional[str], outcome: Optional
+                               outcome=outcome or "unknown").inc()
+ 
+ 
++@_never_raises
++def record_prefetch(service: Optional[str], tool: Optional[str], stage: str,
++                    outcome: Optional[str]) -> None:
++    PREFETCH_CALLS.labels(service=service or "unknown", tool=tool or "unknown",
++                          stage=stage, outcome=outcome or "unknown").inc()
++
++
+ def record_dlt_claim(outcome: str) -> None:
+     if DLT_CLAIMS is not None:
+         DLT_CLAIMS.labels(outcome=outcome).inc()
+diff --git a/src/utils/service_registry.py b/src/utils/service_registry.py
+index db80d53..398ad4f 100644
+--- a/src/utils/service_registry.py
++++ b/src/utils/service_registry.py
+@@ -159,7 +159,7 @@ _JAVA_PACKAGE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$
+ _FILE_KEYS = {"schema_version", "service", "display_name", "tool_prefix",
+               "match", "enrolment_types", "rule_source",
+               "reason_code_docs_file", "droa_corpus_dir", "logs", "tools",
+-              "dlt"}
++              "prefetch", "dlt"}
+ _REQUIRED_KEYS = ("schema_version", "service", "display_name", "match",
+                   "rule_source")
+ _MATCH_KEYS = {"stages", "sub_stages", "source_topics"}
+@@ -207,6 +207,10 @@ class ServicePack:
+     consumer_groups: tuple = ()
+     original_topics: tuple = ()
+     java_packages: tuple = ()
++    #: The `prefetch` list: the tools the rejection lane calls itself, in
++    #: this order, for every packet analysed with the pack
++    #: (src/core/prefetch.py). No agent is given them.
++    prefetch: tuple = ()
+ 
+     def matches_stage(self, stage: str, sub_stage: Optional[str]) -> bool:
+         if stage not in self.stages:
+@@ -479,6 +483,7 @@ def _parse_pack(dir_name: str, label: str, document, errors: list,
+     _parse_logs(label, document.get("logs"), errors)
+     _parse_lists(f"{label} tools", document.get("tools"),
+                  {*roles_for(name), _TOOLS_EXCLUDE}, errors)
++    prefetch = _parse_prefetch(label, document, is_default, errors)
+     consumer_groups, original_topics, java_packages = _parse_dlt(
+         label, document.get("dlt"), errors)
+     if is_default and (consumer_groups or original_topics or java_packages):
+@@ -503,9 +508,49 @@ def _parse_pack(dir_name: str, label: str, document, errors: list,
+         consumer_groups=tuple(consumer_groups),
+         original_topics=tuple(original_topics),
+         java_packages=tuple(java_packages),
++        prefetch=tuple(prefetch),
+     )
+ 
+ 
++#: The roles a prefetched tool may not also be listed for: the rejection
++#: lane's, whose agents are shown its result instead (src/core/prefetch.py).
++_PREFETCH_ROLES = tuple(role for role in SERVICE_ROLES if role != "log_filter")
++
++
++def _parse_prefetch(label: str, document: dict, is_default: bool, errors: list) -> list:
++    """The `prefetch` list, reporting what is wrong with it.
++
++    Each name is a tool that takes the packet's refId alone, called by the
++    rejection lane for every packet of the service before the agents run.
++    Listing one for a rejection role too would give its agent a tool whose
++    answer it is already shown.
++    """
++    where = f"{label} prefetch"
++    names = _string_list(where, document.get("prefetch"), errors)
++    if not names:
++        return []
++    if is_default:
++        errors.append(f"{label}: the default pack fetches nothing; an unresolved "
++                      f"packet has no service whose tools could be called for it.")
++        return []
++    repeated = sorted({name for name in names if names.count(name) > 1})
++    if repeated:
++        errors.append(f"{where} lists {repeated} more than once.")
++    tools = document.get("tools")
++    listed = set()
++    if isinstance(tools, dict):
++        for role in _PREFETCH_ROLES:
++            entries = tools.get(role)
++            if isinstance(entries, list):
++                listed |= {entry.strip() for entry in entries if isinstance(entry, str)}
++    both = sorted(set(names) & listed)
++    if both:
++        errors.append(f"{label}: {both} listed under both prefetch and tools for "
++                      f"{list(_PREFETCH_ROLES)}. A prefetched tool's result is "
++                      f"shown to those agents, so none of them is given the tool.")
++    return list(dict.fromkeys(names))
++
++
+ def _parse_dlt(label: str, value, errors: list) -> tuple:
+     """(consumer groups, compiled original topics, Java packages) from the
+     `dlt` section, reporting what is wrong with it."""
+@@ -1443,10 +1488,19 @@ def tool_scope(name: Optional[str], registry: Optional[Registry] = None) -> tupl
+             frozenset(_tools_section(found).get(_TOOLS_EXCLUDE) or ()))
+ 
+ 
++def prefetch_tools(name: Optional[str], registry: Optional[Registry] = None) -> tuple:
++    """The tools the rejection lane calls itself, in order, for every packet
++    analysed with the pack `name` (src/core/prefetch.py). Empty for a name
++    with no pack."""
++    found = pack(name, registry)
++    return found.prefetch if found else ()
++
++
+ def _check_tool_lists(registry: Registry, known: set, errors: list,
+                       warnings: list) -> None:
+-    """The tools the packs list, against `known` -- the tools this repository
+-    has, enabled or not -- and against each other's prefixes.
++    """The tools the packs list, for their roles and under `prefetch`, against
++    `known` -- the tools this repository has, enabled or not -- and against
++    each other's prefixes.
+ 
+     Warnings, since the packs decide and each of these can be meant: another
+     server may serve a listed tool, and a tool may be served for clients
+@@ -1474,6 +1528,20 @@ def _check_tool_lists(registry: Registry, known: set, errors: list,
+         elif borrowed:
+             warnings.append(f"{where} {borrowed}, named for another service's data; on "
+                             f"{name}'s packets, \"no row\" from them may mean nothing.")
++        # The tools the rejection lane calls itself for the pack's packets.
++        # The default pack lists none: that is a parse error.
++        fetched = set(prefetch_tools(name, registry))
++        listed |= fetched
++        where = f"{name}/{SERVICE_FILE}: prefetch lists"
++        unknown = sorted(fetched - known)
++        if unknown:
++            warnings.append(f"{where} {unknown}, which this repository does not have; "
++                            f"they are fetched only if another MCP server serves them.")
++        borrowed = sorted(tool for tool in fetched
++                          if registry.tool_owner(tool) not in (None, name))
++        if borrowed:
++            warnings.append(f"{where} {borrowed}, named for another service's data; on "
++                            f"{name}'s packets, \"no row\" from them may mean nothing.")
+     unlisted = sorted(known - listed)
+     if unlisted:
+         warnings.append(f"No service pack lists the tool(s) {unlisted}, so no agent "
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 419c0e1..67015aa 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -304,7 +304,22 @@ def tool_server(monkeypatch):
+ 
+ 
+ @pytest.fixture
+-def list_tools(tmp_path_factory, monkeypatch):
++def pack_copy(tmp_path_factory, monkeypatch):
++    """A copy of the service packs that the rest of the test reads, shared by
++    the fixtures that edit it. Returns its root."""
++    import shutil
++
++    from src.utils import paths, service_registry
++
++    root = tmp_path_factory.mktemp("service_packs") / "packs"
++    shutil.copytree(paths.SERVICE_PACKS_DIR, root)
++    monkeypatch.setattr(paths, "SERVICE_PACKS_DIR", root)
++    service_registry.reset()
++    return root
++
++
++@pytest.fixture
++def list_tools(pack_copy):
+     """List tools in the service packs: what gives an agent a served tool.
+ 
+     Yields a function: `list_tools("reviewer", "probe")` adds the name to
+@@ -312,16 +327,11 @@ def list_tools(tmp_path_factory, monkeypatch):
+     packs that the rest of the test reads.
+     """
+     import json
+-    import shutil
+ 
+-    from src.utils import paths, service_registry
+-
+-    root = tmp_path_factory.mktemp("service_packs") / "packs"
+-    shutil.copytree(paths.SERVICE_PACKS_DIR, root)
+-    monkeypatch.setattr(paths, "SERVICE_PACKS_DIR", root)
++    from src.utils import service_registry
+ 
+     def add(role: str, *names, pack: str = "enu-biometric") -> None:
+-        path = root / pack / service_registry.SERVICE_FILE
++        path = pack_copy / pack / service_registry.SERVICE_FILE
+         document = json.loads(path.read_text(encoding="utf-8"))
+         document.setdefault("tools", {}).setdefault(role, []).extend(names)
+         path.write_text(json.dumps(document), encoding="utf-8")
+@@ -330,6 +340,29 @@ def list_tools(tmp_path_factory, monkeypatch):
+     return add
+ 
+ 
++@pytest.fixture
++def prefetch_tools(pack_copy):
++    """Name tools under a service pack's `prefetch`: what has the pipeline
++    call a served tool itself for every packet of the service.
++
++    Yields a function: `prefetch_tools("probe")` sets enu-biometric's
++    `prefetch` (or another `pack`'s) to the names, in the same copy of the
++    packs as `list_tools`.
++    """
++    import json
++
++    from src.utils import service_registry
++
++    def set_names(*names, pack: str = "enu-biometric") -> None:
++        path = pack_copy / pack / service_registry.SERVICE_FILE
++        document = json.loads(path.read_text(encoding="utf-8"))
++        document["prefetch"] = list(names)
++        path.write_text(json.dumps(document), encoding="utf-8")
++        service_registry.reset()
++
++    return set_names
++
++
+ #: The tools the fake documentation server serves.
+ DOCS_TOOLS = ("docs_list_services", "docs_read", "docs_search")
+ 
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/investigator.md b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+index f95c437..bb922fe 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/investigator.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+@@ -181,10 +181,10 @@ Pass your detailed technical findings and DB rule analysis to the ReviewerAgent.
+ 5. Any remaining business error rejects the packet. With none, the packet is written to the Solr index and passed; a Solr failure there is a technical failure that is retried, not a rejection.
+ 
+ ### What you can and cannot see
+-- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. It does not give the update bitmap, the DGN flag, the field values, the master record or the documents. Do not state any of those as facts about this packet unless the logs or a tool result show them.
++- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. The packet as submitted (its update bitmap, DGN flag, values and documents; not the master record) is demo_get_packet_details under "Evidence retrieved with tools", fetched before you start. Do not decode its bitmapInd: for U and Z, demo_get_update_history's this_packet names the fields changed and rejected. Where it is a gap or found false, state no packet value that the logs or another tool result do not show.
+ - The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
+-- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows whether a DGN or ECMP exemption was applied.
+ - demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code and the logs show: report it from them, and do not class the change yourself by comparing the names.
+ - demo_get_enrolment_dob, for a DOB age-group code (RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT): the check compares the resident's age group on the original enrolment date (new_enrollment_date) by the DOB on record with the age group by the packet's new DOB. For an update-client (UC) packet the DOB on record is the one the resident enrolled with (dob_in_new_enrollment); for any other packet it is the master DOB (dob). Where the two DOBs are equal, the tool cannot tell a DOB unchanged since enrolment from a missing history row, for which the master DOB is sent instead: say so rather than state that the DOB never changed.
+ 
+diff --git a/tests/test_agent_tool_evidence.py b/tests/test_agent_tool_evidence.py
+index 164c233..78023b4 100644
+--- a/tests/test_agent_tool_evidence.py
++++ b/tests/test_agent_tool_evidence.py
+@@ -176,8 +176,12 @@ def test_prompts_are_byte_identical_without_tool_evidence():
+                   logs="a log line")
+     review = dict(common, investigation="x", payload_projection={"eventId": "e"})
+     retry = dict(common, previous_investigation="p", feedback="f")
++    # The first pass is given tool evidence only when the pipeline prefetched
++    # some (src/core/prefetch.py).
++    first = dict(common, payload_projection={"eventId": "e"})
+     for build, kwargs in ((rejection_context.build_review_prompt, review),
+-                          (rejection_context.build_retry_prompt, retry)):
++                          (rejection_context.build_retry_prompt, retry),
++                          (rejection_context.build_investigation_prompt, first)):
+         assert build(**kwargs) == build(**kwargs, tool_evidence=None) \
+             == build(**kwargs, tool_evidence="")
+ 
+diff --git a/tests/test_prefetch.py b/tests/test_prefetch.py
+new file mode 100644
+index 0000000..7236b67
+--- /dev/null
++++ b/tests/test_prefetch.py
+@@ -0,0 +1,669 @@
++"""
++Tool evidence the pipeline fetches itself (src/core/prefetch.py): a service
++pack's `prefetch` key, the calls in the fetch and the analysis stages, what
++the agents are shown, and what they are not given.
++
++The calls go over MCP to the real tool server (the `tool_server` fixture),
++serving probe tools registered here, exactly as the pipeline makes them.
++"""
++import json
++from unittest.mock import MagicMock
++
++import pytest
++from langchain_core.messages import AIMessage
++
++import src.core.agent_orchestrator as orch
++import src.tools.tool_registry as tool_registry
++from src.api.routes import fetch_logs
++from src.core import prefetch, rejection_context
++from src.models.schemas import MessagePayload
++from src.storage.base import LOGS_FETCHED_STATUS
++from src.storage.local import LocalFilesystemCasebookStorage
++from src.tools import agent_tools, mcp_client, mcp_config
++from src.tools.agent_tools import Toolset, agent_tool
++from src.utils import metrics
++from src.utils import service_registry as sr
++
++#: The pack the test packets are placed in, by their stage.
++BIO = "enu-biometric"
++REFID = "5c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f"
++
++ANSWERS = "probe_answers"
++READS_NOTHING = "probe_reads_nothing"
++BREAKS = "probe_breaks"
++UNSERVED = "probe_nobody_serves"
++GAP_LINE = ("The probe's source is switched off, so nothing was read. This is an "
++            "evidence gap, not a finding.")
++
++#: What the probes were asked, in order: (tool, refid).
++CALLS: list = []
++
++
++@pytest.fixture
++def probes(tool_server):
++    """Three tools served over MCP: one answering with a JSON object, one
++    with a line saying it read nothing, and one raising. Yields the server's
++    URL."""
++    agent_tools.discover()
++    saved = dict(agent_tools._registry)
++    toolset = Toolset(name="prefetch_probes")
++
++    @agent_tool(toolset)
++    def probe_answers(refid: str) -> str:
++        """Answers with the packet it was asked about; found: whether there is one."""
++        CALLS.append((ANSWERS, refid))
++        return json.dumps({"refid": refid, "found": True, "bitmapInd": "0101"})
++
++    @agent_tool(toolset)
++    def probe_reads_nothing(refid: str) -> str:
++        """Reads nothing."""
++        CALLS.append((READS_NOTHING, refid))
++        return GAP_LINE
++
++    @agent_tool(toolset)
++    def probe_breaks(refid: str) -> str:
++        """Raises."""
++        CALLS.append((BREAKS, refid))
++        raise RuntimeError("the probe broke")
++
++    CALLS.clear()
++    yield tool_server()
++    CALLS.clear()
++    agent_tools._registry.clear()
++    agent_tools._registry.update(saved)
++
++
++@pytest.fixture
++def storage(tmp_path, monkeypatch):
++    """Real local storage under tmp_path, for every place that looks one up."""
++    import src.api.routes as routes
++
++    store = LocalFilesystemCasebookStorage(base_dir=str(tmp_path))
++    monkeypatch.setattr(routes, "get_casebook_storage", lambda: store)
++    monkeypatch.setattr(orch, "get_casebook_storage", lambda: store)
++    monkeypatch.setattr(tool_registry, "get_casebook_storage", lambda: store)
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "false")
++    return store
++
++
++@pytest.fixture
++def published(monkeypatch):
++    sent = []
++    monkeypatch.setattr("src.api.routes.publish_to_analysis_queue", sent.append)
++    return sent
++
++
++def _payload(event_id: str) -> dict:
++    """An enu-biometric rejection, placed by its stage."""
++    return {
++        "eventId": event_id,
++        "sourceTopic": "ENU.BIO.PROCESS.COMPLETION.V2",
++        "flowMetaData": {"stage": "Biometric", "subStage": "MDD_POLICY_BATCH_1"},
++        "packetMetaData": {"refId": REFID, "srn": "SRN-1", "enrolmentType": "U",
++                           "pktSource": "REGISTRATION_CLIENT"},
++        "packetExecutionSummary": {
++            "packetStatus": "REJECTED",
++            "errorData": [{"type": None, "errorReasonCode": "RESIDENT_MAN_DEDUP_REJECT_TD"}],
++        },
++    }
++
++
++def _record(tool: str, outcome: str, stage: str = prefetch.STAGE_FETCH,
++            result: str = '{"found": true}', description: str = "How to read it.") -> dict:
++    return {"tool": tool, "args": {"refid": REFID}, "outcome": outcome, "result": result,
++            "description": description, "stage": stage, "fetched_at": "2026-12-17T00:00:00Z"}
++
++
++def _outcomes(records) -> list:
++    return [(record["tool"], record["outcome"], record["stage"]) for record in records]
++
++
++class Agent:
++    """Answers at once and keeps its prompts."""
++
++    def __init__(self, reply="the findings"):
++        self.reply = reply
++        self.prompts = []
++
++    def invoke(self, request):
++        self.prompts.append(request["messages"][-1].content)
++        return {"messages": [AIMessage(content=self.reply)]}
++
++
++def _node(monkeypatch, name, agent=None):
++    """One node of a freshly built rejection graph, its agents `agent`."""
++    monkeypatch.setattr(orch, "_agent", None)
++    # Restored after the test too: a catalog left behind from a server that
++    # is gone would be stale for every later test's graph.
++    monkeypatch.setattr(orch, "_agent_catalog", None)
++    monkeypatch.setattr(orch, "get_llm", lambda _tier: MagicMock())
++    monkeypatch.setattr(orch, "build_agent", lambda *a, **k: agent or Agent())
++    monkeypatch.setattr(orch, "get_checkpointer", lambda: None)
++    return orch._build_agent().builder.nodes[name].runnable.func
++
++
++def _increments(counter, act) -> dict:
++    """{labels: increase} for every series of `counter` that `act()` moved."""
++    def samples():
++        return {tuple(sorted(sample.labels.items())): sample.value
++                for family in counter.collect() for sample in family.samples
++                if sample.name.endswith("_total")}
++
++    before = samples()
++    act()
++    after = samples()
++    return {labels: value - before.get(labels, 0)
++            for labels, value in after.items() if value != before.get(labels, 0)}
++
++
++def _edit_pack(pack_copy, pack: str, **changes) -> None:
++    path = pack_copy / pack / sr.SERVICE_FILE
++    document = json.loads(path.read_text(encoding="utf-8"))
++    document.update(changes)
++    path.write_text(json.dumps(document), encoding="utf-8")
++    sr.reset()
++
++
++# ======================================================================
++# The pack's `prefetch` key
++# ======================================================================
++
++def test_a_pack_names_the_tools_it_prefetches_in_order(prefetch_tools):
++    assert sr.prefetch_tools(BIO) == ()
++    prefetch_tools(READS_NOTHING, ANSWERS)
++    assert sr.prefetch_tools(BIO) == (READS_NOTHING, ANSWERS)
++    assert sr.prefetch_tools("no_such_pack") == ()
++    assert sr.load().errors == ()
++
++
++def test_the_default_pack_prefetches_nothing(pack_copy):
++    _edit_pack(pack_copy, sr.DEFAULT_PACK, prefetch=["get_request_tracker_status"])
++    assert any("the default pack fetches nothing" in error for error in sr.load().errors)
++
++
++@pytest.mark.parametrize("value, message", [
++    ("probe", "prefetch must be a list of non-empty strings"),
++    (["probe", " "], "prefetch must be a list of non-empty strings"),
++    (["probe", "probe"], "prefetch lists ['probe'] more than once"),
++])
++def test_prefetch_is_a_list_of_tool_names_each_named_once(pack_copy, value, message):
++    _edit_pack(pack_copy, BIO, prefetch=value)
++    registry = sr.load()
++    assert any(message in error for error in registry.errors), registry.errors
++    assert BIO not in registry.packs
++
++
++def test_a_prefetched_tool_is_not_also_listed_for_a_rejection_agent(pack_copy):
++    """Its agent would be given a tool whose answer it is already shown."""
++    _edit_pack(pack_copy, BIO, prefetch=["bio_get_parking_status"])
++    registry = sr.load()
++    assert any("listed under both prefetch and tools" in error for error in registry.errors)
++    assert BIO not in registry.packs
++
++
++def test_a_prefetched_tool_may_be_listed_for_the_dlt_lane(pack_copy):
++    """The DLT lane prefetches nothing, so its agents may call the tool."""
++    _edit_pack(pack_copy, BIO, prefetch=[ANSWERS],
++               tools={"investigator": ["get_request_tracker_status"],
++                      "dlt_investigator": [ANSWERS]})
++    assert sr.load().errors == ()
++    assert sr.prefetch_tools(BIO) == (ANSWERS,)
++
++
++def test_another_services_tool_is_remarked_on_at_start_up(pack_copy):
++    _edit_pack(pack_copy, BIO, prefetch=["demo_get_packet_details"])
++    errors, warnings = sr.validate()
++    assert errors == []
++    assert (f"{BIO}/service.json: prefetch lists ['demo_get_packet_details'], named for "
++            f"another service's data; on {BIO}'s packets, \"no row\" from them may mean "
++            f"nothing.") in warnings
++
++
++# ======================================================================
++# No rejection agent is given a prefetched tool
++# ======================================================================
++
++def _remote(name):
++    return mcp_client.RemoteTool(
++        server=mcp_config.ServerConfig(name="org_tools", url="https://mcp.example/mcp"),
++        name=name, description=f"{name} description", input_schema={"type": "object"})
++
++
++def test_no_rejection_agent_is_given_a_prefetched_tool_whatever_names_it(prefetch_tools,
++                                                                          monkeypatch):
++    catalog = mcp_client.Catalog(servers=(), tools=(_remote("org_lookup"),))
++    monkeypatch.setenv("AGENT_TOOLS_COMMON", "org_lookup")
++    for role in ("investigator", "reviewer", "dlt_investigator"):
++        monkeypatch.setenv(f"AGENT_TOOLS_{role.upper()}", "org_lookup")
++    assert [tool.name for tool in mcp_client.selection("investigator", BIO, catalog=catalog)] \
++        == ["org_lookup"]
++
++    prefetch_tools("org_lookup")
++
++    for role in ("investigator", "reviewer"):
++        assert mcp_client.selection(role, BIO, catalog=catalog) == [], role
++    # The DLT lane prefetches nothing, so its agents keep it.
++    assert [tool.name for tool in mcp_client.selection("dlt_investigator", BIO,
++                                                       catalog=catalog)] == ["org_lookup"]
++
++
++def test_the_cli_lists_what_each_pack_prefetches(prefetch_tools, monkeypatch):
++    monkeypatch.setattr(mcp_client, "current_catalog",
++                        lambda: mcp_client.Catalog(servers=(), tools=()))
++    prefetch_tools(ANSWERS)
++    listed = mcp_client.describe()["prefetch"]
++    assert listed[BIO] == [ANSWERS]
++    assert listed[sr.DEFAULT_PACK] == []
++
++
++def test_the_prompt_fingerprint_moves_with_a_prefetched_tools_description(prefetch_tools,
++                                                                          probes):
++    before = mcp_client.fingerprint_material(BIO)
++    prefetch_tools(ANSWERS)
++    after = mcp_client.fingerprint_material(BIO)
++    assert before != after
++    assert f"\t{ANSWERS}\tAnswers with the packet it was asked about" in after
++    prefetch_tools(UNSERVED)
++    assert f"prefetch\ttool\t\t{UNSERVED}\t{mcp_client.OUTCOME_UNAVAILABLE}" \
++        in mcp_client.fingerprint_material(BIO)
++
++
++# ======================================================================
++# Calling a tool for the pipeline
++# ======================================================================
++
++def test_a_call_says_how_it_went_and_what_the_tool_is(probes):
++    answered = mcp_client.call(ANSWERS, {"refid": REFID})
++    assert answered.outcome == mcp_client.OUTCOME_OK
++    assert json.loads(answered.text)["refid"] == REFID
++    assert answered.description.startswith("Answers with the packet")
++    assert prefetch.outcome_of(answered) == prefetch.ANSWERED
++
++    read_nothing = mcp_client.call(READS_NOTHING, {"refid": REFID})
++    assert (read_nothing.outcome, read_nothing.text) == (mcp_client.OUTCOME_OK, GAP_LINE)
++    assert prefetch.outcome_of(read_nothing) == prefetch.GAP
++
++    # This repository's tool server answers for a tool that raised with a
++    # line, as samadhaan-db-mcp does for a lookup that read nothing.
++    broke = mcp_client.call(BREAKS, {"refid": REFID})
++    assert prefetch.outcome_of(broke) == prefetch.GAP
++    assert "evidence gap" in broke.text
++
++    unserved = mcp_client.call(UNSERVED, {"refid": REFID})
++    assert (unserved.outcome, unserved.description) == (mcp_client.OUTCOME_UNAVAILABLE, "")
++    assert "evidence gap" in unserved.text
++
++
++#: A port nothing listens on.
++GONE = mcp_config.ServerConfig(name="gone", url="http://127.0.0.1:9/mcp")
++
++
++def test_a_call_to_a_server_that_went_away_failed_and_is_looked_up_again(monkeypatch):
++    monkeypatch.setenv("AGENT_MCP_SERVERS", json.dumps({GONE.name: {"url": GONE.url}}))
++    monkeypatch.setitem(mcp_client._located, "probe_gone", mcp_client.RemoteTool(
++        server=GONE, name="probe_gone", description="d", input_schema={
++            "type": "object", "properties": {"refid": {"type": "string"}}}))
++
++    called = mcp_client.call("probe_gone", {"refid": REFID})
++
++    assert called.outcome == mcp_client.OUTCOME_CALL_FAILED
++    assert prefetch.outcome_of(called) == prefetch.CALL_FAILED
++    assert "evidence gap" in called.text
++    assert "probe_gone" not in mcp_client._located
++
++
++def test_a_tool_whose_server_cannot_be_listed_is_unavailable(monkeypatch):
++    monkeypatch.setenv("AGENT_MCP_SERVERS", json.dumps({GONE.name: {"url": GONE.url}}))
++    monkeypatch.setattr(mcp_client, "_catalog", None)
++
++    called = mcp_client.call("probe_gone", {"refid": REFID})
++
++    assert called.outcome == mcp_client.OUTCOME_UNAVAILABLE
++    assert "evidence gap" in called.text
++
++
++# ----------------------------------------------------------------------
++# A call reads only the servers that could serve its tool
++# ----------------------------------------------------------------------
++
++@pytest.fixture
++def listings(monkeypatch):
++    """The servers listed from here on, by name, in order."""
++    listed = []
++    real = mcp_client._list_tools
++
++    async def recording(server):
++        listed.append(server.name)
++        return await real(server)
++
++    monkeypatch.setattr(mcp_client, "_list_tools", recording)
++    monkeypatch.setattr(mcp_client, "_catalog", None)
++    monkeypatch.setattr(mcp_client, "_located", {})
++    return listed
++
++
++def _with_a_docs_server_first(monkeypatch, tools_url: str) -> None:
++    """The probes' server, after a documentation server that is down."""
++    monkeypatch.setenv("AGENT_MCP_SERVERS", json.dumps({
++        "a_docs": {"url": GONE.url, "kind": "docs"},
++        "agent_tools": {"url": tools_url}}))
++
++
++def test_a_call_never_lists_a_documentation_server(probes, listings, monkeypatch):
++    _with_a_docs_server_first(monkeypatch, probes)
++
++    called = mcp_client.call(ANSWERS, {"refid": REFID})
++
++    assert prefetch.outcome_of(called) == prefetch.ANSWERED
++    assert listings == ["agent_tools"]
++
++
++def test_a_tool_found_once_is_not_looked_up_again(probes, listings):
++    mcp_client.call(ANSWERS, {"refid": REFID})
++    mcp_client.call(ANSWERS, {"refid": REFID})
++
++    assert listings == ["agent_tools"]
++    assert CALLS == [(ANSWERS, REFID), (ANSWERS, REFID)]
++
++
++def test_the_agents_catalog_answers_without_a_listing(probes, listings):
++    mcp_client.current_catalog()
++    listings.clear()
++
++    called = mcp_client.call(ANSWERS, {"refid": REFID})
++
++    assert prefetch.outcome_of(called) == prefetch.ANSWERED
++    assert listings == []
++
++
++def test_a_call_never_reloads_an_incomplete_agents_catalog(probes, listings, monkeypatch):
++    """A reload lists every server, the one that is down included."""
++    _with_a_docs_server_first(monkeypatch, probes)
++    incomplete = mcp_client.Catalog(servers=tuple(mcp_config.servers()), tools=(),
++                                    failures={"a_docs": "ConnectError"}, loaded_at=0.0)
++    monkeypatch.setattr(mcp_client, "_catalog", incomplete)
++
++    called = mcp_client.call(ANSWERS, {"refid": REFID})
++
++    assert prefetch.outcome_of(called) == prefetch.ANSWERED
++    assert listings == ["agent_tools"]
++    assert mcp_client._catalog is incomplete
++
++
++def test_every_call_is_logged_with_the_prefetch_role_and_the_packet(prefetch_tools, probes,
++                                                                   monkeypatch):
++    lines = []
++    monkeypatch.setattr(mcp_client, "logger", MagicMock(
++        info=lambda event, **fields: lines.append((event, fields))))
++    prefetch_tools(ANSWERS)
++
++    prefetch.fetch("evt-logged", _payload("evt-logged"), BIO, prefetch.STAGE_FETCH)
++
++    [(_event, fields)] = [line for line in lines if line[0] == "Agent tool call"]
++    assert (fields["tool"], fields["role"], fields["event_id"], fields["outcome"]) == \
++        (ANSWERS, prefetch.ROLE, "evt-logged", mcp_client.OUTCOME_OK)
++
++
++def test_a_packet_with_no_refid_calls_nothing_and_is_not_called_again(prefetch_tools, probes):
++    prefetch_tools(ANSWERS)
++
++    [record] = prefetch.fetch("evt-norefid", {"packetMetaData": {}}, BIO,
++                              prefetch.STAGE_FETCH)
++
++    assert record["outcome"] == prefetch.NO_REFID
++    assert "evidence gap" in record["result"]
++    assert CALLS == []
++    assert prefetch.pending([record], BIO) == []
++
++
++def test_each_call_is_counted_by_pack_tool_stage_and_outcome(prefetch_tools, probes):
++    prefetch_tools(ANSWERS, READS_NOTHING)
++
++    moved = _increments(metrics.PREFETCH_CALLS, lambda: prefetch.fetch(
++        "evt-counted", _payload("evt-counted"), BIO, prefetch.STAGE_ANALYSIS))
++
++    def labels(tool, outcome):
++        return (("outcome", outcome), ("service", BIO), ("stage", prefetch.STAGE_ANALYSIS),
++                ("tool", tool))
++
++    assert moved == {labels(ANSWERS, prefetch.ANSWERED): 1.0,
++                     labels(READS_NOTHING, prefetch.GAP): 1.0}
++
++
++# ======================================================================
++# The records
++# ======================================================================
++
++def test_pending_names_what_a_later_call_could_change(prefetch_tools):
++    prefetch_tools("probe_a", "probe_b", "probe_c", "probe_d")
++    records = [_record("probe_b", prefetch.ANSWERED), _record("probe_a", prefetch.GAP),
++               _record("probe_d", prefetch.CALL_FAILED)]
++    assert prefetch.pending(records, BIO) == ["probe_a", "probe_c", "probe_d"]
++    assert prefetch.pending([], sr.DEFAULT_PACK) == []
++
++
++def test_merge_keeps_one_record_per_listed_tool_in_the_packs_order(prefetch_tools):
++    prefetch_tools("probe_a", "probe_b")
++    saved = [_record("probe_b", prefetch.ANSWERED), _record("probe_a", prefetch.GAP),
++             _record("probe_dropped_from_the_pack", prefetch.ANSWERED)]
++    fresh = [_record("probe_a", prefetch.ANSWERED, prefetch.STAGE_ANALYSIS)]
++    assert _outcomes(prefetch.merge(saved, fresh, BIO)) == [
++        ("probe_a", prefetch.ANSWERED, prefetch.STAGE_ANALYSIS),
++        ("probe_b", prefetch.ANSWERED, prefetch.STAGE_FETCH)]
++
++
++def test_unreadable_saved_records_are_read_as_none(storage):
++    assert prefetch.load(storage, "evt-none") is None
++    storage.save_artifact("evt-bad", prefetch.ARTIFACT, "not json")
++    assert prefetch.load(storage, "evt-bad") is None
++    storage.save_artifact("evt-odd", prefetch.ARTIFACT, json.dumps([{"tool": ANSWERS}, 3, {}]))
++    assert prefetch.load(storage, "evt-odd") == [{"tool": ANSWERS}]
++
++
++def test_a_failed_save_is_logged_never_raised():
++    broken = MagicMock()
++    broken.save_artifact.side_effect = OSError("disk full")
++    assert prefetch.save(broken, "evt", [_record(ANSWERS, prefetch.ANSWERED)]) is False
++
++
++def test_rendering_puts_each_result_under_its_tools_description():
++    assert prefetch.render([]) == prefetch.render(None) == ""
++    assert prefetch.evidence_text(None, None) == ""
++
++    text = prefetch.render([_record(ANSWERS, prefetch.ANSWERED),
++                            _record(READS_NOTHING, prefetch.GAP, result=GAP_LINE,
++                                    description="")])
++
++    assert text == "\n\n".join([
++        prefetch.HEADER,
++        f'[P1] {ANSWERS} {{"refid": "{REFID}"}}\nAbout this tool: How to read it.\n'
++        '{"found": true}',
++        f'[P2] {READS_NOTHING} {{"refid": "{REFID}"}}\n{GAP_LINE}'])
++
++
++def test_the_prefetched_evidence_is_never_cut_to_the_agents_tool_evidence_budget(monkeypatch):
++    monkeypatch.setenv(mcp_client.ENV_EVIDENCE_MAX_CHARS, "300")
++    packet = [_record(ANSWERS, prefetch.ANSWERED, result="p" * 2000)]
++    own = [{"tool": f"own_{index}", "args": {}, "result": "o" * 200} for index in range(3)]
++
++    text = prefetch.evidence_text(packet, own)
++
++    assert text.startswith(prefetch.render(packet))
++    assert "p" * 2000 in text
++    assert "left out to fit" in text
++
++
++# ======================================================================
++# The fetch stage
++# ======================================================================
++
++def test_the_fetch_stage_saves_what_the_prefetch_tools_returned(storage, published, probes,
++                                                                prefetch_tools):
++    prefetch_tools(ANSWERS)
++
++    response = fetch_logs(MessagePayload(**_payload("fl-saved")))
++
++    assert response["status"] == "queued_for_analysis"
++    assert len(published) == 1
++    [record] = prefetch.load(storage, "fl-saved")
++    assert (record["tool"], record["args"], record["outcome"], record["stage"]) == \
++        (ANSWERS, {"refid": REFID}, prefetch.ANSWERED, prefetch.STAGE_FETCH)
++    assert json.loads(record["result"])["bitmapInd"] == "0101"
++    assert record["description"].startswith("Answers with the packet")
++    assert CALLS == [(ANSWERS, REFID)]
++
++
++def test_a_redelivery_calls_only_what_has_no_final_answer(storage, published, probes,
++                                                         prefetch_tools):
++    prefetch_tools(ANSWERS, READS_NOTHING)
++    payload = MessagePayload(**_payload("fl-again"))
++
++    fetch_logs(payload)
++    fetch_logs(payload)
++
++    assert CALLS == [(ANSWERS, REFID), (READS_NOTHING, REFID), (READS_NOTHING, REFID)]
++    assert len(published) == 2
++
++
++def test_a_tool_that_reads_nothing_never_stops_the_fetch_stage(storage, published, probes,
++                                                               prefetch_tools):
++    prefetch_tools(READS_NOTHING, BREAKS, UNSERVED)
++
++    response = fetch_logs(MessagePayload(**_payload("fl-gaps")))
++
++    assert response["status"] == "queued_for_analysis"
++    assert len(published) == 1
++    status = storage.load("fl-gaps", filename="status.json")
++    assert status["packet_status"]["status"] == LOGS_FETCHED_STATUS
++    records = prefetch.load(storage, "fl-gaps")
++    assert [(record["tool"], record["outcome"]) for record in records] == [
++        (READS_NOTHING, prefetch.GAP), (BREAKS, prefetch.GAP),
++        (UNSERVED, prefetch.UNAVAILABLE)]
++    assert all("evidence gap" in record["result"] for record in records)
++
++
++def test_the_fetch_stage_goes_on_when_prefetching_raises(storage, published, prefetch_tools,
++                                                         monkeypatch):
++    prefetch_tools(ANSWERS)
++    monkeypatch.setattr(prefetch, "fetch", MagicMock(side_effect=RuntimeError("boom")))
++
++    response = fetch_logs(MessagePayload(**_payload("fl-raises")))
++
++    assert response["status"] == "queued_for_analysis"
++    assert len(published) == 1
++    assert not storage.artifact_exists("fl-raises", prefetch.ARTIFACT)
++
++
++def test_a_pack_without_prefetch_tools_fetches_nothing(storage, published, probes):
++    fetch_logs(MessagePayload(**_payload("fl-none")))
++
++    assert CALLS == []
++    assert not storage.artifact_exists("fl-none", prefetch.ARTIFACT)
++
++
++# ======================================================================
++# The analysis stage
++# ======================================================================
++
++def test_the_analysis_stage_uses_what_the_fetch_stage_saved(storage, probes, prefetch_tools,
++                                                            monkeypatch):
++    prefetch_tools(ANSWERS)
++    saved = [_record(ANSWERS, prefetch.ANSWERED)]
++    prefetch.save(storage, "an-saved", saved)
++
++    out = _node(monkeypatch, "fetch_logs")({"payload": _payload("an-saved")})
++
++    assert out["prefetched_evidence"] == saved
++    assert CALLS == []
++
++
++def test_the_analysis_stage_calls_once_more_what_had_no_answer(storage, probes, prefetch_tools,
++                                                               monkeypatch):
++    prefetch_tools(ANSWERS, READS_NOTHING)
++    prefetch.save(storage, "an-again", [_record(ANSWERS, prefetch.ANSWERED),
++                                        _record(READS_NOTHING, prefetch.CALL_FAILED)])
++
++    out = _node(monkeypatch, "fetch_logs")({"payload": _payload("an-again")})
++
++    assert CALLS == [(READS_NOTHING, REFID)]
++    assert _outcomes(out["prefetched_evidence"]) == [
++        (ANSWERS, prefetch.ANSWERED, prefetch.STAGE_FETCH),
++        (READS_NOTHING, prefetch.GAP, prefetch.STAGE_ANALYSIS)]
++    assert prefetch.load(storage, "an-again") == out["prefetched_evidence"]
++
++
++def test_a_graph_run_with_no_fetch_stage_before_it_fetches_everything(storage, probes,
++                                                                      prefetch_tools,
++                                                                      monkeypatch):
++    prefetch_tools(ANSWERS)
++
++    out = _node(monkeypatch, "fetch_logs")({"payload": _payload("an-direct")})
++
++    assert CALLS == [(ANSWERS, REFID)]
++    assert _outcomes(out["prefetched_evidence"]) == [
++        (ANSWERS, prefetch.ANSWERED, prefetch.STAGE_ANALYSIS)]
++    assert prefetch.load(storage, "an-direct") == out["prefetched_evidence"]
++
++
++def test_a_pack_without_prefetch_tools_adds_nothing_to_the_state(storage, probes, monkeypatch):
++    out = _node(monkeypatch, "fetch_logs")({"payload": _payload("an-none")})
++
++    assert "prefetched_evidence" not in out
++    assert CALLS == []
++    assert not storage.artifact_exists("an-none", prefetch.ARTIFACT)
++
++
++# ======================================================================
++# What the agents are shown
++# ======================================================================
++
++STATE = {
++    "payload": {"eventId": "evt-shown",
++                "packetMetaData": {"enrolmentType": "U", "refId": REFID},
++                "packetExecutionSummary": {"errorReasonCode": "BIO_PARKING_QUEUE_STORE_DATA_NOT_FOUND"},
++                "flowMetaData": {"stage": "BIO"}},
++    "logs": "Log fetching disabled.",
++    "db_rule": "Rule text.",
++}
++PREFETCHED = [_record(ANSWERS, prefetch.ANSWERED)]
++OWN = [{"tool": "evidence_probe", "args": {"refid": REFID}, "result": "the agent's own lookup"}]
++
++
++@pytest.mark.parametrize("docs", ["true", "false"])
++def test_the_investigators_first_pass_is_shown_the_prefetched_evidence(monkeypatch, docs):
++    monkeypatch.setenv("REJECTION_REASON_CODE_DOCS_ENABLED", docs)
++    monkeypatch.setattr(orch, "get_casebook_storage", lambda: MagicMock())
++    agent = Agent()
++
++    _node(monkeypatch, "investigate", agent)(dict(STATE, prefetched_evidence=PREFETCHED))
++
++    prompt = agent.prompts[-1]
++    assert rejection_context.TOOL_EVIDENCE in prompt
++    assert prefetch.render(PREFETCHED) in prompt
++
++
++@pytest.mark.parametrize("docs", ["true", "false"])
++def test_a_retry_and_the_reviewer_are_shown_it_before_the_agents_own_results(monkeypatch,
++                                                                            docs):
++    monkeypatch.setenv("REJECTION_REASON_CODE_DOCS_ENABLED", docs)
++    monkeypatch.setattr(orch, "get_casebook_storage", lambda: MagicMock())
++    investigator, reviewer = Agent(), Agent(reply="APPROVED")
++
++    _node(monkeypatch, "investigate", investigator)(dict(
++        STATE, investigation="previous analysis", reviewer_feedback="REJECTED\nfix it",
++        prefetched_evidence=PREFETCHED, tool_evidence=OWN))
++    _node(monkeypatch, "review", reviewer)(dict(
++        STATE, investigation="the findings", prefetched_evidence=PREFETCHED, tool_evidence=OWN))
++
++    for prompt in (investigator.prompts[-1], reviewer.prompts[-1]):
++        assert prefetch.render(PREFETCHED) in prompt
++        assert prompt.index(prefetch.HEADER) < prompt.index("the agent's own lookup")
++
++
++def test_the_investigators_tool_calls_leave_the_prefetched_evidence_alone(monkeypatch):
++    monkeypatch.setattr(orch, "get_casebook_storage", lambda: MagicMock())
++
++    out = _node(monkeypatch, "investigate")(dict(STATE, prefetched_evidence=PREFETCHED))
++
++    assert "prefetched_evidence" not in out
++    assert out["tool_evidence"] == []
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index 67adeb5..12db9a2 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -42,6 +42,11 @@ OWN_TOOLS = frozenset({"demo_get_uid_status", "demo_get_update_history",
+                        "demo_get_mbu_status", "demo_get_name_history",
+                        "demo_get_enrolment_dob"})
+ 
++#: The tools the pipeline calls itself for every packet of the service, before
++#: its agents run (src/core/prefetch.py): the packet as it was submitted.
++#: samadhaan-db-mcp serves it too.
++PREFETCHED = ("demo_get_packet_details",)
++
+ 
+ @pytest.fixture(autouse=True)
+ def _fresh_caches():
+@@ -80,11 +85,17 @@ def test_the_pack_is_registered_and_the_registry_still_validates():
+ 
+     assert DEMO in registry.services()
+     assert BIO in registry.services()
++    # Among them: the Investigator's pack text (policy.md and investigator.md)
++    # is within SERVICE_PACK_MAX_CHARS, which only 245 characters were left
++    # of when the prefetch note was added.
+     assert errors == []
+-    # The one remark: the start-up check knows only this repository's tools.
++    # The remarks: the start-up check knows only this repository's tools.
+     assert [warning for warning in warnings if DEMO in warning] == [
+         f"{DEMO}/service.json: tools lists {sorted(OWN_TOOLS)}, which this repository "
+-        f"does not have; its agents get them only if another MCP server serves them."]
++        f"does not have; its agents get them only if another MCP server serves them.",
++        f"{DEMO}/service.json: prefetch lists {sorted(PREFETCHED)}, which this "
++        f"repository does not have; they are fetched only if another MCP server "
++        f"serves them."]
+ 
+ 
+ def test_the_pack_describes_the_service():
+@@ -112,6 +123,20 @@ def test_the_investigator_is_given_the_tool_for_every_service_and_its_own():
+     assert {sr.load().tool_owner(tool) for tool in OWN_TOOLS} == {DEMO}
+ 
+ 
++def test_the_packet_as_submitted_is_fetched_for_every_packet_and_given_to_no_agent():
++    """N, U and Z all need it, and only the packet has it: the RISA tools
++    read the master record, which a new enrolment does not have and a
++    rejected update never reached."""
++    assert sr.prefetch_tools(DEMO) == PREFETCHED
++    assert {sr.load().tool_owner(tool) for tool in PREFETCHED} == {DEMO}
++    for role in sr.roles_for(DEMO):
++        assert not set(PREFETCHED) & sr.role_tools(DEMO, role), role
++    # The Investigator is told where it is, and not to decode its bitmap.
++    note = sr.pack(DEMO).texts["investigator.md"]
++    assert 'demo_get_packet_details under "Evidence retrieved with tools"' in note
++    assert "Do not decode its bitmapInd" in note
++
++
+ # ======================================================================
+ # The documentation and the map
+ # ======================================================================
+diff --git a/tests/test_service_tools.py b/tests/test_service_tools.py
+index d7881bf..90d1f29 100644
+--- a/tests/test_service_tools.py
++++ b/tests/test_service_tools.py
+@@ -313,6 +313,11 @@ SERVED_ELSEWHERE = {
+                         "demo_get_update_history"],
+ }
+ 
++#: The same, for the tools the shipped packs list under `prefetch`.
++PREFETCHED_ELSEWHERE = {
++    "enu-demographic": ["demo_get_packet_details"],
++}
++
+ 
+ def test_the_shipped_packs_list_every_shipped_tool_and_no_unexpected_other():
+     errors, warnings = sr.validate()
+@@ -322,6 +327,10 @@ def test_the_shipped_packs_list_every_shipped_tool_and_no_unexpected_other():
+         f"{name}/service.json: tools lists {tools}, which this repository does not "
+         f"have; its agents get them only if another MCP server serves them."
+         for name, tools in sorted(SERVED_ELSEWHERE.items())]
++    assert [warning for warning in warnings if "prefetch lists" in warning] == [
++        f"{name}/service.json: prefetch lists {tools}, which this repository does not "
++        f"have; they are fetched only if another MCP server serves them."
++        for name, tools in sorted(PREFETCHED_ELSEWHERE.items())]
+ 
+ 
+ def test_only_the_investigator_is_given_the_shipped_tools():
+diff --git a/tools/grafana/build_dashboard.py b/tools/grafana/build_dashboard.py
+index 4cb030c..fa192ed 100644
+--- a/tools/grafana/build_dashboard.py
++++ b/tools/grafana/build_dashboard.py
+@@ -415,6 +415,13 @@ ts("Packet log fetch problems / min by service and outcome",
+      "{{service}} {{outcome}}")], stack=True,
+    desc="failed: no source could be read. breaker_open, error: the pipeline did not finish. "
+         "service is the one whose logs were searched; unscoped is the environment's app lists.")
++ts("Prefetch calls / min by tool, stage and outcome",
++   [(r("prefetch_calls_total", PS, "tool, stage, outcome", " * 60"), "{{tool}} {{stage}} {{outcome}}")],
++   stack=True,
++   desc="The tools a pack names under prefetch, called by the pipeline itself for every packet, before "
++        "its agents run. answered: the tool returned its result. gap: it read nothing. unavailable: "
++        "no configured server lists it. The analysis stage calls again what the fetch stage got no "
++        "answer from.")
+ ts("Kubernetes pod log reads / min by outcome",
+    [(r("log_pods_total", INST, "outcome", " * 60"), "{{outcome}}")], stack=True,
+    desc="failed: the pod's log could not be read. skipped: another replica held the packet (K8S_FETCH_ALL_PODS=false).")
+diff --git a/tools/grafana/packet-crm-dashboard.json b/tools/grafana/packet-crm-dashboard.json
+index 4ffe27d..d88d59c 100644
+--- a/tools/grafana/packet-crm-dashboard.json
++++ b/tools/grafana/packet-crm-dashboard.json
+@@ -4034,19 +4034,79 @@
+     },
+     {
+       "type": "timeseries",
+-      "title": "Kubernetes pod log reads / min by outcome",
++      "title": "Prefetch calls / min by tool, stage and outcome",
+       "id": 67,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+       },
+-      "description": "failed: the pod's log could not be read. skipped: another replica held the packet (K8S_FETCH_ALL_PODS=false).",
++      "description": "The tools a pack names under prefetch, called by the pipeline itself for every packet, before its agents run. answered: the tool returned its result. gap: it read nothing. unavailable: no configured server lists it. The analysis stage calls again what the fetch stage got no answer from.",
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+         "x": 0,
+         "y": 166
+       },
++      "targets": [
++        {
++          "datasource": {
++            "type": "prometheus",
++            "uid": "${datasource}"
++          },
++          "expr": "sum by (tool, stage, outcome) (rate(agentic_resident_crm_prefetch_calls_total{namespace=~\"$namespace\", instance=~\"$instance\", service=~\"$service\"}[$__rate_interval])) * 60",
++          "legendFormat": "{{tool}} {{stage}} {{outcome}}",
++          "refId": "A"
++        }
++      ],
++      "fieldConfig": {
++        "defaults": {
++          "unit": "short",
++          "custom": {
++            "drawStyle": "line",
++            "lineWidth": 1,
++            "fillOpacity": 15,
++            "showPoints": "never",
++            "spanNulls": false,
++            "stacking": {
++              "mode": "normal",
++              "group": "A"
++            }
++          }
++        },
++        "overrides": []
++      },
++      "options": {
++        "legend": {
++          "displayMode": "table",
++          "placement": "right",
++          "calcs": [
++            "mean",
++            "max",
++            "lastNotNull"
++          ],
++          "showLegend": true
++        },
++        "tooltip": {
++          "mode": "multi",
++          "sort": "desc"
++        }
++      }
++    },
++    {
++      "type": "timeseries",
++      "title": "Kubernetes pod log reads / min by outcome",
++      "id": 68,
++      "datasource": {
++        "type": "prometheus",
++        "uid": "${datasource}"
++      },
++      "description": "failed: the pod's log could not be read. skipped: another replica held the packet (K8S_FETCH_ALL_PODS=false).",
++      "gridPos": {
++        "h": 8,
++        "w": 12,
++        "x": 12,
++        "y": 166
++      },
+       "targets": [
+         {
+           "datasource": {
+@@ -4095,7 +4155,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetches / min by source and outcome",
+-      "id": 68,
++      "id": 69,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4104,8 +4164,8 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 12,
+-        "y": 166
++        "x": 0,
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4155,7 +4215,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch failure share by source",
+-      "id": 69,
++      "id": 70,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4164,7 +4224,7 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 0,
++        "x": 12,
+         "y": 174
+       },
+       "targets": [
+@@ -4216,7 +4276,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch latency p95 by source",
+-      "id": 70,
++      "id": 71,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4225,8 +4285,8 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 12,
+-        "y": 174
++        "x": 0,
++        "y": 182
+       },
+       "targets": [
+         {
+@@ -4276,7 +4336,7 @@
+     {
+       "type": "timeseries",
+       "title": "Records per fetch (p50 / p95) by source",
+-      "id": 71,
++      "id": 72,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4285,7 +4345,7 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 0,
++        "x": 12,
+         "y": 182
+       },
+       "targets": [
+@@ -4345,7 +4405,7 @@
+     {
+       "type": "timeseries",
+       "title": "Evidence gaps / hour by type",
+-      "id": 72,
++      "id": 73,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4354,8 +4414,8 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 12,
+-        "y": 182
++        "x": 0,
++        "y": 190
+       },
+       "targets": [
+         {
+@@ -4405,7 +4465,7 @@
+     {
+       "type": "timeseries",
+       "title": "PII redactions / min by pattern",
+-      "id": 73,
++      "id": 74,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4414,7 +4474,7 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 0,
++        "x": 12,
+         "y": 190
+       },
+       "targets": [
+@@ -4465,7 +4525,7 @@
+     {
+       "type": "row",
+       "title": "External dependencies: S3",
+-      "id": 74,
++      "id": 75,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -4478,7 +4538,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 requests / min by operation and outcome",
+-      "id": 75,
++      "id": 76,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4538,7 +4598,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 error share by operation",
+-      "id": 76,
++      "id": 77,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4599,7 +4659,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 upload / download latency (p50 / p95 / p99)",
+-      "id": 77,
++      "id": 78,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4677,7 +4737,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 latency p95 by operation and outcome",
+-      "id": 78,
++      "id": 79,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4737,7 +4797,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 errors / min by operation and error",
+-      "id": 79,
++      "id": 80,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4797,7 +4857,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 throughput by operation",
+-      "id": 80,
++      "id": 81,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4857,7 +4917,7 @@
+     {
+       "type": "row",
+       "title": "External dependencies: Kafka",
+-      "id": 81,
++      "id": 82,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -4870,7 +4930,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka requests / min by operation and outcome",
+-      "id": 82,
++      "id": 83,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4930,7 +4990,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka latency p95 by operation",
+-      "id": 83,
++      "id": 84,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4990,7 +5050,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka errors / min by operation and error",
+-      "id": 84,
++      "id": 85,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5050,7 +5110,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka bytes published by operation",
+-      "id": 85,
++      "id": 86,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5110,7 +5170,7 @@
+     {
+       "type": "row",
+       "title": "External dependencies: MySQL (checkpoints)",
+-      "id": 86,
++      "id": 87,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -5123,7 +5183,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL requests / min by operation and outcome",
+-      "id": 87,
++      "id": 88,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5183,7 +5243,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL error share by operation",
+-      "id": 88,
++      "id": 89,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5244,7 +5304,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL checkpoint read / write latency (p50 / p95 / p99)",
+-      "id": 89,
++      "id": 90,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5322,7 +5382,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL latency p95 by operation and outcome",
+-      "id": 90,
++      "id": 91,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5382,7 +5442,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL errors / min by operation and error",
+-      "id": 91,
++      "id": 92,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5442,7 +5502,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL connections opened / hour by outcome",
+-      "id": 92,
++      "id": 93,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5502,7 +5562,7 @@
+     {
+       "type": "row",
+       "title": "Circuit breakers",
+-      "id": 93,
++      "id": 94,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -5515,7 +5575,7 @@
+     {
+       "type": "state-timeline",
+       "title": "Breaker state",
+-      "id": 94,
++      "id": 95,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5606,7 +5666,7 @@
+     {
+       "type": "row",
+       "title": "DLT lane",
+-      "id": 95,
++      "id": 96,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+@@ -5618,7 +5678,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT cases / min by failure class",
+-          "id": 96,
++          "id": 97,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5678,7 +5738,7 @@
+         {
+           "type": "piechart",
+           "title": "Reuse decisions (range)",
+-          "id": 97,
++          "id": 98,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5738,7 +5798,7 @@
+         {
+           "type": "piechart",
+           "title": "Code-check verdicts (range)",
+-          "id": 98,
++          "id": 99,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5798,7 +5858,7 @@
+         {
+           "type": "timeseries",
+           "title": "Corroboration verdicts / min",
+-          "id": 99,
++          "id": 100,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5858,7 +5918,7 @@
+         {
+           "type": "timeseries",
+           "title": "Single-flight outcomes / min",
+-          "id": 100,
++          "id": 101,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5918,7 +5978,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT claims / min",
+-          "id": 101,
++          "id": 102,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5978,7 +6038,7 @@
+         {
+           "type": "timeseries",
+           "title": "Group writes / min by operation and outcome",
+-          "id": 102,
++          "id": 103,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6038,7 +6098,7 @@
+         {
+           "type": "timeseries",
+           "title": "Service resolutions / min by source",
+-          "id": 103,
++          "id": 104,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6098,7 +6158,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT skipped / min (gate=enforce)",
+-          "id": 104,
++          "id": 105,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6158,7 +6218,7 @@
+         {
+           "type": "timeseries",
+           "title": "Auto-replay outcomes / min",
+-          "id": 105,
++          "id": 106,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6218,7 +6278,7 @@
+         {
+           "type": "timeseries",
+           "title": "Deployed-version reads / min",
+-          "id": 106,
++          "id": 107,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6278,7 +6338,7 @@
+         {
+           "type": "timeseries",
+           "title": "Log window age at fetch (p50 / p95)",
+-          "id": 107,
++          "id": 108,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6347,7 +6407,7 @@
+         {
+           "type": "timeseries",
+           "title": "Registry misses and per-code violations / hour",
+-          "id": 108,
++          "id": 109,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6418,7 +6478,7 @@
+     {
+       "type": "row",
+       "title": "DLQ redrive",
+-      "id": 109,
++      "id": 110,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+@@ -6430,7 +6490,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by decision",
+-          "id": 110,
++          "id": 111,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6490,7 +6550,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by class",
+-          "id": 111,
++          "id": 112,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6550,7 +6610,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrive outcomes / hour",
+-          "id": 112,
++          "id": 113,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6610,7 +6670,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrives in flight",
+-          "id": 113,
++          "id": 114,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6670,7 +6730,7 @@
+         {
+           "type": "timeseries",
+           "title": "Gates holding new redrives",
+-          "id": 114,
++          "id": 115,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
