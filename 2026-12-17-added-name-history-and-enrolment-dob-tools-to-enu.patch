@@ -1,0 +1,175 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 7e3bdca..04b086f 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -3561,6 +3561,35 @@ first means group state is not accumulating.
+ This section records where the running code diverges from the design intent above.
+ It is maintained deliberately so the document stays a truthful source of truth.
+ 
++**Update 2026-12-17:** enu-demographic's Investigator is also given
++`demo_get_name_history` and `demo_get_enrolment_dob` (samadhaan-db-mcp
++090875e). The first returns the resident's earlier names as the UID history
++master holds them for the completed name updates: the names the Name Match
++LLM compares a new name with, or some of them. The second returns the DOB
++the resident enrolled with and the enrolment's date, beside the master DOB
++now: the DOB the age-group checks read for an update-client (UC) packet.
++What to know:
++
++1. **The same switches serve all five `demo_` tools:** samadhaan-db-mcp in
++   `AGENT_MCP_SERVERS` with its `risa` service and the process DB on
++   (`AGENT_SVC_RISA_ENABLED`, `PROCESS_DB_ENABLED`). They read each refId's
++   UID from request_tracker, not from index_master as the entry below says.
++   No new setting.
++2. **Start-up's expected warning now names five tools.**
++3. **The pack's investigator and reviewer texts changed.** The Investigator
++   is told which codes each tool is for and how to read it. The Reviewer
++   rejects a name change classed from the returned names rather than from
++   the code and the logs, equal DOBs read as proof that the DOB never
++   changed, and an enrolled DOB used for a packet that is not UC. Under
++   `PROMPT_SOURCE=langfuse`, upload them again
++   (`python -m src.tools.upload_prompts --apply`). enu-demographic's prompt
++   fingerprint moves.
++4. **More personal data, unredacted.** Earlier names and DOBs come back as
++   stored, as everything the `demo_` tools return has since 2026-12-15, so
++   the same redaction and encryption decisions cover them. Each
++   enu-demographic Investigator call carries about 1,100 more tokens of tool
++   descriptions.
++
+ **Update 2026-12-15:** enu-demographic's Investigator is given the service's
+ own tools, `demo_get_uid_status`, `demo_get_update_history` and
+ `demo_get_mbu_status`. They ask resident-info-search-api about the resident:
+diff --git a/DB_TOOLS_SPLIT_PLAN.md b/DB_TOOLS_SPLIT_PLAN.md
+index ae75a0c..1cfa3bf 100644
+--- a/DB_TOOLS_SPLIT_PLAN.md
++++ b/DB_TOOLS_SPLIT_PLAN.md
+@@ -1,6 +1,7 @@
+ # DB Read Tools Split -- Implementation Plan
+ 
+-- **Date:** 2026-12-03; decisions and status updated 2026-12-04 and 2026-12-15
++- **Date:** 2026-12-03; decisions and status updated 2026-12-04, 2026-12-15
++  and 2026-12-17
+ - **Status:**
+   - Phase 0 is done: the listing is exported, and 432ed04 is tagged
+     `db-tools-split`.
+@@ -11,6 +12,9 @@
+     repository does not have (D6). The enu-demographic pack lists them for
+     its Investigator since 2026-12-15, so start-up warns that this
+     repository does not have them until Phase 3 drops that check.
++  - Two more, `demo_get_name_history` and `demo_get_enrolment_dob`, came in
++    090875e (2026-12-17; 380 tests pass there). The pack lists them too
++    since 2026-12-17, so that warning names all five.
+   - This repository's code is unchanged.
+ - **Scope:** Move the agents' database read tools and their MCP server out of
+   this repository into a new project, and make this repository a pure MCP
+diff --git a/src/service_packs/enu-demographic/investigator.md b/src/service_packs/enu-demographic/investigator.md
+index 4d95ef3..4a5f46b 100644
+--- a/src/service_packs/enu-demographic/investigator.md
++++ b/src/service_packs/enu-demographic/investigator.md
+@@ -14,12 +14,14 @@
+ - The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. It does not give the update bitmap, the DGN flag, the field values, the master record or the documents. Do not state any of those as facts about this packet unless the logs or a tool result show them.
+ - The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
+-- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
++- demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code and the logs show: report it from them, and do not class the change yourself by comparing the names.
++- demo_get_enrolment_dob, for a DOB age-group code (RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT): the check compares the resident's age group on the original enrolment date (new_enrollment_date) by the DOB on record with the age group by the packet's new DOB. For an update-client (UC) packet the DOB on record is the one the resident enrolled with (dob_in_new_enrollment); for any other packet it is the master DOB (dob). Where the two DOBs are equal, the tool cannot tell a DOB unchanged since enrolment from a missing history row, for which the master DOB is sent instead: say so rather than state that the DOB never changed.
+ 
+ ### Packet-specific facts to look for
+ For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
+ 
+-The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group, NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
++The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group now and on the enrolment date (demo_get_enrolment_dob), NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
+ 
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+diff --git a/src/service_packs/enu-demographic/reviewer.md b/src/service_packs/enu-demographic/reviewer.md
+index 32f1136..fa1d904 100644
+--- a/src/service_packs/enu-demographic/reviewer.md
++++ b/src/service_packs/enu-demographic/reviewer.md
+@@ -9,4 +9,6 @@ Also reject an investigation that:
+ - tells a first-time from a subsequent DOB update by the name of RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE or RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE rather than by the resident's completed DOB updates;
+ - reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id;
+ - reads a demo_ tool's result as being about the head of family: those tools look up the resident the packet belongs to;
+-- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now.
++- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now;
++- classes a name change MINOR or MAJOR by comparing the names demo_get_name_history returned, rather than from the code and the logs, or takes those names for every name the Name Match LLM compared: they may be only some of them;
++- reads equal DOBs from demo_get_enrolment_dob as proof that the DOB never changed (the master DOB is sent in place of a missing history row), or works out an age group on the enrolment date for a packet other than an update-client (UC) one from the DOB enrolled with, where the check reads the master DOB.
+diff --git a/src/service_packs/enu-demographic/service.json b/src/service_packs/enu-demographic/service.json
+index 0e12c3e..01ba07d 100644
+--- a/src/service_packs/enu-demographic/service.json
++++ b/src/service_packs/enu-demographic/service.json
+@@ -35,7 +35,9 @@
+       "get_request_tracker_status",
+       "demo_get_uid_status",
+       "demo_get_update_history",
+-      "demo_get_mbu_status"
++      "demo_get_mbu_status",
++      "demo_get_name_history",
++      "demo_get_enrolment_dob"
+     ]
+   },
+   "dlt": {
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/investigator.md b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+index 114d3b8..f95c437 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/investigator.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+@@ -184,12 +184,14 @@ Pass your detailed technical findings and DB rule analysis to the ReviewerAgent.
+ - The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. It does not give the update bitmap, the DGN flag, the field values, the master record or the documents. Do not state any of those as facts about this packet unless the logs or a tool result show them.
+ - The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
+-- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows the DGN flag or whether an exemption was applied.
++- demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code and the logs show: report it from them, and do not class the change yourself by comparing the names.
++- demo_get_enrolment_dob, for a DOB age-group code (RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT): the check compares the resident's age group on the original enrolment date (new_enrollment_date) by the DOB on record with the age group by the packet's new DOB. For an update-client (UC) packet the DOB on record is the one the resident enrolled with (dob_in_new_enrollment); for any other packet it is the master DOB (dob). Where the two DOBs are equal, the tool cannot tell a DOB unchanged since enrolment from a missing history row, for which the master DOB is sent instead: say so rather than state that the DOB never changed.
+ 
+ ### Packet-specific facts to look for
+ For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
+ 
+-The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group, NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
++The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group now and on the enrolment date (demo_get_enrolment_dob), NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
+ 
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+index ae01455..a57a833 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+@@ -146,7 +146,9 @@ Also reject an investigation that:
+ - tells a first-time from a subsequent DOB update by the name of RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE or RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE rather than by the resident's completed DOB updates;
+ - reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id;
+ - reads a demo_ tool's result as being about the head of family: those tools look up the resident the packet belongs to;
+-- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now.
++- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now;
++- classes a name change MINOR or MAJOR by comparing the names demo_get_name_history returned, rather than from the code and the logs, or takes those names for every name the Name Match LLM compared: they may be only some of them;
++- reads equal DOBs from demo_get_enrolment_dob as proof that the DOB never changed (the master DOB is sent in place of a missing history row), or works out an age group on the enrolment date for a packet other than an update-client (UC) one from the DOB enrolled with, where the check reads the master DOB.
+ 
+ ### SERVICE POLICY -- ENU Demographic (DEMOGRAPHIC stage, DEMOVAL) [enu-demographic]
+ # Agent Policy Context & Success Criteria
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index f5b5951..67adeb5 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -39,7 +39,8 @@ TECHNICAL_CODES = ("REDIS_CACHE_MISS_EXCEPTION", "REDIS_CACHE_RESPONSE_EXCEPTION
+ #: resident. samadhaan-db-mcp serves them and this repository does not have
+ #: them: since the split, tools are added there only (DB_TOOLS_SPLIT_PLAN.md D6).
+ OWN_TOOLS = frozenset({"demo_get_uid_status", "demo_get_update_history",
+-                       "demo_get_mbu_status"})
++                       "demo_get_mbu_status", "demo_get_name_history",
++                       "demo_get_enrolment_dob"})
+ 
+ 
+ @pytest.fixture(autouse=True)
+diff --git a/tests/test_service_tools.py b/tests/test_service_tools.py
+index 7916f91..d7881bf 100644
+--- a/tests/test_service_tools.py
++++ b/tests/test_service_tools.py
+@@ -308,7 +308,8 @@ def test_the_default_pack_listing_one_services_tool_fails_start_up(estate):
+ #: there only (DB_TOOLS_SPLIT_PLAN.md D6), and the start-up check knows only
+ #: this repository's tools, so it remarks on these until Phase 3 drops it.
+ SERVED_ELSEWHERE = {
+-    "enu-demographic": ["demo_get_mbu_status", "demo_get_uid_status",
++    "enu-demographic": ["demo_get_enrolment_dob", "demo_get_mbu_status",
++                        "demo_get_name_history", "demo_get_uid_status",
+                         "demo_get_update_history"],
+ }
+ 
