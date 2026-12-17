@@ -1,0 +1,861 @@
+request : GET http://10.10.79.61:32223/readPacket/v4.1?refId=5665407e-da41-4fe8-b6ab-14e3c8bb2699
+		 Headers : X-Request-Id : 80dd6734-1abf-456a-a343-3bf247223b51
+
+
+Response : String : {
+    "packet": {
+        "valid": false,
+        "biometric": null,
+        "exceptionBiometric": null,
+        "residentProfile": {
+            "state": null,
+            "version": "4.1",
+            "valid": true,
+            "country": null,
+            "stateName": null,
+            "lostUidDetails": null,
+            "verification": {
+                "valid": true,
+                "headOfFamily": null,
+                "document": {
+                    "valid": true,
+                    "other": {
+                        "valid": true,
+                        "documentId": "DOC2369",
+                        "documentType": "Self Declaration Annexure I (Applicable for cases where the DoB is verified in Aadhaar FOR ADULTS)"
+                    },
+                    "por": null,
+                    "pof": null,
+                    "poa": null,
+                    "poi": {
+                        "valid": true,
+                        "documentId": "DOC2362",
+                        "documentType": "Certificate issued by Head of Shelter Home and District Social Welfare Officer ( only for disability related matters)"
+                    },
+                    "pob": null,
+                    "pod": null
+                },
+                "introducer": null,
+                "choiceValue": {
+                    "valid": true,
+                    "other": {
+                        "valid": true,
+                        "documentId": "DOC2369",
+                        "documentType": "Self Declaration Annexure I (Applicable for cases where the DoB is verified in Aadhaar FOR ADULTS)"
+                    },
+                    "por": null,
+                    "pof": null,
+                    "poa": null,
+                    "poi": {
+                        "valid": true,
+                        "documentId": "DOC2362",
+                        "documentType": "Certificate issued by Head of Shelter Home and District Social Welfare Officer ( only for disability related matters)"
+                    },
+                    "pob": null,
+                    "pod": null
+                }
+            },
+            "eid": null,
+            "dob": null,
+            "mode": {
+                "type": 1
+            },
+            "gender": null,
+            "relation": null,
+            "linkedEnrolment": {
+                "valid": true,
+                "linkId": "999986809329",
+                "linkIdType": {
+                    "type": 0
+                }
+            },
+            "localCountry": null,
+            "extendedAttributes": {
+                "valid": true,
+                "attribute": [
+                    {
+                        "value": "2026-08-20T12:28:00.000+00:00",
+                        "key": "pageLastUpdated",
+                        "valid": true
+                    },
+                    {
+                        "value": "true",
+                        "key": "isResumable",
+                        "valid": true
+                    },
+                    {
+                        "value": "true",
+                        "key": "isCancel",
+                        "valid": true
+                    },
+                    {
+                        "value": "",
+                        "key": "grievanceId",
+                        "valid": true
+                    },
+                    {
+                        "value": "false",
+                        "key": "isException",
+                        "valid": true
+                    },
+                    {
+                        "value": "",
+                        "key": "exceptionBitmap",
+                        "valid": true
+                    },
+                    {
+                        "value": "false",
+                        "key": "isProbe",
+                        "valid": true
+                    }
+                ],
+                "attributeCount": 7
+            },
+            "sid": "S137988446968020260820175441",
+            "biometricCapture": {
+                "valid": true,
+                "biometricCaptureTrail": [
+                    {
+                        "valid": true,
+                        "biometricCaptureCount": 1,
+                        "biometricCapture": [
+                            {
+                                "valid": true,
+                                "startDate": "2026-08-20T17:57:21",
+                                "endDate": "2026-08-20T17:57:25",
+                                "deviceInfo": {
+                                    "parameterCount": 12,
+                                    "valid": true,
+                                    "parameter": [
+                                        {
+                                            "name": "auto-capture-supported",
+                                            "value": "false",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "disable-auto-capture-supported",
+                                            "value": "false",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "device-model",
+                                            "value": "UIDAI Simulator",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "device-make",
+                                            "value": "UIDAI Simulator",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "graphical-feedback-supported",
+                                            "value": "false",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "firmware-revision",
+                                            "value": "1.0.0.1",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "detection-supported",
+                                            "value": "false",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "user-feedback-supported",
+                                            "value": "false",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "serial-num",
+                                            "value": "TI100001",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "video-supported",
+                                            "value": "false",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "modality",
+                                            "value": "Face",
+                                            "valid": true
+                                        },
+                                        {
+                                            "name": "device-uri",
+                                            "value": "127.0.0.1:6662",
+                                            "valid": true
+                                        }
+                                    ]
+                                },
+                                "bestAttempt": true,
+                                "cbeffIndex": "20000",
+                                "quality": 87,
+                                "bodyPartList": {
+                                    "valid": true,
+                                    "bodyPartCount": 1,
+                                    "bodyPart": [
+                                        {
+                                            "type": 2,
+                                            "valid": true,
+                                            "subType": 0
+                                        }
+                                    ]
+                                },
+                                "forced": false,
+                                "missingPartList": null,
+                                "deleted": false
+                            }
+                        ],
+                        "group": "face"
+                    }
+                ],
+                "biometricCaptureTrailCount": 1
+            },
+            "vtc": null,
+            "district": null,
+            "subDistrict": null,
+            "pincode": null,
+            "serviceRequestNumber": "S137/98844/69680",
+            "informationSharingConsent": true,
+            "biometricMatch": null,
+            "enrolmentDate": "2026-08-20T17:54:41",
+            "parents": null,
+            "email": null,
+            "langCode": null,
+            "vtcName": null,
+            "enrolmentNumber": null,
+            "resForeignerVerification": null,
+            "addressChanged": false,
+            "aid": null,
+            "applicationNumber": null,
+            "biometricsChanged": false,
+            "bitmapInd": "01000010000001000000100000000111",
+            "building": null,
+            "buildingLabel": null,
+            "careof": null,
+            "childUpdate": false,
+            "countryName": null,
+            "deceasedEnrolment": false,
+            "defaultPoName": null,
+            "districtName": null,
+            "dobChanged": false,
+            "emailVerified": false,
+            "exceptionBitmapInd": null,
+            "forceQaFlag": false,
+            "genderChanged": false,
+            "isNRI": false,
+            "isResForeigner": false,
+            "isdCode": null,
+            "landmark": null,
+            "landmarkLabel": null,
+            "languageChanged": false,
+            "line1": null,
+            "line2": null,
+            "line3": null,
+            "localAddressChanged": false,
+            "localAddressEdited": false,
+            "localBuilding": null,
+            "localBuildingLabel": null,
+            "localCareof": null,
+            "localDistrict": null,
+            "localLandmark": null,
+            "localLandmarkLabel": null,
+            "localLine1": null,
+            "localLine2": null,
+            "localLine3": null,
+            "localLocality": null,
+            "localLocalityLabel": null,
+            "localNameChanged": false,
+            "localNameEdited": false,
+            "localRelNameChanged": false,
+            "localRelNameEdited": false,
+            "localResName": "ஹார்ஶ் டீப்",
+            "localResOriginalName": null,
+            "localState": null,
+            "localStreet": null,
+            "localStreetLabel": null,
+            "localSubDistrict": null,
+            "localVtc": null,
+            "locality": null,
+            "localityLabel": null,
+            "mobile": null,
+            "mobileVerified": false,
+            "nameChanged": false,
+            "nationalityCode": null,
+            "noOfDocumentPages": 0,
+            "photoChanged": true,
+            "poName": null,
+            "poNameLocal": null,
+            "poType": null,
+            "relNameChanged": false,
+            "resName": "Harsh Deep",
+            "resOriginalName": "Dfsgdfg",
+            "serviceRequestDate": "2026-08-20T17:54:41",
+            "street": null,
+            "streetLabel": null,
+            "subDistrictName": null
+        },
+        "levelOfIntroducer": 0,
+        "levelOfResident": 1,
+        "isIntroducerEODReview": false,
+        "isOperatorEODReview": false,
+        "isSupervisorEODReview": false,
+        "introducerInfo": null,
+        "documents": {
+            "valid": true,
+            "document": [
+                {
+                    "id": "DOC2362",
+                    "type": "PDF",
+                    "valid": true,
+                    "base64value": "",
+                    "verificationResponse": null,
+                    "documentMetadata": null,
+                    "docType": "POI"
+                },
+                {
+                    "id": "DOC2369",
+                    "type": "PDF",
+                    "valid": true,
+                    "base64value": "",
+                    "verificationResponse": null,
+                    "documentMetadata": null,
+                    "docType": "OTHER"
+                },
+                {
+                    "id": "DOC2386",
+                    "type": "PDF",
+                    "valid": true,
+                    "base64value": "",
+                    "verificationResponse": null,
+                    "documentMetadata": null,
+                    "docType": "OTHER"
+                },
+                {
+                    "id": "DOC2387",
+                    "type": "PDF",
+                    "valid": true,
+                    "base64value": "",
+                    "verificationResponse": null,
+                    "documentMetadata": null,
+                    "docType": "OTHER"
+                }
+            ],
+            "documentCount": 4
+        },
+        "deceasedProfile": null,
+        "levelOfIntroducerSignature": null,
+        "namespace": "http://www.uidai.gov.in/enrol/export/resident-demographics/4.2",
+        "auditInfo": {
+            "location": null,
+            "version": "3.3.4.2/10094-1",
+            "valid": true,
+            "gps": {
+                "valid": true,
+                "altitude": null,
+                "latitude": "0E-10",
+                "longitude": "0E-10",
+                "deviceInfo": null
+            },
+            "currentOperator": {
+                "name": "Arpith G Naik",
+                "version": null,
+                "valid": true,
+                "timestamp": null,
+                "lvsDetails": null,
+                "sid": null,
+                "biometricCapture": null,
+                "uid": "999925276083",
+                "opid": "Sup_Naik",
+                "consentToken": null
+            },
+            "currentSupervisor": null,
+            "startDate": "2026-08-20T17:54:46+05:30",
+            "endDate": "2026-08-20T17:58:00+05:30",
+            "extendedAttributes": null,
+            "stepTransitions": {
+                "valid": true,
+                "transition": [
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:56:06.296237756",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "SRNGeneration::Completed",
+                        "toStep": "DemoCapture::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:56:23.519133886",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "DemoCapture::Completed",
+                        "toStep": "POIValidation::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:57:09.206946759",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "POIValidation::Completed",
+                        "toStep": "POIValidation::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:57:27.421001342",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "POIValidation::Completed",
+                        "toStep": "FaceValidation::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:57:37.699144442",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "FaceValidation::Completed",
+                        "toStep": "OPTR_BIO_AUTH::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:57:40.921743254",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "OPTR_BIO_AUTH::Completed",
+                        "toStep": "Payment::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:58:01.769770184",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "Payment::Completed",
+                        "toStep": "ACKSLIP_UPLOAD::Completed",
+                        "action": null
+                    },
+                    {
+                        "valid": true,
+                        "timestamp": "2026-08-20T17:58:02.917776522",
+                        "actorId": null,
+                        "actorRole": null,
+                        "fromStep": "ACKSLIP_UPLOAD::Completed",
+                        "toStep": "UPC_PUBLISHED::Completed",
+                        "action": null
+                    }
+                ],
+                "transitionCount": 8
+            },
+            "updateType": {
+                "type": {
+                    "type": 3
+                },
+                "valid": true,
+                "updateMode": {
+                    "type": 0
+                }
+            },
+            "enrolmentType": null,
+            "clientVersion": "3.3.4.2/10094-1",
+            "registrarId": "000",
+            "clientId": "45879",
+            "registrarName": "UIDAI-Registrar",
+            "agencyId": "0000",
+            "agencyName": "UIDAI-EA",
+            "clientMachineId": "Dell Inc.7A1C8581-AFB3-73EE-0665-1722C43C94ED",
+            "activationType": null,
+            "deceasedReportingType": null,
+            "demoOverride": null,
+            "fingerCaptureList": null,
+            "irisCaptureList": null,
+            "photoCaptureList": {
+                "valid": true,
+                "photoCaptureCount": 1,
+                "photoCapture": [
+                    {
+                        "valid": true,
+                        "manualIntervention": {
+                            "type": 0
+                        },
+                        "qss": {
+                            "valid": true,
+                            "faceLandmarkList": {
+                                "valid": true,
+                                "landmarkCount": 2,
+                                "landmark": [
+                                    {
+                                        "value": 0,
+                                        "valid": true,
+                                        "landmarkType": {
+                                            "type": 1
+                                        },
+                                        "x": 308,
+                                        "y": 239
+                                    },
+                                    {
+                                        "value": 0,
+                                        "valid": true,
+                                        "landmarkType": {
+                                            "type": 0
+                                        },
+                                        "x": 407,
+                                        "y": 241
+                                    }
+                                ]
+                            },
+                            "faceQualityFeedbackList": {
+                                "valid": true,
+                                "faceQualityFeedback": [
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 0
+                                        },
+                                        "score": 61.75715446472168
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 2
+                                        },
+                                        "score": 99.02020263671875
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 3
+                                        },
+                                        "score": 0.15471906960010529
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 4
+                                        },
+                                        "score": -1.1573330163955688
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 10
+                                        },
+                                        "score": 100.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 14
+                                        },
+                                        "score": 45.999999046325684
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 11
+                                        },
+                                        "score": 100.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 5
+                                        },
+                                        "score": 77.1999979019165
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 6
+                                        },
+                                        "score": 100.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 7
+                                        },
+                                        "score": 100.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 8
+                                        },
+                                        "score": 83.50000381469727
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 9
+                                        },
+                                        "score": 80.90909004211426
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 18
+                                        },
+                                        "score": 90.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 17
+                                        },
+                                        "score": 100.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 16
+                                        },
+                                        "score": 96.40000343322754
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 1
+                                        },
+                                        "score": 87.13302612304688
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": "Not supported.",
+                                        "compliance": {
+                                            "type": 3
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 13
+                                        },
+                                        "score": 0.0
+                                    },
+                                    {
+                                        "valid": true,
+                                        "comments": null,
+                                        "compliance": {
+                                            "type": 0
+                                        },
+                                        "faceQualityAttribute": {
+                                            "type": 12
+                                        },
+                                        "score": 1.0
+                                    }
+                                ],
+                                "faceQualityFeedbackCount": 18
+                            },
+                            "overallComments": null,
+                            "overallCompliance": {
+                                "type": 0
+                            },
+                            "overallScore": 87.0
+                        },
+                        "endTime": "2026-08-20T17:57:25",
+                        "startTime": "2026-08-20T17:57:21"
+                    }
+                ]
+            }
+        },
+        "levelToSupervisors": null,
+        "levelToSupervisorSignatures": null,
+        "levelToOperators": {
+            "valid": true,
+            "levelToOperatorSupervisor": [
+                {
+                    "valid": true,
+                    "level": 1,
+                    "name": null,
+                    "version": null,
+                    "timestamp": null,
+                    "lvsDetails": null,
+                    "biometricCapture": null,
+                    "uid": null,
+                    "opid": null
+                }
+            ],
+            "levelToOperatorSupervisorCount": 1
+        },
+        "levelToOperatorSignatures": {
+            "valid": true,
+            "levelToSignature": [
+                {
+                    "type": "OPERTAOR",
+                    "valid": true,
+                    "level": 1,
+                    "isSignaturePresent": true
+                }
+            ],
+            "levelToSignatureCount": 1
+        },
+        "levelToMetaDataInfo": {
+            "valid": true,
+            "levelToMetaData": [
+                {
+                    "valid": true,
+                    "level": 1,
+                    "levelToMetadataType": {
+                        "type": 0
+                    }
+                }
+            ],
+            "levelToMetaDataCount": 1
+        },
+        "levelToReviewInfo": {
+            "valid": true,
+            "levelToReview": [
+                {
+                    "valid": true,
+                    "level": 1,
+                    "reviewInfo": {
+                        "version": null,
+                        "valid": true,
+                        "holdDate": null,
+                        "holdReason": null,
+                        "rejectReason": null,
+                        "reviewDate": null,
+                        "reviewStatus": {
+                            "type": 1
+                        },
+                        "reviewType": {
+                            "type": 0
+                        }
+                    }
+                }
+            ],
+            "levelToReviewCount": 1
+        },
+        "residentauthdetails": null,
+        "biometricFlag": false,
+        "isUpdate": false,
+        "qaRecordObjectId": 0,
+        "reporterProfile": null,
+        "storedResidentProfileData": null,
+        "priority": 0,
+        "reason": null,
+        "isOperatorAuthSuccess": false,
+        "isGuardianAuthSuccess": false,
+        "isResidentAuthSuccess": false,
+        "referenceId": "5665407e-da41-4fe8-b6ab-14e3c8bb2699",
+        "enrollmentPacketURI": {
+            "priority": 0,
+            "type": null,
+            "fileName": null,
+            "valid": false,
+            "dupFilesFolderUri": null,
+            "uri": null,
+            "enrolmentId": "S137988446968020260820175441",
+            "entityIdentifier": null
+        },
+        "digitalSignatureInfo": null,
+        "operatorAuthStatus": null,
+        "supervisorAuthStatus": null,
+        "introducerAuthStatus": null,
+        "creationDate": null,
+        "stageSkipInfo": {
+            "valid": true,
+            "skipTypeKey": "UC"
+        },
+        "reasonCode": null,
+        "packetProcesStatus": {
+            "type": 1
+        },
+        "cogentUpdateRequired": false,
+        "dqDispositionDate": null,
+        "dqErrorCodes": null,
+        "guardianAuthStatus": null,
+        "holdResolnCode": null,
+        "holdResolnEntryKey": 0,
+        "holdResolnProceed": false,
+        "holdResolnType": null,
+        "isAuthSuccess": false,
+        "issueOrRejectionDate": null,
+        "lostUID": false,
+        "mbBioUpdate": false,
+        "pktStageStatus": null,
+        "pktStatus": null,
+        "requestApplication": null,
+        "resendInfo": null,
+        "residentAuthStatus": null,
+        "residentUID": 0,
+        "entityIdentifier": null
+    },
+    "photo": "",
+    "photoRawData": "",
+    "exceptionPhotoRawData": null,
+    "exceptionPhoto": null,
+    "bestPhotoScore": 0,
+    "bestPhotoIndex": 20000,
+    "forcedQABy": null,
+    "forcedQAReasonCodes": null,
+    "migrationRequired": false
+}
