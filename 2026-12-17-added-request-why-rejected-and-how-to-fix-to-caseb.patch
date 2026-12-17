@@ -1,0 +1,2006 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 04b086f..921063d 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -1932,7 +1932,7 @@ Instead of relying on an unpredictable LLM to orchestrate the subagents, the sys
+ 3. **Investigator Node**: A deep agent (section 3.5.1). For a service whose pack names the rules table as its rule source, the rule is still fetched deterministically in Python before the call: `lookup_rule_by_reason_code` is invoked by the node itself, the result is filtered by `enrolmentType` using the pack's own filter, and the rule text is injected into the prompt. If the rule lookup fails or returns nothing, it falls back to `get_error_description` (from `tool_registry.py`) to inject hardcoded error definitions (e.g., for `RESIDENT_BIOMETRIC_UPDATE_IDENTIFY_FAILURE`). For a service with no rules table nothing here queries one, and the prompt carries a `Rule source` note instead (section 3.2.3). On top of that the agent gets the MCP tools the `investigator` role is given (section 3.5.1) -- the process DB tools when `PROCESS_DB_ENABLED=true`, otherwise none -- and every call it makes, including one inside a `task` subagent, is recorded into the `tool_evidence` state field (merged across retries), saved as the `tool_evidence.json` artifact, and listed in the casebook's `provenance.tool_calls`. A retry is shown the earlier attempts' tool results under `Evidence retrieved with tools`. The prompt is projected down to only the fields the Investigator needs (`eventId`, `packetMetaData`, `packetExecutionSummary`, `flowMetaData.stage`) rather than the full raw Kafka message. A retry sends the prior investigation and the Reviewer's feedback, and leaves out the payload, which is static and already reflected in that investigation -- but not the evidence: the logs and the earlier attempts' tool results go again, because the Reviewer's most common rejection is a finding the evidence does not support, and a retry asked to fix its citations with the citations removed cannot comply (G12). With the documentation switch off the retry also leaves out the rule; with it on, `build_retry_prompt` keeps the rule and the document. When `REJECTION_REASON_CODE_DOCS_ENABLED=true` the node additionally resolves the reason-code documentation for this packet (section 3.2.2) before anything else, stores it in graph state as `reason_code_doc` so every later node reuses the same version, counts the outcome on `reason_code_doc_lookups_total`, and builds both its prompts through `core/rejection_context.py` -- documentation and rule first, logs last, task restated after them, and only the logs trimmed when `REJECTION_PROMPT_MAX_CHARS` binds. With that switch off the prompts are byte-for-byte the ones described above. Either way it returns `investigator_path` `direct`, which the casebook's provenance records.
+ 4. **Reviewer Node**: A distinct deep agent, built once at graph-construction time (not per review) and bound to the `complex` LLM tier (the cheaper `simple` tier was declined; section 3.2), that acts as a strict QC validator holding one tool (`add_learning_rule`). The tool no longer closes over the current `event_id`/investigation text per call -- it reads them from a pair of `contextvars.ContextVar`s that `reviewer_node` sets before each invocation, since each packet already runs on its own dedicated thread. `REJECTION_REVIEWER_EVIDENCE` defaults to **true**, so on the direct path it is now given the same evidence the Investigator had -- including what the Investigator's tools returned, as an `Evidence retrieved with tools` section, without which every finding resting on a tool result could only be rejected -- the rule, the enrolment type, the projected payload, the logs, and the stored document -- through `build_review_prompt`, rather than the investigation text alone. It could not otherwise check the citation it most often rejects for, while `ReviewerAgent.md` asked it to do exactly that; setting the variable to false restores the older prompt character for character. It returns `reviewer_path` alongside its verdict.
+ 5. **Conditional Router & Loop Guard**: A pure Python control edge that checks the Reviewer's output via `is_reviewer_approved()`: the first non-empty line, stripped of markdown, must *be* the verdict `APPROVED` -- optionally ending its sentence (`APPROVED.`, `APPROVED! ...`) -- not merely contain it or start with it. A substring match approved "NOT APPROVED"/"DISAPPROVED"; a prefix match approved "APPROVED: NO -- not grounded", "APPROVED? No." and "Approved with corrections: ..."; each is a rejection, as `ReviewerAgent.md` says anything but the one word is. A leading `<think>` block (a model served without a reasoning parser) is skipped. The routing rule is `review_decision()`, shared with the trace's account of each review: approved goes to Synthesis; otherwise, once `retry_count >= MAX_INVESTIGATION_RETRIES` it routes to the `escalate` node (preventing infinite LLM loops), else it loops back to the Investigator Node. A fresh (non-resumed) invocation always starts `retry_count` at 0, on a thread emptied of any earlier run (`invoke_fresh`, section 1.3.4), so a redelivered packet can never resume a stale checkpoint with the retry budget already exhausted, nor a packet run again inherit an old verdict.
+-6. **Synthesis Node**: The final agent that takes the approved, heavily vetted technical diagnosis and writes its conclusion as the Synthesis contract's JSON: `rejection_description`, `synthesis`, `action`, `resident_action` and `confidence`. That conclusion is all the casebook takes from an agent; `routes.py` fills every other field in code, from the payload, the evidence and the graph's state (section 3.8). It holds the `queue_for_replay` tool, except for a pilot service's packet, whose Synthesis is built without it (section 3.2.3, Phase 7). In shadow mode, it also compares its output to the runbook's pre-built resolution and logs a warning on any `action` divergence. When `REJECTION_SYNTHESIS_DOC_GUIDANCE=true` **and** the stored document both hit and carries `resolution_guidance`, the prompt gains a `### Resolution guidance from the reason code documentation` section holding those `- action: X | resident_action: Y | when: Z` lines; the validator has already checked the values against `ACTIONS` and `RESIDENT_ACTIONS`, so the model is never offered an action the contract would then reject. It has its own switch, **off by default**, so its effect on the chosen action can be measured apart from everything else the documentation changes. The repair prompt is untouched.
++6. **Synthesis Node**: The final agent that takes the approved, heavily vetted technical diagnosis and writes its conclusion as the Synthesis contract's JSON: `rejection_description`, `request`, `why_rejected`, `how_to_fix`, `action`, `resident_action` and `confidence`. `synthesis`, the one string the casebook's earlier readers take, is built from the three parts in code (`models/synthesis.with_synthesis_parts`). That conclusion is all the casebook takes from an agent; `routes.py` fills every other field in code, from the payload, the evidence and the graph's state (section 3.8). It holds the `queue_for_replay` tool, except for a pilot service's packet, whose Synthesis is built without it (section 3.2.3, Phase 7). In shadow mode, it also compares its output to the runbook's pre-built resolution and logs a warning on any `action` divergence. When `REJECTION_SYNTHESIS_DOC_GUIDANCE=true` **and** the stored document both hit and carries `resolution_guidance`, the prompt gains a `### Resolution guidance from the reason code documentation` section holding those `- action: X | resident_action: Y | when: Z` lines; the validator has already checked the values against `ACTIONS` and `RESIDENT_ACTIONS`, so the model is never offered an action the contract would then reject. It has its own switch, **off by default**, so its effect on the chosen action can be measured apart from everything else the documentation changes. The repair prompt is untouched.
+ 7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence: `evidence.log_path`, `evidence.log_gaps_banner` and `evidence.log_coverage`. `log_path` records the **relative** name of the artifact that already holds the trace, so the evidence travels with the casebook and resolves identically on local disk and on S3. That name comes from the graph's `logs_artifact` state field: `fetch_logs_node` sets it to the name it read the trace from, `"fetched_logs.txt"` or `"fetched_logs.txt.zst"` (section 3.8), and `filter_logs_node` overwrites it with `"filtered_logs.txt"` once that artifact is successfully written (on a failed write the pointer stays on the fetched trace, which exists and holds a superset, rather than naming a key nothing wrote). A checkpoint resumed from state serialised before the field existed falls back to `"fetched_logs.txt"`, the only name that build wrote. There is no size threshold and no truncation: whatever was fetched is persisted whole. When no logs were obtained (or `ENABLE_LOG_FETCHING=false`), `log_path` is the literal string `"No logs found"` and `log_gaps_banner` is `null`.
+ 
+    > **Nothing is written here.** This step used to `save_artifact(event_id, "supported_logs.txt", ...)` from the final graph state. That state is only ever the content of `fetched_logs.txt`, or of `filtered_logs.txt` when the LogFilter replaced it, so the write produced a byte-for-byte duplicate of an object already in the store -- and nothing ever read the duplicate back. `reduce_logs` had the same shape: it wrote `reduced_logs.txt` and then returned the identical string, which both production callers persist themselves as `fetched_logs.txt` (`fetch_and_persist_logs` in the rejection lane, `dlt_routes` in the DLT lane). Both writes are gone. A rejected packet's S3 prefix therefore holds `fetched_logs.txt` as the single canonical reduced trace, and `filtered_logs.txt` only when `ENABLE_LOG_FILTER_AGENT=true` -- five log objects down to two (section 3.8), beside the Kubernetes source's own snapshot. `reduced_logs.txt` is deliberately still listed in `prune_casesheets.LOG_ARTEFACTS` so cases written before this change are still cleaned up. The field was always a locator rather than the text, so no reader changes. The `gaps` field carries the evidence-gap banner lifted out of the raw trace (matched on `BANNER_HEADER`/`BANNER_FOOTER` from `k8s/gaps.py`) so operators retain the incompleteness warning without inline clutter.
+@@ -2226,16 +2226,17 @@ effect -- `load()`/`exists()` are read-only and never create one, so probing
+ for an event that doesn't exist (or was skipped) doesn't leave an empty
+ directory behind.
+ 
+-To ensure zero hallucinations, the casebook is filled in code: `routes.py` fills a rejection's from the Kafka payload, the evidence and the graph's state, and `dlt_routes.py` a DLT record's from the dead-letter headers, the parsed trace and the analysis decisions. The synthesis agents write the conclusion alone -- for a rejection `rejection_description`, `synthesis`, `action`, `resident_action` and the confidence; for a DLT record `narrative`, `discrepancy`, `recommendation`, `action` and the confidence. All keys are `snake_case`, and both lanes write one shape, schema 2.0 (`src/models/unified_casebook.py`): `lane` says which lane wrote a casebook, every key is always written, and a block or a field the lane or the record does not have is `null`.
++To ensure zero hallucinations, the casebook is filled in code: `routes.py` fills a rejection's from the Kafka payload, the evidence and the graph's state, and `dlt_routes.py` a DLT record's from the dead-letter headers, the parsed trace and the analysis decisions. The synthesis agents write the conclusion alone -- for a rejection `rejection_description`, `request`, `why_rejected` and `how_to_fix` (from which code builds `synthesis`), `action`, `resident_action` and the confidence; for a DLT record `narrative`, `discrepancy`, `recommendation`, `action` and the confidence. All keys are `snake_case`, and both lanes write one shape, schema 2.1 (`src/models/unified_casebook.py`): `lane` says which lane wrote a casebook, every key is always written, and a block or a field the lane or the record does not have is `null`.
+ 
+-- **schema_version** (`"2.0"`; `CASEBOOK_SCHEMA_VERSION` in `src/storage/base.py`), **lane** (`rejection` or `dlt`) and **case_id** (a DLT record's identity; null for a rejection)
++- **schema_version** (`"2.1"`; `CASEBOOK_SCHEMA_VERSION` in `src/storage/base.py`), **lane** (`rejection` or `dlt`) and **case_id** (a DLT record's identity; null for a rejection)
+ - **casebook_metadata** (`created_at`, `last_updated` -- UTC with its zone, e.g. `2026-10-12T09:49:59Z`; a DLT record's `created_at` is to the millisecond, and `last_updated` is written on every save)
+ - **packet_metadata**: `event_id`, `ref_id`, `service` and `service_resolution` in both lanes; a rejection's `srn`, `sid`, `source_topic`, `packet_type`, `is_mbu`, `update_type`, `is_child`, `created_at` and `rejected_at`; a DLT record's `ref_id_source`, `record_key` and `payload_ref_id_conflict`. `created_at` is the payload's `sidDate` -- when the packet was created at the centre -- in the producers' local time with its offset (`PACKET_LOCAL_UTC_OFFSET`, `+05:30`). `rejected_at` is the payload's `eventTimestamp`, stamped when the rejection was published; schema 1.2 called it `uploaded_at`, which it never was.
+ - **packet_status**: `status` in both lanes; a rejection's `stage` and `sub_stage` (the payload's `flowMetaData`), `last_updated`, `is_in_process`, and a `FAILED_SHUTDOWN` record's `abandoned_at`.
+ - **dlt_source**: where a DLT record came from, read from its dead-letter headers (section 4.4); null for a rejection.
+ - **failure**: `reason_code` in both lanes -- a rejection's first `errorReasonCode`, a DLT record's exception code, both from one catalog (`reason_codes.csv`) -- and a DLT record's parsed trace: its class, root exception, catalog entry, signature, fingerprint and frames.
+ - **evidence**: a rejection's `log_path` (the log artifact), `log_gaps_banner` (the evidence-gap banner, or `null`) and `log_coverage` (the `LOG COVERAGE:` line saying from when the trace is complete, or `null`; section 3.10); a DLT record's corroboration of its trace by the logs (section 4.4).
+-- **resolution**: `action` in both lanes; a rejection's `resident_action`, `synthesis` and `rejection_description`; a DLT record's `narrative`, `discrepancy`, `recommendation`, `reviewer_approved` and `per_code_violations`.
++- **resolution**: `action` in both lanes; a rejection's `resident_action`, `synthesis`, `request`, `why_rejected`, `how_to_fix` and `rejection_description`; a DLT record's `narrative`, `discrepancy`, `recommendation`, `reviewer_approved` and `per_code_violations`.
++  - `resolution.request`, `why_rejected` and `how_to_fix` (since 2.1): the three parts of the case -- what the resident intended to do, why the packet was rejected, what the resident must do now -- each a field of its own, without its label. `synthesis` is built from them, each on a line of its own led by `Request: `, `Why rejected: ` or `How to fix: `, as 2.0 laid it out, so a reader of 2.0 reads a 2.1 casebook as before. They are null where no agent or runbook gave them: when code sent the case to manual review (the Reviewer never approved, the output stayed invalid, a low-confidence abstention), on `FAILED_SYNTHESIS_PARSE` and on a short record; `synthesis` keeps its escalation text there. A reply missing a part is kept, with that part null, and counted as `llm_calls_total{node="synthesis", outcome="unstructured"}`.
+   - `resolution.shadow`: set only in `RUNBOOK_MODE=shadow`, carrying what the runbook would have decided.
+   - On a contract breach a rejection's status is `FAILED_SYNTHESIS_PARSE` and `resolution` additionally carries `parse_error` and a 2000-char `raw_output`, with `action` set explicitly to `MANUAL_REVIEW` rather than left null. A DLT finding that failed validation carries `parse_error` too.
+ - **confidence**: `score` and `abstained` in both lanes; a DLT record's `ceilings_applied`.
+@@ -2253,7 +2254,7 @@ A run that never finished is a short record -- a rejection's `FAILED_TIMEOUT`, `
+ 
+ The operator's verdict is not part of the casebook: `POST /outcome/{event_id}` writes it beside it as `outcome.json` -- `CORRECT`/`INCORRECT`/`PARTIAL`, which is what `accuracy_report` scores against.
+ 
+-**schema_version.** `1.1` -> `1.2` added the outcome record and is purely additive. `1.2` -> `1.3` is not additive: `packet_metadata.uploaded_at` became `rejected_at`, every timestamp names its zone (they were UTC and IST side by side with neither marked), and `rejection_logs.coverage` and `resolution.confidence_policy` were added. `1.3` -> `2.0` is not additive: one shape for both lanes -- the DLT casebook's own was `1.4` (section 4.4 point 9) -- with every key always written. Where each field moved is the table at the top of `src/models/unified_casebook.py`. Casebooks of the earlier shapes stay in the store until they are pruned, so `as_unified` reads one by the 2.0 paths, and every reader of a stored casebook -- `outcomes`, `record_outcome`, `build_runbooks`, `packet_claims`, `dlt_report` -- reads through it.
++**schema_version.** `1.1` -> `1.2` added the outcome record and is purely additive. `1.2` -> `1.3` is not additive: `packet_metadata.uploaded_at` became `rejected_at`, every timestamp names its zone (they were UTC and IST side by side with neither marked), and `rejection_logs.coverage` and `resolution.confidence_policy` were added. `1.3` -> `2.0` is not additive: one shape for both lanes -- the DLT casebook's own was `1.4` (section 4.4 point 9) -- with every key always written. Where each field moved is the table at the top of `src/models/unified_casebook.py`. `2.0` -> `2.1` is additive: `resolution.request`, `why_rejected` and `how_to_fix`, with `synthesis` kept as it was. Casebooks of the earlier shapes stay in the store until they are pruned, so `as_unified` reads one by the 2.1 paths -- a 2.0 casebook's three parts from a labelled `synthesis`, and as null from any other -- and every reader of a stored casebook -- `outcomes`, `record_outcome`, `build_runbooks`, `packet_claims`, `dlt_report` -- reads through it.
+ 
+ `packet_metadata.is_child` is emitted as `null` because it is not derivable
+ from the payload alone, and `is_mbu` is the AUDIT contract's `isMBU`, null for
+diff --git a/README.md b/README.md
+index c205dac..a6a02b9 100644
+--- a/README.md
++++ b/README.md
+@@ -982,7 +982,7 @@ effect -- `load()`/`exists()` are read-only and never create one, so probing
+ for an event that doesn't exist (or was skipped) doesn't leave an empty
+ directory behind.
+ 
+-To ensure zero hallucinations, the casebook is filled in code -- from the Kafka payload, the evidence and the graph's state -- and the synthesis agents write only the conclusion (`rejection_description`, `synthesis`, `action`, `resident_action` and the confidence; a DLT record's `narrative`, `discrepancy`, `recommendation`, `action` and confidence). All keys are `snake_case`, and both lanes write one shape, schema `"2.0"`: `lane` says which lane wrote a casebook, every key is always written, and what a lane or a record does not have is `null`.
++To ensure zero hallucinations, the casebook is filled in code -- from the Kafka payload, the evidence and the graph's state -- and the synthesis agents write only the conclusion (`rejection_description`, `request`, `why_rejected` and `how_to_fix` -- from which code builds `synthesis` -- `action`, `resident_action` and the confidence; a DLT record's `narrative`, `discrepancy`, `recommendation`, `action` and confidence). All keys are `snake_case`, and both lanes write one shape, schema `"2.1"`: `lane` says which lane wrote a casebook, every key is always written, and what a lane or a record does not have is `null`.
+ - **schema_version**, **lane**, **case_id** (a DLT record's identity)
+ - **casebook_metadata** (`created_at`, `last_updated`)
+ - **packet_metadata** (`event_id`, `ref_id`, `srn`, `sid`, `source_topic`, `packet_type`, `created_at`, `rejected_at`, `service`, ...)
+diff --git a/casebook_structures/casebook.schema.json b/casebook_structures/casebook.schema.json
+index 7064d28..9f527fe 100644
+--- a/casebook_structures/casebook.schema.json
++++ b/casebook_structures/casebook.schema.json
+@@ -1,7 +1,7 @@
+ {
+     "$schema": "http://json-schema.org/draft-07/schema#",
+     "title": "UnifiedCasebook",
+-    "description": "casebook.json for both lanes, schema_version 2.0. lane says which lane wrote it: rejection (a rejected packet) or dlt (a dead-lettered record). Every key is always written. A block a lane or record does not have is null; inside a block, a field the lane does not record is null. A run that never finished is a short record (rejection status FAILED_TIMEOUT, DLQ or FAILED_SHUTDOWN; dlt status FAILED_TIMEOUT): only casebook_metadata, packet_metadata, packet_status and resolution are objects. packet_status.status, resolution.action and provenance.source keep each lane's own vocabulary, so read them with lane.",
++    "description": "casebook.json for both lanes, schema_version 2.1. lane says which lane wrote it: rejection (a rejected packet) or dlt (a dead-lettered record). Every key is always written. A block a lane or record does not have is null; inside a block, a field the lane does not record is null. A run that never finished is a short record (rejection status FAILED_TIMEOUT, DLQ or FAILED_SHUTDOWN; dlt status FAILED_TIMEOUT): only casebook_metadata, packet_metadata, packet_status and resolution are objects. packet_status.status, resolution.action and provenance.source keep each lane's own vocabulary, so read them with lane. 2.1 is 2.0 with three fields added to resolution -- request, why_rejected and how_to_fix, the parts of synthesis as fields of their own -- and nothing else changed: a 2.0 casebook has no such keys, so a reader of one reads synthesis instead.",
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+@@ -25,8 +25,8 @@
+     "properties": {
+         "schema_version": {
+             "type": "string",
+-            "const": "2.0",
+-            "description": "Version of this casebook shape. Older casebooks in the store may carry an earlier version with a different shape: rejection 1.3, DLT 1.4."
++            "const": "2.1",
++            "description": "Version of this casebook shape. Older casebooks in the store may carry an earlier version: 2.0, this shape without resolution.request, why_rejected and how_to_fix; or, with a different shape, rejection 1.3 and DLT 1.4."
+         },
+         "lane": {
+             "type": "string",
+@@ -534,6 +534,15 @@
+                             "synthesis": {
+                                 "type": "string"
+                             },
++                            "request": {
++                                "type": "null"
++                            },
++                            "why_rejected": {
++                                "type": "null"
++                            },
++                            "how_to_fix": {
++                                "type": "null"
++                            },
+                             "action": {
+                                 "type": "null"
+                             },
+@@ -782,6 +791,15 @@
+                             "synthesis": {
+                                 "type": "null"
+                             },
++                            "request": {
++                                "type": "null"
++                            },
++                            "why_rejected": {
++                                "type": "null"
++                            },
++                            "how_to_fix": {
++                                "type": "null"
++                            },
+                             "rejection_description": {
+                                 "type": "null"
+                             },
+@@ -980,6 +998,15 @@
+                             "synthesis": {
+                                 "type": "null"
+                             },
++                            "request": {
++                                "type": "null"
++                            },
++                            "why_rejected": {
++                                "type": "null"
++                            },
++                            "how_to_fix": {
++                                "type": "null"
++                            },
+                             "rejection_description": {
+                                 "type": "null"
+                             },
+@@ -1109,6 +1136,15 @@
+                             },
+                             "resident_action": {
+                                 "const": "PENDING"
++                            },
++                            "request": {
++                                "type": "null"
++                            },
++                            "why_rejected": {
++                                "type": "null"
++                            },
++                            "how_to_fix": {
++                                "type": "null"
+                             }
+                         }
+                     }
+@@ -1976,6 +2012,9 @@
+                 "action",
+                 "resident_action",
+                 "synthesis",
++                "request",
++                "why_rejected",
++                "how_to_fix",
+                 "rejection_description",
+                 "narrative",
+                 "discrepancy",
+@@ -2027,7 +2066,28 @@
+                         "string",
+                         "null"
+                     ],
+-                    "description": "rejection: the case in plain language, as three lines in one string separated by \\n -- 'Request: ' what the resident intended to do, 'Why rejected: ' why the packet was rejected, 'How to fix: ' what the resident must do now; an escalation, or a casebook written before this layout, is free text; on a short record, why the run did not finish. dlt: null."
++                    "description": "rejection: the case in plain language, in one string. Since 2.1 it is built from request, why_rejected and how_to_fix: each on a line of its own, led by its label ('Request: ', 'Why rejected: ', 'How to fix: ') and separated by \\n, as a 2.0 casebook laid it out. An escalation, or a casebook written before that layout, is free text; on a short record, why the run did not finish. dlt: null."
++                },
++                "request": {
++                    "type": [
++                        "string",
++                        "null"
++                    ],
++                    "description": "rejection: what the resident intended to do, in plain language: the 'Request: ' line of synthesis, without its label. Null where no agent or runbook gave it: when code sent the case to manual review (the agents never agreed, their output stayed invalid, or a low-confidence abstention), on FAILED_SYNTHESIS_PARSE and on a short record. Added in 2.1: a 2.0 casebook has no such key, so read synthesis there. dlt: null."
++                },
++                "why_rejected": {
++                    "type": [
++                        "string",
++                        "null"
++                    ],
++                    "description": "rejection: why the packet was rejected, in plain language: the 'Why rejected: ' line of synthesis, without its label. Null or absent as request is. dlt: null."
++                },
++                "how_to_fix": {
++                    "type": [
++                        "string",
++                        "null"
++                    ],
++                    "description": "rejection: what the resident must do now to fix it, in plain language: the 'How to fix: ' line of synthesis, without its label. Null or absent as request is. dlt: null."
+                 },
+                 "rejection_description": {
+                     "type": [
+diff --git a/casebook_structures/dlt_casebook.json b/casebook_structures/dlt_casebook.json
+index 7ef174a..2a5cb60 100644
+--- a/casebook_structures/dlt_casebook.json
++++ b/casebook_structures/dlt_casebook.json
+@@ -1,5 +1,5 @@
+ {
+-    "schema_version": "2.0",
++    "schema_version": "2.1",
+     "lane": "dlt",
+     "case_id": "dlt-ENU.UPDATE.CHECKER.COMPLETION.V1-63-3352-gefa4d880fe",
+     "casebook_metadata": {
+@@ -101,6 +101,9 @@
+         "action": "DATA_FIX_REQUIRED",
+         "resident_action": null,
+         "synthesis": null,
++        "request": null,
++        "why_rejected": null,
++        "how_to_fix": null,
+         "rejection_description": null,
+         "narrative": "The biometric de-duplication consumer failed while building the candidate refId-to-UID map for an update request: BioDataBaseHelperServiceImpl.getUidOriginTrackerData found no UidOriginTracker row for one of the matched candidates and raised BusinessException [UID_ORIGIN_TRACKER_DATA_NOT_FOUND]. The service documentation lists this code as a business exception on the PostEnrolment (Bio Fraud) path: the lookup treats an absent origin-tracker row as fatal, so every retry fails the same way until the row exists. The logs corroborate the trace: the same exception and code appear on the failing consumer's ERROR line inside the retry window, with no other error for the packet.",
+         "discrepancy": null,
+diff --git a/casebook_structures/dlt_timeout_record.json b/casebook_structures/dlt_timeout_record.json
+index 91138d0..a3ac1c7 100644
+--- a/casebook_structures/dlt_timeout_record.json
++++ b/casebook_structures/dlt_timeout_record.json
+@@ -1,5 +1,5 @@
+ {
+-    "schema_version": "2.0",
++    "schema_version": "2.1",
+     "lane": "dlt",
+     "case_id": "dlt-ENU.UPDATE.CHECKER.COMPLETION.V1-63-3352-gefa4d880fe",
+     "casebook_metadata": {
+@@ -39,6 +39,9 @@
+         "action": "NEEDS_MANUAL_REVIEW",
+         "resident_action": null,
+         "synthesis": null,
++        "request": null,
++        "why_rejected": null,
++        "how_to_fix": null,
+         "rejection_description": null,
+         "narrative": "The DLT consumer gave up waiting for this case after its time budget, and no finding was produced. The stack trace, headers and any fetched logs are attached.",
+         "discrepancy": null,
+diff --git a/casebook_structures/rejection_casebook.json b/casebook_structures/rejection_casebook.json
+index 4626f94..acc5e35 100644
+--- a/casebook_structures/rejection_casebook.json
++++ b/casebook_structures/rejection_casebook.json
+@@ -1,5 +1,5 @@
+ {
+-    "schema_version": "2.0",
++    "schema_version": "2.1",
+     "lane": "rejection",
+     "case_id": null,
+     "casebook_metadata": {
+@@ -80,6 +80,9 @@
+         "action": "RO_APPROVAL",
+         "resident_action": "RO_APPLICATION",
+         "synthesis": "Request: The resident tried to enrol for a new Aadhaar.\nWhy rejected: Their fingerprints and iris matched an existing Aadhaar holder: 2 True Duplicate candidates resolved to 1 unique EID, so issuing another Aadhaar would create a duplicate.\nHow to fix: The resident should not enrol again, and should retrieve their existing Aadhaar through the Regional Office.",
++        "request": "The resident tried to enrol for a new Aadhaar.",
++        "why_rejected": "Their fingerprints and iris matched an existing Aadhaar holder: 2 True Duplicate candidates resolved to 1 unique EID, so issuing another Aadhaar would create a duplicate.",
++        "how_to_fix": "The resident should not enrol again, and should retrieve their existing Aadhaar through the Regional Office.",
+         "rejection_description": "The packet (eventId: b7c41e52-3d9a-4f60-8e1b-2a5c9d7f4e83) was rejected during new enrolment (enrolmentType 'N') biometric de-duplication. The CRE policy batch (MDD_POLICY_BATCH_1) rejected the applicant at 12:01:44 IST: candidate filtering found 2 True Duplicate (TD) candidates, where every non-demographic biometric modality (fingerprints and iris) matched an existing record, and they resolved to 1 unique EID. The reject-interceptor cache was populated with the matching EID (isUpdateCase=false), a DedupMatchingEidEvent was published to ENU.REJECTINT.SAVE.MATCHING.EID.V1, and the packet was terminally rejected with RESIDENT_MAN_DEDUP_REJECT_TD (17040). The logs are complete from 11:47:12 IST through the rejection, so the whole rejection decision is in view.",
+         "narrative": null,
+         "discrepancy": null,
+diff --git a/casebook_structures/rejection_short_record.json b/casebook_structures/rejection_short_record.json
+index 8a570fc..399c626 100644
+--- a/casebook_structures/rejection_short_record.json
++++ b/casebook_structures/rejection_short_record.json
+@@ -1,5 +1,5 @@
+ {
+-    "schema_version": "2.0",
++    "schema_version": "2.1",
+     "lane": "rejection",
+     "case_id": null,
+     "casebook_metadata": {
+@@ -39,6 +39,9 @@
+         "action": null,
+         "resident_action": null,
+         "synthesis": "The API shut down while this investigation was in flight. The Kafka offset was never committed, so the packet will be redelivered.",
++        "request": null,
++        "why_rejected": null,
++        "how_to_fix": null,
+         "rejection_description": null,
+         "narrative": null,
+         "discrepancy": null,
+diff --git a/src/api/routes.py b/src/api/routes.py
+index c6af804..beaf0ae 100644
+--- a/src/api/routes.py
++++ b/src/api/routes.py
+@@ -1277,7 +1277,12 @@ async def _investigate_packet(signal: MessagePayload, outcome: dict):
+         verdict = {
+             "action": synthesis_result.action,
+             "resident_action": synthesis_result.resident_action,
++            # The one string every earlier reader takes, built from the three
++            # parts beside it (schema 2.1); null parts where none were given.
+             "synthesis": synthesis_result.synthesis,
++            "request": synthesis_result.request,
++            "why_rejected": synthesis_result.why_rejected,
++            "how_to_fix": synthesis_result.how_to_fix,
+             "rejection_description": synthesis_result.rejection_description,
+             "parse_error": None,
+             "raw_output": None,
+@@ -1307,6 +1312,10 @@ async def _investigate_packet(signal: MessagePayload, outcome: dict):
+                 "No valid resolution was produced. This packet needs a human: "
+                 "the agent output could not be validated against the contract."
+             ),
++            # No validated conclusion, so no request, reason or fix to give.
++            "request": None,
++            "why_rejected": None,
++            "how_to_fix": None,
+             "rejection_description": (
+                 "The agents produced output that does not satisfy the Synthesis "
+                 f"contract: {synthesis_error}"
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index 0db97be..ac210b9 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -28,9 +28,9 @@ from src.models.synthesis import (
+     ACTIONS,
+     RESIDENT_ACTIONS,
+     SYNTHESIS_FORMAT,
++    SYNTHESIS_PARTS,
+     apply_confidence_policy,
+     parse_synthesis,
+-    synthesis_has_parts,
+ )
+ from src.utils.env import get_bool_env
+ from src.utils.resilience import retry_transient, llm_breaker
+@@ -1623,6 +1623,8 @@ def _build_agent():
+         escalation_result = {
+             "rejection_description": f"ESCALATED: The automated agents could not agree on a resolution after multiple attempts.\nLast Investigation:\n{investigation}\n\nLast Reviewer Feedback:\n{feedback}",
+             "synthesis": "ESCALATED TO HUMAN REVIEW. The system encountered a complex edge case and exceeded the maximum allowed retries for agentic resolution.",
++            # No agent concluded, so there is no request, reason or fix to give.
++            **dict.fromkeys(SYNTHESIS_PARTS),
+             "action": "MANUAL_REVIEW",
+             "resident_action": "PENDING"
+         }
+@@ -1713,18 +1715,21 @@ def _build_agent():
+                     f"resolution after a repair attempt. Last error: {error}"
+                 ),
+                 "synthesis": "ESCALATED TO HUMAN REVIEW (invalid agent output).",
++                **dict.fromkeys(SYNTHESIS_PARTS),
+                 "action": "MANUAL_REVIEW",
+                 "resident_action": "PENDING",
+             })
+         else:
+-            # The three parts are the layout the casebook's readers render,
+-            # and the parser has already put a slipped layout right. A reply
+-            # that still lacks them is kept -- its verdict is valid, and
+-            # escalating a sound resolution over its layout would be worse --
+-            # but counted, so the prompt's hold on the format can be watched.
+-            if not synthesis_has_parts(parsed.synthesis):
+-                log.warning("The synthesis is not in its three labelled parts",
+-                            synthesis=parsed.synthesis[:300])
++            # The casebook's readers take the three parts one by one. A reply
++            # missing any of them is kept -- its verdict is valid, and
++            # escalating a sound resolution over its wording would be worse --
++            # but counted, so the prompt's hold on the parts can be watched.
++            # A one-string reply, from a prompt published before the parts
++            # were fields, has them only when it is in the labelled layout.
++            missing = [name for name in SYNTHESIS_PARTS if not getattr(parsed, name)]
++            if missing:
++                log.warning("The synthesis is missing some of its three parts",
++                            missing=missing, synthesis=parsed.synthesis[:300])
+                 metrics.LLM_CALLS.labels(node="synthesis", outcome="unstructured",
+                                          service=service).inc()
+             # A packet analysed with the `_default` pack had no service
+diff --git a/src/models/synthesis.py b/src/models/synthesis.py
+index ba7b922..dc6d57f 100644
+--- a/src/models/synthesis.py
++++ b/src/models/synthesis.py
+@@ -16,22 +16,27 @@ import os
+ import re
+ from typing import Literal, Optional
+ 
+-from pydantic import BaseModel, Field, ValidationError, field_validator
+-
+-#: The three parts of `synthesis`, in this order, each on a line of its own
+-#: and led by its label: what the resident intended to do, why the packet was
+-#: rejected, and what the resident must do now to fix it. The casebook keeps
+-#: the field one plain string -- its readers treat it as nothing else -- and
+-#: the line breaks are what put the parts on separate lines when they render
+-#: it, in a PDF for example.
++from pydantic import BaseModel, Field, ValidationError, model_validator
++
++#: The three parts of the case, in this order: what the resident intended to
++#: do, why the packet was rejected, and what the resident must do now to fix
++#: it. Since casebook schema 2.1 each is a field of its own, so a reader can
++#: take one without splitting text; the Synthesis agent writes them as such.
++SYNTHESIS_PARTS = ("request", "why_rejected", "how_to_fix")
++
++#: Each part's label in `synthesis`, the one string the casebook still keeps
++#: beside the parts: each part on a line of its own, led by its label. Every
++#: reader written before 2.1 reads that string -- rendering it in a PDF, for
++#: example, where the line breaks put the parts on separate lines -- so it is
++#: built from the parts (`join_synthesis`) exactly as it was laid out before.
+ SYNTHESIS_LABELS = ("Request:", "Why rejected:", "How to fix:")
+ 
+ #: The format, as the repair prompt restates it.
+ SYNTHESIS_FORMAT = (
+-    "`synthesis` is three lines in one string, separated by \\n: "
+-    "'Request: <what the resident intended to do>', "
+-    "'Why rejected: <why the packet was rejected>' and "
+-    "'How to fix: <what the resident must do now>'.")
++    "`request`, `why_rejected` and `how_to_fix` are three separate string "
++    "fields: `request` is what the resident intended to do, `why_rejected` "
++    "why the packet was rejected, and `how_to_fix` what the resident must do "
++    "now to fix it. Write no `synthesis` field: it is built from these three.")
+ 
+ #: Operational actions. MANUAL_REVIEW is included because escalate_node emits
+ #: it directly when the Reviewer never approves.
+@@ -57,7 +62,18 @@ class SynthesisResult(BaseModel):
+     """The strict JSON contract the Synthesis agent must produce."""
+ 
+     rejection_description: str = ""
++    #: The case in one string: the parts below, each on a line of its own and
++    #: led by its label. Built in code from the parts, never taken from the
++    #: agent beside them; where there are no parts -- an escalation, or a
++    #: one-string reply not in the labelled layout -- it is the text given.
+     synthesis: str = ""
++    #: What the resident intended to do, why the packet was rejected, and what
++    #: the resident must do now: one line of plain text each, without its
++    #: label. None where the agent gave no such part, and wherever code, not
++    #: the agent, sent the case to manual review.
++    request: Optional[str] = None
++    why_rejected: Optional[str] = None
++    how_to_fix: Optional[str] = None
+     action: Literal[ACTIONS]  # type: ignore[valid-type]
+     resident_action: Literal[RESIDENT_ACTIONS]  # type: ignore[valid-type]
+ 
+@@ -75,10 +91,70 @@ class SynthesisResult(BaseModel):
+     #: abstention apart from a genuine MANUAL_REVIEW verdict (G5).
+     abstained: bool = False
+ 
+-    @field_validator("synthesis")
++    @model_validator(mode="before")
+     @classmethod
+-    def _parts_on_their_own_lines(cls, value: str) -> str:
+-        return normalise_synthesis(value)
++    def _the_parts_and_the_one_string_agree(cls, data):
++        return with_synthesis_parts(data) if isinstance(data, dict) else data
++
++
++def with_synthesis_parts(resolution: dict) -> dict:
++    """A copy of `resolution` -- a Synthesis reply, a runbook's resolution --
++    with its three parts and its one-string `synthesis` in agreement.
++
++    A resolution that names the parts is in today's contract. Each part is
++    made one line of plain text, and `synthesis` is built from them. Named as
++    null they stay null and the `synthesis` given is kept: that is how an
++    escalation, and a resolution read back after one, keeps its parts empty.
++
++    One that names none of them is in the earlier contract: one `synthesis`
++    string, from a prompt published before the parts were fields or a runbook
++    drafted then. A labelled one is split into the parts; any other leaves
++    them None. Idempotent.
++    """
++    data = dict(resolution)
++    if any(name in data for name in SYNTHESIS_PARTS):
++        parts = [_part(data.get(name), label)
++                 for name, label in zip(SYNTHESIS_PARTS, SYNTHESIS_LABELS)]
++        data.update(zip(SYNTHESIS_PARTS, parts))
++        # A part that is not text is left for validation to refuse.
++        if any(parts) and all(part is None or isinstance(part, str) for part in parts):
++            data["synthesis"] = join_synthesis(*parts)
++    else:
++        if isinstance(data.get("synthesis"), str):
++            data["synthesis"] = normalise_synthesis(data["synthesis"])
++        data.update(split_synthesis(data.get("synthesis")))
++    return data
++
++
++def _part(value, label: str):
++    """One part as the casebook keeps it: one line of plain text, without the
++    label a model may have repeated, or None when nothing is left. Anything
++    but text is returned as it is."""
++    if not isinstance(value, str):
++        return value
++    text = " ".join(value.replace("\\n", " ").split())
++    if text[:len(label)].lower() == label.lower():
++        text = text[len(label):].strip()
++    return text or None
++
++
++def join_synthesis(request: Optional[str], why_rejected: Optional[str],
++                   how_to_fix: Optional[str]) -> str:
++    """The one-string `synthesis` of the three parts: each part there is on a
++    line of its own, led by its label."""
++    return "\n".join(f"{label} {part}" for label, part
++                     in zip(SYNTHESIS_LABELS, (request, why_rejected, how_to_fix)) if part)
++
++
++def split_synthesis(text: Optional[str]) -> dict:
++    """{part: text} read from a one-string `synthesis` in the labelled layout,
++    the parts of a casebook written before schema 2.1. Any other text gives
++    every part None: there is no telling which of its sentences is which."""
++    text = normalise_synthesis(text) if isinstance(text, str) else text
++    if not synthesis_has_parts(text):
++        return dict.fromkeys(SYNTHESIS_PARTS)
++    return {name: line[len(label):].strip() for name, label, line
++            in zip(SYNTHESIS_PARTS, SYNTHESIS_LABELS, text.split("\n"))}
+ 
+ 
+ def normalise_synthesis(text: str) -> str:
+@@ -341,6 +417,9 @@ def apply_confidence_policy(result: SynthesisResult, logs: Optional[str] = "",
+             "action": "MANUAL_REVIEW",
+             "resident_action": "PENDING",
+             "synthesis": f"ESCALATED (low confidence). {updated.synthesis}",
++            # Code, not the agent, sent the case to manual review, so the
++            # agent's parts are not the resolution: its fix no longer applies.
++            **dict.fromkeys(SYNTHESIS_PARTS),
+         })
+ 
+     return updated, abstained, reason
+diff --git a/src/models/unified_casebook.py b/src/models/unified_casebook.py
+index 38e0d90..8eea643 100644
+--- a/src/models/unified_casebook.py
++++ b/src/models/unified_casebook.py
+@@ -1,6 +1,6 @@
+ """
+ The casebook contract: one casebook.json shape for both lanes, schema_version
+-2.0, published to the services that read casebooks as
++2.1, published to the services that read casebooks as
+ casebook_structures/casebook.schema.json. What a violation does is
+ `casebook.checked`'s; see `src/models/casebook.py`.
+ 
+@@ -28,10 +28,17 @@ NO_ACTION.
+ 
+ Each lane's writer fills its casebook in code, from the payload, the headers,
+ the evidence and the graph's state. What the synthesis agents write is the
+-conclusion alone: a rejection's `synthesis`, `rejection_description`,
++conclusion alone: a rejection's `request`, `why_rejected` and `how_to_fix`
++(and `synthesis`, the one string built from them), `rejection_description`,
+ `action`, `resident_action` and confidence; a DLT record's `narrative`,
+ `discrepancy`, `recommendation`, `action` and confidence.
+ 
++2.0 -> 2.1 is additive: `resolution.request`, `why_rejected` and
++`how_to_fix`, the three parts of `synthesis` as fields of their own.
++`synthesis` keeps what it held in 2.0, so a reader of 2.0 reads a 2.1
++casebook as before. A 2.0 casebook has no such keys; `as_unified` reads its
++parts from a labelled `synthesis`, and as null from any other.
++
+ Where the fields of the earlier shapes moved to:
+ 
+     rejection 1.3                                2.0
+@@ -74,7 +81,12 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
+ 
+ from src.models.casebook import CasebookBlock, checked
+ from src.models.dlt_synthesis import DLT_ACTIONS
+-from src.models.synthesis import ACTIONS as REJECTION_ACTIONS, RESIDENT_ACTIONS
++from src.models.synthesis import (
++    ACTIONS as REJECTION_ACTIONS,
++    RESIDENT_ACTIONS,
++    SYNTHESIS_PARTS,
++    split_synthesis,
++)
+ from src.storage.base import CASEBOOK_SCHEMA_VERSION
+ from src.utils import timestamps
+ 
+@@ -344,6 +356,13 @@ class Resolution(CasebookBlock):
+     #: `rejection_description`, the technical account. A short record's
+     #: `synthesis` says why the run did not finish.
+     synthesis: Optional[str]
++    #: The three parts of `synthesis`, each a field of its own since 2.1:
++    #: what the resident intended to do, why the packet was rejected, and
++    #: what the resident must do now. Null where no agent or runbook gave
++    #: one: an escalation made in code, a parse failure, a short record.
++    request: Optional[str]
++    why_rejected: Optional[str]
++    how_to_fix: Optional[str]
+     rejection_description: Optional[str]
+     #: A DLT record's finding. A timeout record's `narrative` says why no
+     #: finding was produced.
+@@ -553,6 +572,9 @@ REJECTION_ONLY_FIELDS = (
+     "evidence.log_gaps_banner",
+     "resolution.resident_action",
+     "resolution.synthesis",
++    "resolution.request",
++    "resolution.why_rejected",
++    "resolution.how_to_fix",
+     "resolution.rejection_description",
+     "resolution.raw_output",
+     "resolution.shadow",
+@@ -713,6 +735,9 @@ def _lane_problems(document: dict) -> list:
+         for name, value in (("action", "MANUAL_REVIEW"), ("resident_action", "PENDING")):
+             if resolution[name] not in (None, value):
+                 problems.append(f"resolution.{name} must be {value}")
++        # No conclusion passed the contract, so there are no parts to give.
++        problems += [f"resolution.{name} must be null" for name in SYNTHESIS_PARTS
++                     if resolution[name] is not None]
+     if (lane, record) == (DLT, FINISHED):
+         if source == "agent" and resolution["per_code_violations"] is None:
+             problems.append("an agent finding must carry resolution.per_code_violations")
+@@ -725,7 +750,7 @@ def _lane_problems(document: dict) -> list:
+ 
+ 
+ class UnifiedCasebook(CasebookBlock):
+-    """casebook.json, schema_version 2.0, for either lane and every record."""
++    """casebook.json, schema_version 2.1, for either lane and every record."""
+ 
+     schema_version: Literal[CASEBOOK_SCHEMA_VERSION]  # type: ignore[valid-type]
+     lane: Literal[LANES]  # type: ignore[valid-type]
+@@ -836,14 +861,16 @@ def save_casebook(storage, key: str, document: dict) -> None:
+ # ======================================================================
+ 
+ def as_unified(document, key: Optional[str] = None) -> Optional[dict]:
+-    """A stored casebook, to be read by the 2.0 paths.
++    """A stored casebook, to be read by the 2.1 paths.
+ 
+-    A 2.0 casebook comes back as it is. One of an earlier shape -- rejection
+-    1.3 or before, DLT 1.4 or before, or a short record of either -- is
+-    mapped field by field, as the table at the top of this module says, with
+-    what that version did not record left null and its own `schema_version`
+-    kept, so a reader can still tell. `key` is the key it is stored under: a
+-    rejection casebook's event id, which only its short record carried.
++    A 2.1 casebook comes back as it is. A 2.0 one comes back with the three
++    parts of `synthesis` that 2.1 added, read from a labelled `synthesis`
++    and null otherwise. One of an earlier shape -- rejection 1.3 or before,
++    DLT 1.4 or before, or a short record of either -- is mapped field by
++    field, as the table at the top of this module says. Either way what that
++    version did not record is null and its own `schema_version` is kept, so
++    a reader can still tell. `key` is the key it is stored under: a rejection
++    casebook's event id, which only its short record carried.
+ 
+     For reading: what comes back is not checked against the contract, and
+     None comes back for anything that is not a casebook at all.
+@@ -851,12 +878,31 @@ def as_unified(document, key: Optional[str] = None) -> Optional[dict]:
+     if not isinstance(document, dict):
+         return None
+     if document.get("lane") in LANES:
+-        return document
++        return _with_synthesis_parts(document)
+     if any(name in document for name in ("case_id", "detected_at", "packet", "finding")):
+         return _dlt_as_unified(document)
+     return _rejection_as_unified(document, key)
+ 
+ 
++def _synthesis_parts(synthesis) -> dict:
++    """The three parts a casebook written before 2.1 has in its `synthesis`."""
++    return split_synthesis(synthesis if isinstance(synthesis, str) else None)
++
++
++def _with_synthesis_parts(document: dict) -> dict:
++    """`document` itself when its resolution has the three parts; a copy
++    with them added, in the 2.1 order, when it does not (a 2.0 casebook)."""
++    resolution = document.get("resolution")
++    if not isinstance(resolution, dict) or all(name in resolution for name in SYNTHESIS_PARTS):
++        return document
++    parts = (_synthesis_parts(resolution.get("synthesis"))
++             if document.get("lane") == REJECTION else dict.fromkeys(SYNTHESIS_PARTS))
++    read = {name: resolution[name] if name in resolution else parts.get(name)
++            for name in _fields(Resolution)}
++    read.update((name, value) for name, value in resolution.items() if name not in read)
++    return {**document, "resolution": read}
++
++
+ def _detail_read(resolution) -> Optional[dict]:
+     """A stored service resolution, with every detail key the 2.0 shape has."""
+     if not isinstance(resolution, dict):
+@@ -932,6 +978,7 @@ def _rejection_as_unified(document: dict, key: Optional[str]) -> dict:
+             "action": resolution.get("action"),
+             "resident_action": resolution.get("resident_action"),
+             "synthesis": resolution.get("synthesis"),
++            **_synthesis_parts(resolution.get("synthesis")),
+             "rejection_description": (data or {}).get("rejection_description"),
+             "parse_error": resolution.get("parse_error"),
+             "raw_output": resolution.get("raw_output"),
+diff --git a/src/prompts/RunbookGenerator.md b/src/prompts/RunbookGenerator.md
+index 80c0131..5dca480 100644
+--- a/src/prompts/RunbookGenerator.md
++++ b/src/prompts/RunbookGenerator.md
+@@ -12,7 +12,9 @@ Your task is to analyze these casebooks, identify the common failure mode and th
+ ## Expected Output
+ Provide a strictly formatted JSON output with the following keys:
+ - `rejection_description`: A generic 1-2 sentence description of why packets with this reason code are rejected.
+-- `synthesis`: A generic summary in simple English, in three parts on three lines separated by `\n` in the string: `Request: <what the resident intended to do>`, `Why rejected: <the business rule the packet failed>` and `How to fix: <what the resident must do now>`.
++- `request`: What the resident intended to do, in simple English, on one line and without a label.
++- `why_rejected`: The business rule the packet failed, in simple English, on one line and without a label.
++- `how_to_fix`: What the resident must do now, in simple English, on one line and without a label.
+ - `action`: The exact action enum (e.g., `NEW_PACKET`, `REPLAY`, `MANUAL_REVIEW`) common across the sources.
+ - `resident_action`: A generic instruction for what the resident must do next.
+ 
+diff --git a/src/prompts/SynthesisAgent.md b/src/prompts/SynthesisAgent.md
+index ddbfc74..59d28a3 100644
+--- a/src/prompts/SynthesisAgent.md
++++ b/src/prompts/SynthesisAgent.md
+@@ -24,7 +24,7 @@ present, it is the curated recommendation for this reason code, and its values
+ are already valid members of the enums below -- you do not need to translate
+ or correct them. Use it to choose `action` and `resident_action`, unless the
+ approved investigation shows that this packet does not fit the stated `when`.
+-In that case follow the investigation and say in `synthesis` why the guidance
++In that case follow the investigation and say in `how_to_fix` why the guidance
+ did not apply. When the section is absent, choose as you otherwise would.
+ 
+ **CRITICAL INSTRUCTION FOR REPLAYS**: If you determine the final `Action` should be `REPLAY` (or `QC_REPLAY`), you MUST first call the `queue_for_replay` tool to stage the packet for the OIS pipeline. Take every parameter from the payload you were given -- `id` is the eventId. Only after the tool returns success should you output your final JSON.
+@@ -34,7 +34,9 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
++  "request": "<what the resident intended to do>",
++  "why_rejected": "<why the packet was rejected>",
++  "how_to_fix": "<what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -63,22 +65,23 @@ Leave out what does not explain the decision: timestamps (unless a condition
+ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+-### Writing `synthesis`
+-It is the case in simple English, for the operator and the resident, in
+-three parts, in this order, each on a line of its own and starting with its
+-label:
++### Writing `request`, `why_rejected` and `how_to_fix`
++Together they are the case in simple English, for the operator and the
++resident, in three parts, each a field of its own:
+ 
+-    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
+-    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
+-    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++- `request`: what the resident intended to do: enrol, which details to
++  update, or reactivate.
++- `why_rejected`: why the packet was rejected: the check that failed and the
++  details that decided it.
++- `how_to_fix`: what the resident must do now to get it accepted: what to
++  correct or submit, which documents and forms, and where.
+ 
+-- Separate the parts with a line break, written `\n` inside the JSON string,
+-  and put no other line break in the field: each part is shown on a line of
+-  its own.
++- Write each as plain text: no label such as "Request:" at its start, and no
++  line break inside it.
+ - There is no limit on sentences. Give each part what it needs, in short and
+   simple sentences, and no more. Leave out the service's internal terms
+   (module, validator and reason code names) a resident would not know.
+-- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++- `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. When
+   the approved investigation does not establish a fact the fix depends on,
+@@ -94,7 +97,7 @@ label:
+ Your prompt may end with a section headed "UIDAI SOP guidance for this
+ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+-present, `How to fix` follows it for the case the approved investigation
++present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+ as "an affidavit in the Annexure-I format"), how it must be signed, and
+ where the resident must go. It tells how to fix the rejection and nothing
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 659434b..6365d2c 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -284,9 +284,9 @@ and a packet's Synthesis prompt ends with the sections whose `Codes:` line
+ names any of its reason codes -- every code in its `errorData`, not only the
+ first -- under the heading `### UIDAI SOP guidance for this rejection`
+ (`prompt_composer.sop_sections`, `sop_guidance`). The generic Synthesis
+-prompt says how to use it: the `How to fix` part of `synthesis` names the
+-documents and forms it gives, for the case the approved investigation
+-established. A packet none of whose codes a section names gets nothing.
++prompt says how to use it: `how_to_fix` names the documents and forms it
++gives, for the case the approved investigation established. A packet none
++of whose codes a section names gets nothing.
+ 
+ Text before the first section is for editors -- where the procedures were
+ taken from and when -- and reaches no agent. The file passes the checks of
+diff --git a/src/service_packs/enu-demographic/sop.md b/src/service_packs/enu-demographic/sop.md
+index a74642c..1f0ad6d 100644
+--- a/src/service_packs/enu-demographic/sop.md
++++ b/src/service_packs/enu-demographic/sop.md
+@@ -1,10 +1,10 @@
+ # enu-demographic: UIDAI procedures for the resident's fix
+ 
+ Each section below is given to the Synthesis agent only for a packet whose
+-reason codes include one that its `Codes:` line names, so that the
+-"How to fix" part of its synthesis can name the documents, the affidavit or
+-declaration and the office the procedures require. Text above the first
+-section is for editors and reaches no agent. The format is checked at load
++reason codes include one that its `Codes:` line names, so that its
++`how_to_fix` can name the documents, the affidavit or declaration and the
++office the procedures require. Text above the first section is for editors
++and reaches no agent. The format is checked at load
+ (`service_registry.parse_sop`).
+ 
+ Digested from:
+diff --git a/src/service_packs/enu-demographic/synthesis.md b/src/service_packs/enu-demographic/synthesis.md
+index e999860..4bff5e2 100644
+--- a/src/service_packs/enu-demographic/synthesis.md
++++ b/src/service_packs/enu-demographic/synthesis.md
+@@ -10,10 +10,10 @@
+ 2. **DEMOGRAPHIC UPDATE (U)**: The same field checks against the resident's existing record, plus the UID status, the update limits and the document rules for the kind of change.
+ 3. **REACTIVATION (Z)**: Like an update, with the reactivation proof-of-birth list.
+ 
+-### Writing the synthesis
+-- `Request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
+-- `Why rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
+-- `How to fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
++### Writing `request`, `why_rejected` and `how_to_fix`
++- `request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
++- `why_rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
++- `how_to_fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
+ - For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
+diff --git a/src/storage/base.py b/src/storage/base.py
+index 66e52ac..84b3475 100644
+--- a/src/storage/base.py
++++ b/src/storage/base.py
+@@ -15,9 +15,12 @@ from typing import Protocol, Optional
+ #: record has no value; where each 1.3 and 1.4 field went is the table at the
+ #: top of `src/models/unified_casebook.py`, whose `as_unified` reads a
+ #: casebook of either earlier shape by the 2.0 paths.
++#: 2.0 -> 2.1 is additive: `resolution.request`, `why_rejected` and
++#: `how_to_fix`, the three parts of `synthesis` as fields of their own, with
++#: `synthesis` kept as it was.
+ #: The shape itself is `src/models/unified_casebook.py`, published to readers
+ #: as casebook_structures/casebook.schema.json: a bump changes all three.
+-CASEBOOK_SCHEMA_VERSION = "2.0"
++CASEBOOK_SCHEMA_VERSION = "2.1"
+ 
+ #: Verdicts an operator can attach to a resolution.
+ OUTCOME_VERDICTS = ("CORRECT", "INCORRECT", "PARTIAL")
+diff --git a/src/tools/build_runbooks.py b/src/tools/build_runbooks.py
+index 2400498..3a30466 100644
+--- a/src/tools/build_runbooks.py
++++ b/src/tools/build_runbooks.py
+@@ -4,6 +4,7 @@ from pathlib import Path
+ from collections import defaultdict
+ import datetime
+ from langchain_core.messages import SystemMessage, HumanMessage
++from src.models.synthesis import with_synthesis_parts
+ from src.models.unified_casebook import as_unified
+ from src.utils.llm_utils import get_llm
+ from src.utils.runbook_validator import validate_generic_text
+@@ -243,7 +244,11 @@ def main():
+                 text = text.split("```")[1].strip()
+                 
+             draft_res = json.loads(text)
+-            
++            # The one-string synthesis a casebook still carries, built from
++            # the three parts the generator writes, as the Synthesis node's is.
++            if isinstance(draft_res, dict):
++                draft_res = with_synthesis_parts(draft_res)
++
+             # Validate
+             draft_str = json.dumps(draft_res)
+             violations = validate_generic_text(draft_str, specific_values)
+diff --git a/src/utils/runbook_store.py b/src/utils/runbook_store.py
+index d712f4c..52fd51c 100644
+--- a/src/utils/runbook_store.py
++++ b/src/utils/runbook_store.py
+@@ -6,6 +6,7 @@ import threading
+ from typing import Optional
+ from cachetools import TTLCache
+ from pathlib import Path
++from src.models.synthesis import SYNTHESIS_PARTS
+ from src.utils.atomic import replace_with_retry
+ from src.utils.logging_config import get_logger
+ 
+@@ -233,6 +234,13 @@ def check_runbook(data, service: str) -> None:
+     required_keys = {"rejection_description", "synthesis", "action", "resident_action"}
+     if not required_keys.issubset(resolution.keys()):
+         raise ValueError(f"Missing resolution keys: {required_keys - set(resolution.keys())}")
++    # The three parts of `synthesis` as well, each written: a runbook drafted
++    # before they were fields would answer with none, where an agent gives
++    # all three.
++    unwritten = [name for name in SYNTHESIS_PARTS
++                 if not isinstance(resolution.get(name), str) or not resolution[name].strip()]
++    if unwritten:
++        raise ValueError(f"Resolution parts not written: {unwritten}")
+ 
+ 
+ def get_runbook(service: str, reason_code: str, enrolment_type: str) -> Optional[dict]:
+diff --git a/tests/fixtures/composed_prompts/_default/synthesis.md b/tests/fixtures/composed_prompts/_default/synthesis.md
+index b5018f9..6a3c5b3 100644
+--- a/tests/fixtures/composed_prompts/_default/synthesis.md
++++ b/tests/fixtures/composed_prompts/_default/synthesis.md
+@@ -24,7 +24,7 @@ present, it is the curated recommendation for this reason code, and its values
+ are already valid members of the enums below -- you do not need to translate
+ or correct them. Use it to choose `action` and `resident_action`, unless the
+ approved investigation shows that this packet does not fit the stated `when`.
+-In that case follow the investigation and say in `synthesis` why the guidance
++In that case follow the investigation and say in `how_to_fix` why the guidance
+ did not apply. When the section is absent, choose as you otherwise would.
+ 
+ **CRITICAL INSTRUCTION FOR REPLAYS**: If you determine the final `Action` should be `REPLAY` (or `QC_REPLAY`), you MUST first call the `queue_for_replay` tool to stage the packet for the OIS pipeline. Take every parameter from the payload you were given -- `id` is the eventId. Only after the tool returns success should you output your final JSON.
+@@ -34,7 +34,9 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
++  "request": "<what the resident intended to do>",
++  "why_rejected": "<why the packet was rejected>",
++  "how_to_fix": "<what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -63,22 +65,23 @@ Leave out what does not explain the decision: timestamps (unless a condition
+ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+-### Writing `synthesis`
+-It is the case in simple English, for the operator and the resident, in
+-three parts, in this order, each on a line of its own and starting with its
+-label:
++### Writing `request`, `why_rejected` and `how_to_fix`
++Together they are the case in simple English, for the operator and the
++resident, in three parts, each a field of its own:
+ 
+-    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
+-    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
+-    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++- `request`: what the resident intended to do: enrol, which details to
++  update, or reactivate.
++- `why_rejected`: why the packet was rejected: the check that failed and the
++  details that decided it.
++- `how_to_fix`: what the resident must do now to get it accepted: what to
++  correct or submit, which documents and forms, and where.
+ 
+-- Separate the parts with a line break, written `\n` inside the JSON string,
+-  and put no other line break in the field: each part is shown on a line of
+-  its own.
++- Write each as plain text: no label such as "Request:" at its start, and no
++  line break inside it.
+ - There is no limit on sentences. Give each part what it needs, in short and
+   simple sentences, and no more. Leave out the service's internal terms
+   (module, validator and reason code names) a resident would not know.
+-- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++- `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. When
+   the approved investigation does not establish a fact the fix depends on,
+@@ -94,7 +97,7 @@ label:
+ Your prompt may end with a section headed "UIDAI SOP guidance for this
+ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+-present, `How to fix` follows it for the case the approved investigation
++present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+ as "an affidavit in the Annexure-I format"), how it must be signed, and
+ where the resident must go. It tells how to fix the rejection and nothing
+diff --git a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+index a977cb0..1ee6f66 100644
+--- a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+@@ -24,7 +24,7 @@ present, it is the curated recommendation for this reason code, and its values
+ are already valid members of the enums below -- you do not need to translate
+ or correct them. Use it to choose `action` and `resident_action`, unless the
+ approved investigation shows that this packet does not fit the stated `when`.
+-In that case follow the investigation and say in `synthesis` why the guidance
++In that case follow the investigation and say in `how_to_fix` why the guidance
+ did not apply. When the section is absent, choose as you otherwise would.
+ 
+ **CRITICAL INSTRUCTION FOR REPLAYS**: If you determine the final `Action` should be `REPLAY` (or `QC_REPLAY`), you MUST first call the `queue_for_replay` tool to stage the packet for the OIS pipeline. Take every parameter from the payload you were given -- `id` is the eventId. Only after the tool returns success should you output your final JSON.
+@@ -34,7 +34,9 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
++  "request": "<what the resident intended to do>",
++  "why_rejected": "<why the packet was rejected>",
++  "how_to_fix": "<what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -63,22 +65,23 @@ Leave out what does not explain the decision: timestamps (unless a condition
+ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+-### Writing `synthesis`
+-It is the case in simple English, for the operator and the resident, in
+-three parts, in this order, each on a line of its own and starting with its
+-label:
++### Writing `request`, `why_rejected` and `how_to_fix`
++Together they are the case in simple English, for the operator and the
++resident, in three parts, each a field of its own:
+ 
+-    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
+-    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
+-    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++- `request`: what the resident intended to do: enrol, which details to
++  update, or reactivate.
++- `why_rejected`: why the packet was rejected: the check that failed and the
++  details that decided it.
++- `how_to_fix`: what the resident must do now to get it accepted: what to
++  correct or submit, which documents and forms, and where.
+ 
+-- Separate the parts with a line break, written `\n` inside the JSON string,
+-  and put no other line break in the field: each part is shown on a line of
+-  its own.
++- Write each as plain text: no label such as "Request:" at its start, and no
++  line break inside it.
+ - There is no limit on sentences. Give each part what it needs, in short and
+   simple sentences, and no more. Leave out the service's internal terms
+   (module, validator and reason code names) a resident would not know.
+-- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++- `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. When
+   the approved investigation does not establish a fact the fix depends on,
+@@ -94,7 +97,7 @@ label:
+ Your prompt may end with a section headed "UIDAI SOP guidance for this
+ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+-present, `How to fix` follows it for the case the approved investigation
++present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+ as "an affidavit in the Annexure-I format"), how it must be signed, and
+ where the resident must go. It tells how to fix the rejection and nothing
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+index 8695c95..0172399 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+@@ -24,7 +24,7 @@ present, it is the curated recommendation for this reason code, and its values
+ are already valid members of the enums below -- you do not need to translate
+ or correct them. Use it to choose `action` and `resident_action`, unless the
+ approved investigation shows that this packet does not fit the stated `when`.
+-In that case follow the investigation and say in `synthesis` why the guidance
++In that case follow the investigation and say in `how_to_fix` why the guidance
+ did not apply. When the section is absent, choose as you otherwise would.
+ 
+ **CRITICAL INSTRUCTION FOR REPLAYS**: If you determine the final `Action` should be `REPLAY` (or `QC_REPLAY`), you MUST first call the `queue_for_replay` tool to stage the packet for the OIS pipeline. Take every parameter from the payload you were given -- `id` is the eventId. Only after the tool returns success should you output your final JSON.
+@@ -34,7 +34,9 @@ Never invent a `queue_for_replay` parameter value. If a value is not present in
+ When generating the synthesis, you MUST output your final findings strictly in the following JSON format without any surrounding text or markdown formatting:
+ {
+   "rejection_description": "<the technical record of the rejection: the rule that rejected the packet, how this packet met it, and every packet-specific fact behind it, written as set out below>",
+-  "synthesis": "Request: <what the resident intended to do>\nWhy rejected: <why the packet was rejected>\nHow to fix: <what the resident must do now to fix it>",
++  "request": "<what the resident intended to do>",
++  "why_rejected": "<why the packet was rejected>",
++  "how_to_fix": "<what the resident must do now to fix it>",
+   "action": "<must be one of: REPLAY, WHITELISTING, QC_REPLAY, RO_APPROVAL, RESIDENT_PACKET_RESUBMIT, MANUAL_REVIEW>",
+   "resident_action": "<must be one of: NEW_PACKET, NEW_PACKET_WITH_DIFFERENT_ARTIFACTS, RO_APPLICATION, PENDING>",
+   "confidence": <number between 0.0 and 1.0>
+@@ -63,22 +65,23 @@ Leave out what does not explain the decision: timestamps (unless a condition
+ depends on one), pod and topic names, what the service published or logged
+ after the decision, and how complete the logs were.
+ 
+-### Writing `synthesis`
+-It is the case in simple English, for the operator and the resident, in
+-three parts, in this order, each on a line of its own and starting with its
+-label:
++### Writing `request`, `why_rejected` and `how_to_fix`
++Together they are the case in simple English, for the operator and the
++resident, in three parts, each a field of its own:
+ 
+-    Request: <what the resident intended to do: enrol, which details to update, or reactivate>
+-    Why rejected: <why the packet was rejected: the check that failed and the details that decided it>
+-    How to fix: <what the resident must do now to get it accepted: what to correct or submit, which documents and forms, and where>
++- `request`: what the resident intended to do: enrol, which details to
++  update, or reactivate.
++- `why_rejected`: why the packet was rejected: the check that failed and the
++  details that decided it.
++- `how_to_fix`: what the resident must do now to get it accepted: what to
++  correct or submit, which documents and forms, and where.
+ 
+-- Separate the parts with a line break, written `\n` inside the JSON string,
+-  and put no other line break in the field: each part is shown on a line of
+-  its own.
++- Write each as plain text: no label such as "Request:" at its start, and no
++  line break inside it.
+ - There is no limit on sentences. Give each part what it needs, in short and
+   simple sentences, and no more. Leave out the service's internal terms
+   (module, validator and reason code names) a resident would not know.
+-- `How to fix` gives the resolution the SERVICE POLICY gives for this case.
++- `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. When
+   the approved investigation does not establish a fact the fix depends on,
+@@ -94,7 +97,7 @@ label:
+ Your prompt may end with a section headed "UIDAI SOP guidance for this
+ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+-present, `How to fix` follows it for the case the approved investigation
++present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+ as "an affidavit in the Annexure-I format"), how it must be signed, and
+ where the resident must go. It tells how to fix the rejection and nothing
+@@ -143,10 +146,10 @@ admitted uncertainty.
+ 2. **DEMOGRAPHIC UPDATE (U)**: The same field checks against the resident's existing record, plus the UID status, the update limits and the document rules for the kind of change.
+ 3. **REACTIVATION (Z)**: Like an update, with the reactivation proof-of-birth list.
+ 
+-### Writing the synthesis
+-- `Request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
+-- `Why rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
+-- `How to fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
++### Writing `request`, `why_rejected` and `how_to_fix`
++- `request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
++- `why_rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
++- `how_to_fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
+ - For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
+diff --git a/tests/test_casebook_contract.py b/tests/test_casebook_contract.py
+index 6947fc5..2ce3cdf 100644
+--- a/tests/test_casebook_contract.py
++++ b/tests/test_casebook_contract.py
+@@ -30,6 +30,7 @@ from pydantic import BaseModel
+ from src.models import casebook
+ from src.models import unified_casebook as U
+ from src.models.casebook import CasebookContractError
++from src.models.synthesis import SYNTHESIS_PARTS
+ from src.models.unified_casebook import (
+     DLT,
+     REJECTION,
+@@ -98,6 +99,8 @@ def shapes() -> dict:
+                                  log_gaps_banner=None)
+     escalated["resolution"].update({
+         "action": "MANUAL_REVIEW", "resident_action": "PENDING",
++        # An abstention: code sent it to manual review, so the parts are null.
++        **dict.fromkeys(SYNTHESIS_PARTS),
+         "shadow": {"runbook_id": "RESIDENT_MAN_DEDUP_REJECT_TD__E", "action": "RO_APPROVAL",
+                    "resident_action": "RO_APPLICATION", "synthesis": None, "agreed": False},
+     })
+@@ -126,6 +129,7 @@ def shapes() -> dict:
+     unparseable["packet_status"]["status"] = "FAILED_SYNTHESIS_PARSE"
+     unparseable["resolution"].update({
+         "action": "MANUAL_REVIEW", "resident_action": "PENDING",
++        **dict.fromkeys(SYNTHESIS_PARTS),
+         "parse_error": "Response contained no JSON object.", "raw_output": "not json"})
+     unparseable["confidence"].update(score=None, policy=None)
+ 
+@@ -304,9 +308,17 @@ REFUSED = {
+         "rejection/timeout", lambda d: d["packet_status"].update(abandoned_at=1.5)),
+     "a short record without its reason": (
+         "rejection/timeout", lambda d: d["resolution"].update(synthesis=None)),
++    "a short record with a part of a synthesis": (
++        "rejection/timeout", lambda d: d["resolution"].update(how_to_fix="x")),
++    "a parse failure with the parts of a synthesis": (
++        "rejection/unparseable", lambda d: d["resolution"].update(request="x")),
++    "a part of a synthesis that is not text": (
++        "rejection/rejected", lambda d: d["resolution"].update(why_rejected=["x"])),
+     "a DLT record with a pilot flag": ("dlt/agent", lambda d: d.update(pilot=False)),
+     "a DLT record with a rejection field": (
+         "dlt/agent", lambda d: d["resolution"].update(synthesis="x")),
++    "a DLT record with a part of a synthesis": (
++        "dlt/agent", lambda d: d["resolution"].update(request="x")),
+     "a DLT record with a rejection status": (
+         "dlt/agent", lambda d: d["packet_status"].update(status="DLQ")),
+     "a DLT record answered by a runbook": (
+@@ -516,22 +528,64 @@ def test_not_recorded_names_the_other_lanes_fields_of_a_block(lane, block):
+ # Reading a casebook of an earlier shape
+ # ======================================================================
+ 
+-def test_a_rejection_1_3_casebook_reads_as_its_2_0_shape():
++def test_a_rejection_1_3_casebook_reads_as_its_2_1_shape():
+     read = as_unified(fixture("rejection_1.3"), key=EVENT_ID)
+     assert read == {**example("rejection_casebook"), "schema_version": "1.3"}
+ 
+ 
+-def test_a_dlt_1_4_casebook_reads_as_its_2_0_shape():
++def test_a_dlt_1_4_casebook_reads_as_its_2_1_shape():
+     read = as_unified(fixture("dlt_1.4"))
+     assert read == {**example("dlt_casebook"), "schema_version": "1.4"}
+ 
+ 
+ @pytest.mark.parametrize("name", EXAMPLES)
+-def test_a_2_0_casebook_reads_as_itself(name):
++def test_a_2_1_casebook_reads_as_itself(name):
+     document = example(name)
+     assert as_unified(document) is document
+ 
+ 
++def as_2_0(document: dict) -> dict:
++    """`document` as 2.0 wrote it: no parts beside `synthesis`."""
++    written = copy.deepcopy(document)
++    written["schema_version"] = "2.0"
++    for name in SYNTHESIS_PARTS:
++        del written["resolution"][name]
++    return written
++
++
++@pytest.mark.parametrize("name", EXAMPLES)
++def test_a_2_0_casebook_reads_as_2_1_with_its_parts_split_from_synthesis(name):
++    """The rejection example's synthesis is in the labelled layout, so its
++    parts are read from it; the others have none to read."""
++    written = as_2_0(example(name))
++    kept = copy.deepcopy(written)
++
++    read = as_unified(written)
++
++    assert read == {**example(name), "schema_version": "2.0"}
++    assert list(read["resolution"]) == _keys(U.Resolution)
++    assert written == kept, "the stored document is not changed"
++
++
++@pytest.mark.parametrize("synthesis", [
++    "ask the resident to resubmit",
++    "ESCALATED TO HUMAN REVIEW (invalid agent output).",
++    # An abstention prefixed a labelled synthesis: still no parts to give.
++    "ESCALATED (low confidence). Request: a.\nWhy rejected: b.\nHow to fix: c.",
++    "Request: a.\nHow to fix: c.",
++    None,
++])
++def test_a_2_0_casebook_without_the_labelled_layout_reads_with_null_parts(synthesis):
++    written = as_2_0(example("rejection_casebook"))
++    written["resolution"]["synthesis"] = synthesis
++
++    read = as_unified(written)
++
++    assert {name: read["resolution"][name] for name in SYNTHESIS_PARTS} == \
++        dict.fromkeys(SYNTHESIS_PARTS)
++    assert read["resolution"]["synthesis"] == synthesis
++
++
+ def test_older_rejection_casebooks_read_by_the_2_0_paths():
+     # Schema 1.2: uploaded_at, not rejected_at; and the older still: the event
+     # named in packet_metadata, the code under rejection_data.reason_code.
+@@ -753,6 +807,11 @@ SYNTHESIS = {"rejection_description": "manual dedup rejected the packet",
+              "action": "RESIDENT_PACKET_RESUBMIT",
+              "resident_action": "NEW_PACKET", "confidence": 0.9}
+ 
++#: The reply today's prompt asks for: the three parts, no synthesis.
++PARTS = {"request": "The resident asked to update their biometrics.",
++         "why_rejected": "Their fingerprints matched another Aadhaar holder.",
++         "how_to_fix": "Submit a new packet with a fresh capture."}
++
+ 
+ def test_the_rejection_lane_fills_its_casebook_in_code_and_the_conclusion_from_the_agent(
+         rejection_lane, monkeypatch):
+@@ -763,7 +822,7 @@ def test_the_rejection_lane_fills_its_casebook_in_code_and_the_conclusion_from_t
+ 
+     saved = lane.store.load("cc-filled")
+     assert schema_errors(saved) == []
+-    assert (saved["schema_version"], saved["lane"], saved["case_id"]) == ("2.0", REJECTION, None)
++    assert (saved["schema_version"], saved["lane"], saved["case_id"]) == ("2.1", REJECTION, None)
+     # From the payload.
+     assert saved["packet_metadata"]["event_id"] == "cc-filled"
+     assert saved["packet_metadata"]["ref_id"] == "REF-1"
+@@ -794,6 +853,36 @@ def test_the_rejection_lane_fills_its_casebook_in_code_and_the_conclusion_from_t
+         assert U._value(saved, path) is None, path
+ 
+ 
++@pytest.mark.parametrize("reply, parts", [
++    ({**SYNTHESIS, "synthesis": None, **PARTS}, tuple(PARTS.values())),
++    # A one-string reply, from a prompt published before the parts were
++    # fields: a labelled one is split, any other leaves them null.
++    ({**SYNTHESIS, "synthesis": "Request: a.\nWhy rejected: b.\nHow to fix: c."},
++     ("a.", "b.", "c.")),
++    (SYNTHESIS, (None, None, None)),
++])
++def test_the_rejection_lane_writes_the_three_parts_beside_synthesis(rejection_lane,
++                                                                    monkeypatch, reply, parts):
++    lane = rejection_lane
++    monkeypatch.setattr(lane.orch, "is_reviewer_approved", lambda _feedback: True)
++    reply = {name: value for name, value in reply.items() if value is not None}
++
++    _run_rejection_lane(lane, "cc-parts", reply)
++
++    saved = lane.store.load("cc-parts")
++    assert schema_errors(saved) == []
++    resolution = saved["resolution"]
++    assert tuple(resolution[name] for name in SYNTHESIS_PARTS) == parts
++    if parts[0] is None:
++        assert resolution["synthesis"] == SYNTHESIS["synthesis"]
++    else:
++        # The one string every earlier reader takes, as 2.0 laid it out.
++        assert resolution["synthesis"] == (f"Request: {parts[0]}\nWhy rejected: {parts[1]}"
++                                           f"\nHow to fix: {parts[2]}")
++    assert (resolution["action"], resolution["resident_action"]) == (
++        "RESIDENT_PACKET_RESUBMIT", "NEW_PACKET")
++
++
+ def test_the_rejection_lane_refuses_to_save_a_casebook_that_drifted(rejection_lane,
+                                                                     monkeypatch):
+     lane = rejection_lane
+@@ -859,7 +948,7 @@ def test_the_dlt_lane_fills_its_casebook_in_code_and_the_conclusion_from_the_age
+ 
+     saved = dlt_lane.storage.get_dlt_storage().load(key)
+     assert schema_errors(saved) == []
+-    assert (saved["schema_version"], saved["lane"], saved["case_id"]) == ("2.0", DLT,
++    assert (saved["schema_version"], saved["lane"], saved["case_id"]) == ("2.1", DLT,
+                                                                           "dlt-T-63-9")
+     # When it was assembled, to the millisecond.
+     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z",
+diff --git a/tests/test_casebook_readers.py b/tests/test_casebook_readers.py
+index 557408f..5ace0d6 100644
+--- a/tests/test_casebook_readers.py
++++ b/tests/test_casebook_readers.py
+@@ -1,13 +1,14 @@
+ """
+-Every reader of a stored casebook reads it by the 2.0 paths, through
++Every reader of a stored casebook reads it by the 2.1 paths, through
+ `unified_casebook.as_unified`, whichever shape it was written in.
+ 
+-Casebooks of the earlier shapes -- rejection 1.3, DLT 1.4 -- stay in the store
+-until they are pruned, and the readers meet both for as long as that takes: a
+-verdict recorded weeks after its casebook, a runbook drafted from history, a
+-redelivery taken over by a pod on the other side of a deploy. Each test runs a
+-reader over a 2.0 casebook and over the 1.x original it was converted from,
+-and expects one answer from both.
++Casebooks of the earlier shapes -- 2.0, rejection 1.3, DLT 1.4 -- stay in the
++store until they are pruned, and the readers meet them for as long as that
++takes: a verdict recorded weeks after its casebook, a runbook drafted from
++history, a redelivery taken over by a pod on the other side of a deploy. Each
++test runs a reader over a 2.1 casebook, over the same casebook as 2.0 wrote
++it, and over the 1.x original it was converted from, and expects one answer
++from all of them.
+ """
+ import copy
+ import json
+@@ -21,6 +22,7 @@ from src.dlt import case_storage
+ from src.models.unified_casebook import rejection_short_record
+ from src.storage.factory import get_casebook_storage, reset_storage_cache
+ from src.utils import timestamps
++from src.utils.runbook_store import check_runbook
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ EVENT_ID = "b7c41e52-3d9a-4f60-8e1b-2a5c9d7f4e83"
+@@ -30,11 +32,22 @@ def _load(path: Path) -> dict:
+     return json.loads(path.read_text(encoding="utf-8"))
+ 
+ 
+-#: The published 2.0 examples, and the 1.3 / 1.4 originals they were
+-#: converted from.
+-REJECTION = {"2.0": _load(REPO / "casebook_structures" / "rejection_casebook.json"),
++def _as_2_0(casebook: dict) -> dict:
++    """`casebook` as schema 2.0 wrote it: no parts beside `synthesis`."""
++    written = copy.deepcopy(casebook)
++    written["schema_version"] = "2.0"
++    for name in ("request", "why_rejected", "how_to_fix"):
++        del written["resolution"][name]
++    return written
++
++
++#: The published 2.1 examples, the same casebooks as 2.0 wrote them, and the
++#: 1.3 / 1.4 originals they were converted from.
++_REJECTION = _load(REPO / "casebook_structures" / "rejection_casebook.json")
++_DLT = _load(REPO / "casebook_structures" / "dlt_casebook.json")
++REJECTION = {"2.1": _REJECTION, "2.0": _as_2_0(_REJECTION),
+              "1.3": _load(REPO / "tests" / "fixtures" / "casebooks" / "rejection_1.3.json")}
+-DLT = {"2.0": _load(REPO / "casebook_structures" / "dlt_casebook.json"),
++DLT = {"2.1": _DLT, "2.0": _as_2_0(_DLT),
+        "1.4": _load(REPO / "tests" / "fixtures" / "casebooks" / "dlt_1.4.json")}
+ 
+ 
+@@ -65,7 +78,7 @@ def test_a_verdict_denormalises_the_same_fields_from_either_shape(version):
+     _store(EVENT_ID, REJECTION[version])
+     outcome = record_outcome(EVENT_ID, "CORRECT", "operator")
+ 
+-    example = REJECTION["2.0"]
++    example = REJECTION["2.1"]
+     assert {name: outcome[name] for name in (
+         "service", "pilot", "reason_code", "enrolment_type", "resolution_source",
+         "agent_action", "confidence", "abstained", "shadow_action", "shadow_runbook_id",
+@@ -103,13 +116,15 @@ def test_a_verdict_on_a_short_record_carries_no_verdict_fields():
+ def test_the_pending_queue_lists_casebooks_of_either_shape(capsys):
+     from src.tools import record_outcome
+ 
++    _store("evt-three", REJECTION["2.1"])
+     _store("evt-two", REJECTION["2.0"])
+     _store("evt-one", REJECTION["1.3"])
+     record_outcome._list_pending()
+ 
+     lines = {line.split()[0]: line.split()[1:] for line in capsys.readouterr().out.splitlines()
+              if line.startswith("evt-")}
+-    assert lines == {"evt-two": ["REJECTED", "RO_APPROVAL", "agent"],
++    assert lines == {"evt-three": ["REJECTED", "RO_APPROVAL", "agent"],
++                     "evt-two": ["REJECTED", "RO_APPROVAL", "agent"],
+                      "evt-one": ["REJECTED", "RO_APPROVAL", "agent"]}
+ 
+ 
+@@ -127,7 +142,7 @@ def test_a_casebooks_service_is_read_from_either_shape(version):
+ def test_a_casebook_reasoned_with_another_pack_teaches_no_runbook():
+     from src.tools.build_runbooks import casebook_service
+ 
+-    casebook = copy.deepcopy(REJECTION["2.0"])
++    casebook = copy.deepcopy(REJECTION["2.1"])
+     casebook["provenance"]["service_pack"]["service"] = "_default"
+     assert casebook_service(casebook) is None
+ 
+@@ -137,7 +152,7 @@ def test_a_casebook_from_before_services_is_placed_by_its_stage(version):
+     from src.tools.build_runbooks import casebook_service
+ 
+     casebook = copy.deepcopy(REJECTION[version])
+-    if version == "2.0":
++    if version != "1.3":
+         casebook["packet_metadata"]["service"] = None
+         casebook["packet_status"]["stage"] = "Biometric"
+     else:
+@@ -146,6 +161,12 @@ def test_a_casebook_from_before_services_is_placed_by_its_stage(version):
+     assert casebook_service(casebook) == "enu-biometric"
+ 
+ 
++#: What the runbook generator answers with: the three parts, no synthesis.
++DRAFTED_PARTS = {"request": "The resident tried to enrol for a new Aadhaar.",
++                 "why_rejected": "They already hold an Aadhaar.",
++                 "how_to_fix": "Retrieve the existing Aadhaar through the Regional Office."}
++
++
+ def _draft_runbooks(min_samples: int, dry_run: bool):
+     """Run build_runbooks.main with the model answering a generic draft."""
+     from src.tools import build_runbooks
+@@ -154,7 +175,7 @@ def _draft_runbooks(min_samples: int, dry_run: bool):
+                      min_samples=min_samples, dry_run=dry_run)
+     reply = MagicMock(content=json.dumps({
+         "rejection_description": "Packets with this code matched an existing record.",
+-        "synthesis": "The resident already holds an Aadhaar.",
++        **DRAFTED_PARTS,
+         "action": "RO_APPROVAL", "resident_action": "RO_APPLICATION"}))
+     sent, drafts = [], []
+ 
+@@ -175,7 +196,7 @@ def _draft_runbooks(min_samples: int, dry_run: bool):
+ 
+ 
+ def test_runbooks_are_grouped_across_both_shapes():
+-    _store("evt-a", REJECTION["2.0"])
++    _store("evt-a", REJECTION["2.1"])
+     _store("evt-b", REJECTION["2.0"])
+     _store("evt-c", REJECTION["1.3"])
+ 
+@@ -189,7 +210,7 @@ def test_runbooks_are_grouped_across_both_shapes():
+ 
+ 
+ def test_a_draft_is_learned_from_the_resolutions_and_names_its_sources():
+-    written = copy.deepcopy(REJECTION["2.0"])
++    written = copy.deepcopy(REJECTION["2.1"])
+     written["packet_metadata"]["event_id"] = "evt-a"
+     _store("evt-a", written)
+     # A 1.3 casebook carries its event id only in its storage key.
+@@ -205,17 +226,25 @@ def test_a_draft_is_learned_from_the_resolutions_and_names_its_sources():
+     assert "null" not in shown and '"narrative"' not in shown
+     (draft,) = drafts
+     assert sorted(draft["provenance"]["source_event_ids"]) == ["evt-a", "evt-b"]
++    # The generator writes the three parts; the one string is built from them,
++    # and the draft holds what a runbook must to be served.
++    assert {name: draft["resolution"][name] for name in DRAFTED_PARTS} == DRAFTED_PARTS
++    assert draft["resolution"]["synthesis"] == (
++        "Request: The resident tried to enrol for a new Aadhaar.\n"
++        "Why rejected: They already hold an Aadhaar.\n"
++        "How to fix: Retrieve the existing Aadhaar through the Regional Office.")
++    check_runbook({**draft, "status": "final"}, draft["service"])
+ 
+ 
+ # ======================================================================
+ # Packet claims
+ # ======================================================================
+ 
+-@pytest.mark.parametrize("shape", ["2.0", "1.3"])
++@pytest.mark.parametrize("shape", ["2.1", "1.3"])
+ def test_the_time_a_run_was_abandoned_is_read_from_either_shape(shape):
+     from src.utils.packet_claims import _abandoned_at
+ 
+-    if shape == "2.0":
++    if shape == "2.1":
+         record = rejection_short_record("evt-gone", "FAILED_SHUTDOWN", "Shut down.",
+                                         abandoned_at=1791961961.873)
+     else:
+@@ -230,7 +259,7 @@ def test_the_time_a_run_was_abandoned_is_read_from_either_shape(shape):
+ def test_a_finished_casebook_was_not_abandoned():
+     from src.utils.packet_claims import _abandoned_at
+ 
+-    _store(EVENT_ID, REJECTION["2.0"])
++    _store(EVENT_ID, REJECTION["2.1"])
+     assert _abandoned_at(EVENT_ID) is None
+ 
+ 
+@@ -270,7 +299,8 @@ def _replayed(casebook: dict, case_id: str, created_epoch: float, verdict: str,
+     return casebook
+ 
+ 
+-@pytest.mark.parametrize("first,second", [("2.0", "2.0"), ("1.4", "2.0"), ("1.4", "1.4")])
++@pytest.mark.parametrize("first,second", [("2.1", "2.1"), ("2.0", "2.1"), ("1.4", "2.1"),
++                                          ("1.4", "1.4")])
+ def test_a_recurrence_is_seen_across_both_shapes(first, second, capsys):
+     """A case replayed before a deploy and the recurrence the deploy's
+     writer recorded are one packet's history."""
+@@ -290,9 +320,9 @@ def test_stamps_of_two_precisions_are_compared_as_times(capsys):
+     """09:00:00.500Z is after 09:00:00Z, though it sorts before it as text."""
+     from src.tools import dlt_report
+ 
+-    replayed = _replayed(DLT["2.0"], "dlt-T-2-1", 0, "FIX_DEPLOYED", True)
++    replayed = _replayed(DLT["2.1"], "dlt-T-2-1", 0, "FIX_DEPLOYED", True)
+     replayed["casebook_metadata"]["created_at"] = "2026-10-14T09:00:00Z"
+-    recurrence = _replayed(DLT["2.0"], "dlt-T-2-2", 0, "UNKNOWN", False)
++    recurrence = _replayed(DLT["2.1"], "dlt-T-2-2", 0, "UNKNOWN", False)
+     recurrence["casebook_metadata"]["created_at"] = "2026-10-14T09:00:00.500Z"
+     _seed_dlt("k1", replayed)
+     _seed_dlt("k2", recurrence)
+diff --git a/tests/test_end_to_end.py b/tests/test_end_to_end.py
+index 0b322b8..6994d54 100644
+--- a/tests/test_end_to_end.py
++++ b/tests/test_end_to_end.py
+@@ -125,7 +125,7 @@ def test_a_packet_produces_a_valid_casebook(storage, monkeypatch):
+     assert casebook["confidence"]["score"] == 0.75
+     assert casebook["failure"]["reason_code"] == "RESIDENT_MAN_DEDUP_REJECT_TD"
+     assert casebook["packet_metadata"]["ref_id"] == "REF-1"
+-    assert (casebook["schema_version"], casebook["lane"]) == ("2.0", "rejection")
++    assert (casebook["schema_version"], casebook["lane"]) == ("2.1", "rejection")
+ 
+     # status.json moves with it, so a redelivery sees the same verdict (F4).
+     assert storage.terminal_status("e2e-happy") == casebook["packet_status"]["status"]
+@@ -192,7 +192,7 @@ def test_every_casebook_timestamp_names_its_zone(storage, monkeypatch):
+                   casebook["casebook_metadata"]["last_updated"],
+                   casebook["packet_status"]["last_updated"]):
+         assert stamp.endswith("Z")
+-    assert casebook["schema_version"] == "2.0"
++    assert casebook["schema_version"] == "2.1"
+ 
+ 
+ def test_the_models_own_confidence_is_kept_when_a_ceiling_lowers_it(storage, monkeypatch):
+diff --git a/tests/test_phase_d_fixes.py b/tests/test_phase_d_fixes.py
+index fd8707f..0972055 100644
+--- a/tests/test_phase_d_fixes.py
++++ b/tests/test_phase_d_fixes.py
+@@ -374,7 +374,8 @@ def test_schema_version_is_bumped_for_the_outcome_block(tmp_path):
+     storage.save("evt-1", {"packet_status": {"status": "COMPLETED"}})
+ 
+     # 1.2 added the outcome block; 1.3 renamed uploaded_at and zoned the
+-    # timestamps; 2.0 is one shape for both lanes. A document saved with no
+-    # version is stamped with the current one.
+-    assert CASEBOOK_SCHEMA_VERSION == "2.0"
+-    assert storage.load("evt-1")["schema_version"] == "2.0"
++    # timestamps; 2.0 is one shape for both lanes; 2.1 adds the three parts
++    # of synthesis. A document saved with no version is stamped with the
++    # current one.
++    assert CASEBOOK_SCHEMA_VERSION == "2.1"
++    assert storage.load("evt-1")["schema_version"] == "2.1"
+diff --git a/tests/test_service_prompts.py b/tests/test_service_prompts.py
+index 9352d2b..4194c24 100644
+--- a/tests/test_service_prompts.py
++++ b/tests/test_service_prompts.py
+@@ -126,16 +126,21 @@ REWRITTEN_DIRECT = {
+             'that rejected the packet, how this packet met it, and every packet-specific '
+             'fact behind it, written as set out below>",',
+             "### Writing `rejection_description`"],
+-        # synthesis is three labelled parts, one per line, with no sentence
++        # synthesis is three parts, each a field of its own, with no sentence
+         # limit: what the resident intended, why the packet was rejected, and
+-        # how to fix it -- the casebook's readers render each part as a line.
++        # how to fix it. Code builds the one-string synthesis from them.
+         '  "synthesis": "<what did the resident intend to do, when and where did the '
+         'packet fail or deviate from the intended result, and the resolution. MAXIMUM 2 '
+         'to 3 sentences. Be extremely concise.>",': [
+-            '  "synthesis": "Request: <what the resident intended to do>\\nWhy rejected: '
+-            '<why the packet was rejected>\\nHow to fix: <what the resident must do now '
+-            'to fix it>",',
+-            "### Writing `synthesis`"],
++            '  "request": "<what the resident intended to do>",',
++            '  "why_rejected": "<why the packet was rejected>",',
++            '  "how_to_fix": "<what the resident must do now to fix it>",',
++            "### Writing `request`, `why_rejected` and `how_to_fix`"],
++        # A departure from the documentation's guidance is explained with the
++        # fix it changes.
++        "In that case follow the investigation and say in `synthesis` why the guidance": [
++            "In that case follow the investigation and say in `how_to_fix` why the "
++            "guidance"],
+         "unreadable. Say so in `rejection_description` and keep `confidence` at or": [
+             "unreadable. Leave that out of `rejection_description`, but keep `confidence` "
+             "at or"],
+diff --git a/tests/test_service_runbooks.py b/tests/test_service_runbooks.py
+index bf32285..23bef3c 100644
+--- a/tests/test_service_runbooks.py
++++ b/tests/test_service_runbooks.py
+@@ -23,7 +23,9 @@ BIO = "enu-biometric"
+ NONE_SVC = "svc-none"
+ CODE = "NONE_SVC_CODE"
+ 
+-_RESOLUTION = {"rejection_description": "d", "synthesis": "s",
++_RESOLUTION = {"rejection_description": "d",
++               "synthesis": "Request: r\nWhy rejected: w\nHow to fix: h",
++               "request": "r", "why_rejected": "w", "how_to_fix": "h",
+                "action": "REPLAY", "resident_action": "NEW_PACKET"}
+ 
+ 
+@@ -165,6 +167,23 @@ def test_a_malformed_1_2_runbook_is_not_served(estate, overrides):
+     assert rs.get_runbook("svc-a", "CODE", "E") is None
+ 
+ 
++@pytest.mark.parametrize("parts", [
++    # Drafted before the three parts were fields: one synthesis string only.
++    {"request": None, "why_rejected": None, "how_to_fix": None},
++    {"how_to_fix": "  "},
++    {"why_rejected": 7},
++])
++def test_a_runbook_without_the_three_parts_is_not_served(estate, parts):
++    data = _final("svc-a", "CODE", "E")
++    data["resolution"].update(parts)
++    for name, value in parts.items():
++        if value is None:
++            del data["resolution"][name]
++    _write(rs.RUNBOOK_FINAL_DIR, "svc-a", "CODE__E.json", data)
++
++    assert rs.get_runbook("svc-a", "CODE", "E") is None
++
++
+ def test_the_default_pack_has_no_runbooks(estate):
+     assert rs.get_runbook(sr.DEFAULT_PACK, CODE, "U") is None
+     with pytest.raises(ValueError):
+diff --git a/tests/test_synthesis_parts.py b/tests/test_synthesis_parts.py
+index c090708..a1c3fa1 100644
+--- a/tests/test_synthesis_parts.py
++++ b/tests/test_synthesis_parts.py
+@@ -1,12 +1,18 @@
+ """
+-`synthesis` in three labelled parts, and the procedures behind the third.
+-
+-The casebook's readers take `synthesis` as one plain string and render each
+-of its lines on a line of its own, so the field is three lines: what the
+-resident intended to do, why the packet was rejected, and how to fix it.
+-The parser puts a slipped layout right; a reply still without the parts is
+-kept and counted, never escalated. A packet whose pack has procedures for its
+-reason codes has them in its Synthesis prompt.
++The three parts of the case -- `request`, `why_rejected`, `how_to_fix` --
++the one-string `synthesis` built from them, and the procedures behind the
++third.
++
++Since casebook schema 2.1 the parts are fields of their own, so a reader can
++take each one without splitting text, and the Synthesis agent writes them as
++such. `synthesis` is still kept, because every earlier reader takes that one
++string: code builds it from the parts in the layout it has had since
++2026-12-16, each part on a line of its own and led by its label. A
++one-string reply in the earlier contract, from a prompt published before the
++parts were fields, is still read: split when labelled, with no parts
++otherwise. A reply missing a part is kept and counted, never escalated; a
++case code sends to manual review has no parts. A packet whose pack has
++procedures for its reason codes has them in its Synthesis prompt.
+ """
+ import json
+ 
+@@ -17,25 +23,37 @@ import src.core.agent_orchestrator as orch
+ from src.core import prompt_composer
+ from src.models.synthesis import (
+     SYNTHESIS_LABELS,
++    SYNTHESIS_PARTS,
+     SynthesisResult,
+     apply_confidence_policy,
++    join_synthesis,
+     normalise_synthesis,
+     parse_synthesis,
++    split_synthesis,
+     synthesis_has_parts,
+ )
+ from src.utils import metrics, service_registry as sr
+ 
+-PARTS = ("Request: The resident asked to correct their date of birth.\n"
+-         "Why rejected: A second correction needs a birth certificate.\n"
+-         "How to fix: Bring the birth certificate with an Annexure-I affidavit.")
++REQUEST = "The resident asked to correct their date of birth."
++WHY_REJECTED = "A second correction needs a birth certificate."
++HOW_TO_FIX = "Bring the birth certificate with an Annexure-I affidavit."
++PARTS = (f"Request: {REQUEST}\n"
++         f"Why rejected: {WHY_REJECTED}\n"
++         f"How to fix: {HOW_TO_FIX}")
++NONE = dict.fromkeys(SYNTHESIS_PARTS)
++
++
++def _parts(result) -> tuple:
++    return tuple(getattr(result, name) for name in SYNTHESIS_PARTS)
+ 
+ 
+ # ======================================================================
+-# The layout
++# The layout of the one string
+ # ======================================================================
+ 
+ def test_the_labels_are_the_three_parts_in_order():
+     assert SYNTHESIS_LABELS == ("Request:", "Why rejected:", "How to fix:")
++    assert SYNTHESIS_PARTS == ("request", "why_rejected", "how_to_fix")
+ 
+ 
+ @pytest.mark.parametrize("written", [
+@@ -74,8 +92,7 @@ def test_putting_it_right_twice_changes_nothing():
+ 
+ 
+ @pytest.mark.parametrize("text", [
+-    PARTS.replace("Why rejected: A second correction needs a birth certificate.",
+-                  "Why rejected:"),
++    PARTS.replace(f"Why rejected: {WHY_REJECTED}", "Why rejected:"),
+     "\n".join(reversed(PARTS.split("\n"))),
+     "",
+     None,
+@@ -84,60 +101,201 @@ def test_parts_that_are_empty_or_out_of_order_are_not_the_layout(text):
+     assert not synthesis_has_parts(text)
+ 
+ 
++def test_the_one_string_is_the_parts_joined_and_split_back():
++    assert join_synthesis(REQUEST, WHY_REJECTED, HOW_TO_FIX) == PARTS
++    assert split_synthesis(PARTS) == {"request": REQUEST, "why_rejected": WHY_REJECTED,
++                                      "how_to_fix": HOW_TO_FIX}
++    assert split_synthesis(PARTS.replace("\n", " ")) == split_synthesis(PARTS)
++
++
++def test_a_part_not_there_has_no_line():
++    assert join_synthesis(REQUEST, None, HOW_TO_FIX) == (f"Request: {REQUEST}\n"
++                                                         f"How to fix: {HOW_TO_FIX}")
++    assert join_synthesis(None, None, None) == ""
++
++
++@pytest.mark.parametrize("text", [
++    "The resident asked for something and it was rejected.",
++    "ESCALATED (low confidence). " + PARTS,
++    None,
++])
++def test_text_not_in_the_layout_splits_into_no_parts(text):
++    assert split_synthesis(text) == NONE
++
++
+ # ======================================================================
+ # The contract
+ # ======================================================================
+ 
+-def _reply(synthesis: str, raw: bool = False) -> str:
++def _reply(raw: bool = False, **parts) -> str:
++    """A reply in today's contract: the three parts, no synthesis."""
++    reply = {"rejection_description": "d", "request": REQUEST,
++             "why_rejected": WHY_REJECTED, "how_to_fix": HOW_TO_FIX,
++             "action": "RESIDENT_PACKET_RESUBMIT",
++             "resident_action": "NEW_PACKET_WITH_DIFFERENT_ARTIFACTS"}
++    reply.update(parts)
++    text = json.dumps({name: value for name, value in reply.items() if value is not ...})
++    return text.replace("\\n", "\n") if raw else text
++
++
++def _one_string_reply(synthesis: str, raw: bool = False) -> str:
++    """A reply in the earlier contract: one synthesis string."""
+     text = json.dumps({"rejection_description": "d", "synthesis": synthesis,
+                        "action": "RESIDENT_PACKET_RESUBMIT",
+                        "resident_action": "NEW_PACKET_WITH_DIFFERENT_ARTIFACTS"})
+     return text.replace("\\n", "\n") if raw else text
+ 
+ 
+-def test_the_parts_survive_the_json_round_trip():
+-    parsed, error = parse_synthesis(_reply(PARTS))
++def test_the_parts_make_the_one_string():
++    parsed, error = parse_synthesis(_reply())
+ 
+     assert error is None
++    assert _parts(parsed) == (REQUEST, WHY_REJECTED, HOW_TO_FIX)
+     assert parsed.synthesis == PARTS
+-    assert json.loads(parsed.model_dump_json())["synthesis"] == PARTS
+ 
+ 
+-def test_a_raw_line_break_inside_the_string_is_accepted():
+-    """JSON forbids one; a model that breaks the lines for real has still
+-    said what was asked."""
+-    parsed, error = parse_synthesis(_reply(PARTS, raw=True))
++def test_the_parts_and_the_one_string_survive_the_json_round_trip():
++    parsed, _ = parse_synthesis(_reply())
++    written = json.loads(parsed.model_dump_json())
++
++    assert written["synthesis"] == PARTS
++    assert {name: written[name] for name in SYNTHESIS_PARTS} == {
++        "request": REQUEST, "why_rejected": WHY_REJECTED, "how_to_fix": HOW_TO_FIX}
++
++
++@pytest.mark.parametrize("written", [
++    f"Request: {REQUEST}",                     # its label repeated
++    f"request:   {REQUEST}",
++    REQUEST.replace(" their ", "\ntheir "),    # a line break inside it
++    REQUEST.replace(" their ", "\\ntheir "),   # one escaped twice
++    f"  {REQUEST}\n",
++])
++def test_a_part_is_one_line_of_text_without_its_label(written):
++    parsed, error = parse_synthesis(_reply(request=written))
+ 
+     assert error is None
++    assert parsed.request == REQUEST
+     assert parsed.synthesis == PARTS
+ 
+ 
+-def test_the_model_normalises_however_it_is_built():
++def test_a_raw_line_break_inside_a_part_is_accepted():
++    """JSON forbids one; a model that writes one has still said what was
++    asked."""
++    parsed, error = parse_synthesis(
++        _reply(raw=True, how_to_fix=HOW_TO_FIX.replace(" with ", "\nwith ")))
++
++    assert error is None
++    assert parsed.how_to_fix == HOW_TO_FIX
++
++
++@pytest.mark.parametrize("missing", [{"how_to_fix": ...}, {"how_to_fix": None},
++                                     {"how_to_fix": "  "}, {"how_to_fix": "How to fix:"}])
++def test_a_part_left_out_is_none_and_has_no_line(missing):
++    parsed, error = parse_synthesis(_reply(**missing))
++
++    assert error is None
++    assert _parts(parsed) == (REQUEST, WHY_REJECTED, None)
++    assert parsed.synthesis == f"Request: {REQUEST}\nWhy rejected: {WHY_REJECTED}"
++
++
++def test_a_synthesis_written_beside_the_parts_is_not_taken():
++    parsed, _ = parse_synthesis(_reply(synthesis="Something else entirely."))
++
++    assert parsed.synthesis == PARTS
++
++
++def test_a_part_that_is_not_text_is_refused():
++    parsed, error = parse_synthesis(_reply(why_rejected=["a", "b"]))
++
++    assert parsed is None
++    assert "why_rejected" in error
++
++
++def test_parts_named_as_null_keep_the_one_string_given():
++    """How an escalation made in code keeps its parts empty, and its text."""
++    text = "ESCALATED TO HUMAN REVIEW (invalid agent output)."
++    result = SynthesisResult(rejection_description="d", synthesis=text, **NONE,
++                             action="MANUAL_REVIEW", resident_action="PENDING")
++
++    assert _parts(result) == (None, None, None)
++    assert result.synthesis == text
++
++
++@pytest.mark.parametrize("raw", [False, True])
++def test_a_one_string_reply_in_the_labelled_layout_is_split(raw):
++    """From a prompt published before the parts were fields."""
++    parsed, error = parse_synthesis(_one_string_reply(PARTS, raw=raw))
++
++    assert error is None
++    assert parsed.synthesis == PARTS
++    assert _parts(parsed) == (REQUEST, WHY_REJECTED, HOW_TO_FIX)
++
++
++def test_a_one_string_reply_is_put_right_before_it_is_split():
+     result = SynthesisResult(rejection_description="d", synthesis=PARTS.replace("\n", " "),
+                              action="MANUAL_REVIEW", resident_action="PENDING")
+ 
+     assert result.synthesis == PARTS
++    assert _parts(result) == (REQUEST, WHY_REJECTED, HOW_TO_FIX)
+ 
+ 
+-def test_an_abstention_keeps_the_three_lines(monkeypatch):
++def test_a_one_string_reply_in_no_layout_has_no_parts():
++    text = "The resident asked; it failed; bring a document."
++    parsed, error = parse_synthesis(_one_string_reply(text))
++
++    assert error is None
++    assert parsed.synthesis == text
++    assert _parts(parsed) == (None, None, None)
++
++
++def test_an_abstention_keeps_its_synthesis_and_gives_no_parts(monkeypatch):
++    """Code, not the agent, sent the case to manual review: the agent's fix no
++    longer applies."""
+     monkeypatch.setenv("SYNTHESIS_CONFIDENCE_THRESHOLD", "0.9")
+-    result = SynthesisResult(rejection_description="d", synthesis=PARTS,
+-                             action="RESIDENT_PACKET_RESUBMIT",
+-                             resident_action="NEW_PACKET", confidence=0.5)
++    result, _ = parse_synthesis(_reply(confidence=0.5))
+ 
+     updated, abstained, _ = apply_confidence_policy(result, logs="a line")
+ 
+     assert abstained
+     assert updated.synthesis.startswith("ESCALATED (low confidence). Request: ")
+     assert len(updated.synthesis.split("\n")) == 3
++    assert _parts(updated) == (None, None, None)
++
++
++@pytest.mark.parametrize("reply", [
++    _reply(),
++    _reply(how_to_fix=None),
++    _one_string_reply(PARTS),
++    _one_string_reply("The resident asked; it failed; bring a document."),
++])
++def test_reading_a_result_back_changes_nothing(reply):
++    """The orchestrator writes the result as JSON, and routes.py parses it
++    again before it is saved."""
++    once, _ = parse_synthesis(reply)
++    twice, error = parse_synthesis(once.model_dump_json())
++
++    assert error is None
++    assert twice == once
++
++
++def test_an_abstention_read_back_still_gives_no_parts(monkeypatch):
++    monkeypatch.setenv("SYNTHESIS_CONFIDENCE_THRESHOLD", "0.9")
++    result, _ = parse_synthesis(_reply(confidence=0.5))
++    updated, _, _ = apply_confidence_policy(result, logs="a line")
++
++    read, error = parse_synthesis(updated.model_dump_json())
++
++    assert error is None
++    assert read == updated
+ 
+ 
+-def test_the_prompt_asks_for_the_parts_and_no_sentence_limit():
++def test_the_prompt_asks_for_the_three_parts_and_no_sentence_limit():
+     prompt = prompt_composer.generic_prompt("synthesis")
+ 
+-    assert ('"synthesis": "Request: <what the resident intended to do>\\nWhy rejected: '
+-            '<why the packet was rejected>\\nHow to fix: <what the resident must do now '
+-            'to fix it>"') in prompt
++    assert ('  "request": "<what the resident intended to do>",\n'
++            '  "why_rejected": "<why the packet was rejected>",\n'
++            '  "how_to_fix": "<what the resident must do now to fix it>",') in prompt
++    assert '"synthesis":' not in prompt
+     assert "There is no limit on sentences." in prompt
+     assert "MAXIMUM 3 sentences" not in prompt
+     assert "at most 3 sentences" not in prompt
+@@ -168,15 +326,22 @@ class _Counter:
+     def inc(self, *_a, **_k):
+         pass
+ 
++    def observe(self, *_a, **_k):
++        pass
+ 
+-def _synthesize(monkeypatch, agent):
++
++def _node(monkeypatch, agent, name="synthesize"):
+     from unittest.mock import MagicMock
+ 
+     monkeypatch.setattr(orch, "_agent", None)
+     monkeypatch.setattr(orch, "get_llm", lambda _tier: MagicMock())
+     monkeypatch.setattr(orch, "build_agent", lambda *a, **k: agent)
+     monkeypatch.setattr(orch, "get_checkpointer", lambda: None)
+-    return orch._build_agent().builder.nodes["synthesize"].runnable.func
++    return orch._build_agent().builder.nodes[name].runnable.func
++
++
++def _synthesize(monkeypatch, agent):
++    return _node(monkeypatch, agent)
+ 
+ 
+ def _state(pack, *codes):
+@@ -196,7 +361,7 @@ def _fresh_registry():
+ 
+ 
+ def test_a_demographic_packet_is_given_the_procedures_for_each_of_its_codes(monkeypatch):
+-    agent = _Recorder(_reply(PARTS))
++    agent = _Recorder(_reply())
+     synthesize = _synthesize(monkeypatch, agent)
+ 
+     synthesize(_state("enu-demographic", "RESIDENT_NAME_DOT_SYNTAX_VALIDATION_FAILED",
+@@ -218,7 +383,7 @@ def test_a_demographic_packet_is_given_the_procedures_for_each_of_its_codes(monk
+     ("enu-demographic", "RESIDENT_MOBILE_ASSOCIATION_LIMIT_EXCEED"),
+ ])
+ def test_a_packet_with_no_procedures_for_its_codes_is_given_none(monkeypatch, pack, code):
+-    agent = _Recorder(_reply(PARTS))
++    agent = _Recorder(_reply())
+     synthesize = _synthesize(monkeypatch, agent)
+ 
+     synthesize(_state(pack, code))
+@@ -232,7 +397,7 @@ def test_procedures_that_cannot_be_read_cost_the_section_not_the_packet(monkeypa
+         raise RuntimeError("no snapshot")
+ 
+     monkeypatch.setattr(prompt_composer, "sop_sections", broken)
+-    agent = _Recorder(_reply(PARTS))
++    agent = _Recorder(_reply())
+     synthesize = _synthesize(monkeypatch, agent)
+ 
+     result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
+@@ -241,23 +406,27 @@ def test_procedures_that_cannot_be_read_cost_the_section_not_the_packet(monkeypa
+     assert json.loads(result["synthesis"])["synthesis"] == PARTS
+ 
+ 
+-@pytest.mark.parametrize("synthesis, counted", [
+-    (PARTS, False),
+-    (PARTS.replace("\n", " "), False),                   # put right by the parser
+-    ("The resident asked; it failed; bring a document.", True),
++@pytest.mark.parametrize("reply, parts, counted", [
++    (_reply(), (REQUEST, WHY_REJECTED, HOW_TO_FIX), False),
++    (_reply(why_rejected=None), (REQUEST, None, HOW_TO_FIX), True),
++    # One string, from a prompt published before the parts were fields.
++    (_one_string_reply(PARTS), (REQUEST, WHY_REJECTED, HOW_TO_FIX), False),
++    (_one_string_reply(PARTS.replace("\n", " ")), (REQUEST, WHY_REJECTED, HOW_TO_FIX), False),
++    (_one_string_reply("The resident asked; it failed; bring a document."),
++     (None, None, None), True),
+ ])
+-def test_a_reply_without_the_parts_is_kept_and_counted(monkeypatch, synthesis, counted):
++def test_a_reply_missing_a_part_is_kept_and_counted(monkeypatch, reply, parts, counted):
+     calls = _Counter()
+     monkeypatch.setattr(metrics, "LLM_CALLS", calls)
+-    agent = _Recorder(_reply(synthesis))
++    agent = _Recorder(reply)
+     synthesize = _synthesize(monkeypatch, agent)
+ 
+     result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
+     written = json.loads(result["synthesis"])
+ 
+-    assert len(agent.prompts) == 1, "no extra call is made for the layout"
++    assert len(agent.prompts) == 1, "no extra call is made for a missing part"
+     assert written["action"] == "RESIDENT_PACKET_RESUBMIT"
+-    assert written["synthesis"] == normalise_synthesis(synthesis)
++    assert tuple(written[name] for name in SYNTHESIS_PARTS) == parts
+     unstructured = [labels for labels in calls.seen
+                     if labels.get("outcome") == "unstructured"]
+     assert bool(unstructured) is counted
+@@ -268,7 +437,7 @@ def test_the_repair_prompt_restates_the_parts(monkeypatch):
+     class _TwoReplies(_Recorder):
+         def invoke(self, request):
+             self.prompts.append(request["messages"][-1].content)
+-            reply = "not json" if len(self.prompts) == 1 else _reply(PARTS)
++            reply = "not json" if len(self.prompts) == 1 else _reply()
+             return {"messages": [AIMessage(content=reply)]}
+ 
+     agent = _TwoReplies("")
+@@ -276,5 +445,33 @@ def test_the_repair_prompt_restates_the_parts(monkeypatch):
+ 
+     result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
+ 
+-    assert "'Request: <what the resident intended to do>'" in agent.prompts[1]
++    assert ("`request`, `why_rejected` and `how_to_fix` are three separate string "
++            "fields") in agent.prompts[1]
+     assert json.loads(result["synthesis"])["synthesis"] == PARTS
++
++
++def test_an_unrepairable_reply_escalates_with_no_parts(monkeypatch):
++    agent = _Recorder("not json")
++    synthesize = _synthesize(monkeypatch, agent)
++
++    result = synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
++    read, error = parse_synthesis(result["synthesis"])
++
++    assert error is None
++    assert (read.action, read.resident_action) == ("MANUAL_REVIEW", "PENDING")
++    assert _parts(read) == (None, None, None)
++    assert read.synthesis == "ESCALATED TO HUMAN REVIEW (invalid agent output)."
++
++
++def test_a_case_the_reviewer_never_approved_escalates_with_no_parts(monkeypatch):
++    monkeypatch.setattr(metrics, "INVESTIGATOR_RETRIES", _Counter())
++    escalate = _node(monkeypatch, _Recorder(""), "escalate")
++
++    result = escalate({**_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"),
++                       "reviewer_feedback": "not supported", "retry_count": 3})
++    read, error = parse_synthesis(result["synthesis"])
++
++    assert error is None
++    assert (read.action, read.resident_action) == ("MANUAL_REVIEW", "PENDING")
++    assert _parts(read) == (None, None, None)
++    assert read.synthesis.startswith("ESCALATED TO HUMAN REVIEW.")
