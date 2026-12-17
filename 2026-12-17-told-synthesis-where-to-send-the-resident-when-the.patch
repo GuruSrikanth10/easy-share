@@ -1,0 +1,85 @@
+diff --git a/src/prompts/SynthesisAgent.md b/src/prompts/SynthesisAgent.md
+index 59d28a3..369893a 100644
+--- a/src/prompts/SynthesisAgent.md
++++ b/src/prompts/SynthesisAgent.md
+@@ -83,7 +83,11 @@ resident, in three parts, each a field of its own:
+   (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+-  SOP guidance below names them, and add no alternative neither gives. When
++  SOP guidance below names them, and add no alternative neither gives. Say
++  that a document, an approval or a visit is not needed only when one of
++  them says so; otherwise leave it unsaid. When the resident must submit a
++  new packet or apply and neither names where, tell them to go to the
++  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+   the approved investigation does not establish a fact the fix depends on,
+   give the fix for each possible case in turn rather than guess. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index ad6d4d2..0627a56 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -315,7 +315,11 @@ first -- under the heading `### UIDAI SOP guidance for this rejection`
+ (`prompt_composer.sop_sections`, `sop_guidance`). The generic Synthesis
+ prompt says how to use it: `how_to_fix` names the documents and forms it
+ gives, for the case the approved investigation established. A packet none
+-of whose codes a section names gets nothing.
++of whose codes a section names gets nothing. When neither the SOP guidance
++nor the SERVICE POLICY names where the resident must go, `how_to_fix` sends
++them to the nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK), and
++it says a document, an approval or a visit is not needed only when one of
++the two says so.
+ 
+ Text before the first section is for editors -- where the procedures were
+ taken from and when -- and reaches no agent. The file passes the checks of
+diff --git a/tests/fixtures/composed_prompts/_default/synthesis.md b/tests/fixtures/composed_prompts/_default/synthesis.md
+index 6a3c5b3..78ad87b 100644
+--- a/tests/fixtures/composed_prompts/_default/synthesis.md
++++ b/tests/fixtures/composed_prompts/_default/synthesis.md
+@@ -83,7 +83,11 @@ resident, in three parts, each a field of its own:
+   (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+-  SOP guidance below names them, and add no alternative neither gives. When
++  SOP guidance below names them, and add no alternative neither gives. Say
++  that a document, an approval or a visit is not needed only when one of
++  them says so; otherwise leave it unsaid. When the resident must submit a
++  new packet or apply and neither names where, tell them to go to the
++  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+   the approved investigation does not establish a fact the fix depends on,
+   give the fix for each possible case in turn rather than guess. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+diff --git a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+index 1ee6f66..eb7ec80 100644
+--- a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+@@ -83,7 +83,11 @@ resident, in three parts, each a field of its own:
+   (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+-  SOP guidance below names them, and add no alternative neither gives. When
++  SOP guidance below names them, and add no alternative neither gives. Say
++  that a document, an approval or a visit is not needed only when one of
++  them says so; otherwise leave it unsaid. When the resident must submit a
++  new packet or apply and neither names where, tell them to go to the
++  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+   the approved investigation does not establish a fact the fix depends on,
+   give the fix for each possible case in turn rather than guess. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+index 0172399..70d70c2 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+@@ -83,7 +83,11 @@ resident, in three parts, each a field of its own:
+   (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+-  SOP guidance below names them, and add no alternative neither gives. When
++  SOP guidance below names them, and add no alternative neither gives. Say
++  that a document, an approval or a visit is not needed only when one of
++  them says so; otherwise leave it unsaid. When the resident must submit a
++  new packet or apply and neither names where, tell them to go to the
++  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+   the approved investigation does not establish a fact the fix depends on,
+   give the fix for each possible case in turn rather than guess. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
