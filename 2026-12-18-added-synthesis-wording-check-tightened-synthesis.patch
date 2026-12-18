@@ -1,0 +1,1729 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 6caf259..35e2cac 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -2240,7 +2240,7 @@ To ensure zero hallucinations, the casebook is filled in code: `routes.py` fills
+ - **failure**: `reason_code` in both lanes -- a rejection's first `errorReasonCode`, a DLT record's exception code, both from one catalog (`reason_codes.csv`) -- and a DLT record's parsed trace: its class, root exception, catalog entry, signature, fingerprint and frames.
+ - **evidence**: a rejection's `log_path` (the log artifact), `log_gaps_banner` (the evidence-gap banner, or `null`) and `log_coverage` (the `LOG COVERAGE:` line saying from when the trace is complete, or `null`; section 3.10); a DLT record's corroboration of its trace by the logs (section 4.4).
+ - **resolution**: `action` in both lanes; a rejection's `resident_action`, `synthesis`, `request`, `why_rejected`, `how_to_fix` and `rejection_description`; a DLT record's `narrative`, `discrepancy`, `recommendation`, `reviewer_approved` and `per_code_violations`.
+-  - `resolution.request`, `why_rejected` and `how_to_fix` (since 2.1): the three parts of the case -- what the resident intended to do, why the packet was rejected, what the resident must do now -- each a field of its own, without its label. `synthesis` is built from them, each on a line of its own led by `Request: `, `Why rejected: ` or `How to fix: `, as 2.0 laid it out, so a reader of 2.0 reads a 2.1 casebook as before. They are null where no agent or runbook gave them: when code sent the case to manual review (the Reviewer never approved, the output stayed invalid, a low-confidence abstention), on `FAILED_SYNTHESIS_PARSE` and on a short record; `synthesis` keeps its escalation text there. A reply missing a part is kept, with that part null, and counted as `llm_calls_total{node="synthesis", outcome="unstructured"}`.
++  - `resolution.request`, `why_rejected` and `how_to_fix` (since 2.1): the three parts of the case -- what the resident intended to do, why the packet was rejected, what the resident must do now -- each a field of its own, without its label. `synthesis` is built from them, each on a line of its own led by `Request: `, `Why rejected: ` or `How to fix: `, as 2.0 laid it out, so a reader of 2.0 reads a 2.1 casebook as before. They are null where no agent or runbook gave them: when code sent the case to manual review (the Reviewer never approved, the output stayed invalid, a low-confidence abstention), on `FAILED_SYNTHESIS_PARSE` and on a short record; `synthesis` keeps its escalation text there. A reply missing a part is kept, with that part null, and counted as `llm_calls_total{node="synthesis", outcome="unstructured"}`. The parts' wording is checked against what `SynthesisAgent.md` asks -- at most one, two and three sentences, sentences of about 20 words, a document, an approval or a visit said to be not needed only on a source's word, none of the service's own terms -- and the reply is kept whatever the check finds: `models/synthesis.wording_findings` logs what it flags, without the text, and counts it as `synthesis_wording_total{part, check}` (`sentences`, `long_sentence` past 30 words outside a list after a colon, `not_needed`, `internal_term`).
+   - `resolution.shadow`: set only in `RUNBOOK_MODE=shadow`, carrying what the runbook would have decided.
+   - On a contract breach a rejection's status is `FAILED_SYNTHESIS_PARSE` and `resolution` additionally carries `parse_error` and a 2000-char `raw_output`, with `action` set explicitly to `MANUAL_REVIEW` rather than left null. A DLT finding that failed validation carries `parse_error` too.
+ - **confidence**: `score` and `abstained` in both lanes; a DLT record's `ceilings_applied`.
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index dcaf128..55aa9ca 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -31,6 +31,7 @@ from src.models.synthesis import (
+     SYNTHESIS_PARTS,
+     apply_confidence_policy,
+     parse_synthesis,
++    wording_findings,
+ )
+ from src.utils.env import get_bool_env
+ from src.utils.resilience import retry_transient, llm_breaker
+@@ -1781,6 +1782,15 @@ def _build_agent():
+                             missing=missing, synthesis=parsed.synthesis[:300])
+                 metrics.LLM_CALLS.labels(node="synthesis", outcome="unstructured",
+                                          service=service).inc()
++            # The same holds for the parts' wording -- the sentence budget, a
++            # "not needed" no source made, the service's own terms: kept
++            # whatever the check finds, and counted. The text is not logged.
++            flagged = wording_findings(*(getattr(parsed, name) for name in SYNTHESIS_PARTS))
++            if flagged:
++                log.warning("The synthesis wording is outside what the prompt asks",
++                            findings=[f"{part}: {check}" for part, check in flagged])
++                for part, check in flagged:
++                    metrics.record_synthesis_wording(service, part, check)
+             # A packet analysed with the `_default` pack had no service
+             # policy applied, which caps its confidence (MULTI_SERVICE_PLAN.md
+             # D5) the way incomplete logs do.
+diff --git a/src/models/synthesis.py b/src/models/synthesis.py
+index dc6d57f..f11ea52 100644
+--- a/src/models/synthesis.py
++++ b/src/models/synthesis.py
+@@ -194,6 +194,92 @@ def synthesis_has_parts(text: Optional[str]) -> bool:
+         for line, label in zip(lines, SYNTHESIS_LABELS))
+ 
+ 
++# ======================================================================
++# The wording of the three parts
++# ======================================================================
++
++#: The most sentences each part may take, as SynthesisAgent.md asks. A list of
++#: documents is one sentence however many documents it names.
++SENTENCE_BUDGET = {"request": 1, "why_rejected": 2, "how_to_fix": 3}
++
++#: A sentence of more words than this is counted as long. The prompt asks for
++#: about 20; the margin keeps an ordinary sentence from being counted. A list
++#: after a colon, such as the documents a fix names, is not counted.
++LONG_SENTENCE_WORDS = 30
++
++#: Abbreviations whose full stop does not end a sentence. Case matters: "no."
++#: ends a sentence where "No." (number) does not.
++_ABBREVIATION = re.compile(r"\b(?:Rs|No|Nos|Dr|Mr|Mrs|Ms|Smt|Shri|e\.g|i\.e|etc|viz|vs)\.$")
++
++#: A claim that a document, an approval or a visit is not needed. The prompt
++#: allows one only when the SERVICE POLICY or the UIDAI SOP makes it; the
++#: check cannot see the source, so it counts the claim for a reader to check.
++_THINGS = r"(?:documents?|approvals?|(?:office )?visits?|affidavits?|proofs?|forms?)"
++_NOT_NEEDED = re.compile(
++    r"\b(?:is|are|be) not (?:needed|required|necessary)\b"
++    rf"|\bno {_THINGS}\b[^.;]*?\b(?:is|are) (?:needed|required|necessary)\b"
++    rf"|\bneeds? no {_THINGS}\b"
++    rf"|\bnot (?:need|require) (?:any |a |an )?{_THINGS}\b"
++    r"|\bno need (?:to|for)\b"
++    r"|\bneed not (?:visit|go|bring|submit|attach|carry|give|provide)\b",
++    re.IGNORECASE)
++
++#: Words of the service's own a resident would not know: the packet, its
++#: bitmaps and validators, the Master Data API, and a reason code or bit name
++#: (RESIDENT_HOF_DOCUMENT_INVALID, MOBILE_DETAILS).
++_INTERNAL_TERM = re.compile(
++    r"(?i:\bpackets?\b|\bbitmaps?\b|\bvalidators?\b)|\bMDA\b|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
++
++
++def _sentences(text: str) -> list:
++    """`text`'s sentences, a full stop after an abbreviation such as "Rs."
++    not ending one."""
++    sentences = []
++    for piece in re.split(r"(?<=[.!?])\s+", text.strip()):
++        if sentences and _ABBREVIATION.search(sentences[-1]):
++            sentences[-1] = f"{sentences[-1]} {piece}"
++        elif piece:
++            sentences.append(piece)
++    return sentences
++
++
++def _words_before_a_list(sentence: str) -> int:
++    """The words of `sentence`, less a list after a colon."""
++    return len(sentence.split(":", 1)[0].split())
++
++
++def wording_findings(request: Optional[str], why_rejected: Optional[str],
++                     how_to_fix: Optional[str]) -> list:
++    """[(part, check)]: where the three parts' wording is outside what
++    SynthesisAgent.md asks, each pair once, in the parts' order.
++
++    sentences      more sentences than the part's SENTENCE_BUDGET.
++    long_sentence  a sentence of more than LONG_SENTENCE_WORDS words, not
++                   counting a list after a colon.
++    not_needed     `how_to_fix` says a document, an approval or a visit is not
++                   needed, which only the SERVICE POLICY or the SOP may say.
++    internal_term  a word a resident would not know: packet, bitmap,
++                   validator, MDA, or a reason code or bit name.
++
++    A reader of the counts, not a verdict: the reply is kept whatever this
++    finds. A part that is not there is not checked.
++    """
++    findings = []
++    for name, text in zip(SYNTHESIS_PARTS, (request, why_rejected, how_to_fix)):
++        if not isinstance(text, str) or not text.strip():
++            continue
++        sentences = _sentences(text)
++        if len(sentences) > SENTENCE_BUDGET[name]:
++            findings.append((name, "sentences"))
++        if any(_words_before_a_list(sentence) > LONG_SENTENCE_WORDS for sentence in sentences):
++            findings.append((name, "long_sentence"))
++        if name == "how_to_fix" and _NOT_NEEDED.search(text):
++            findings.append((name, "not_needed"))
++        if _INTERNAL_TERM.search(text):
++            findings.append((name, "internal_term"))
++    return findings
++
++
+ def extract_json_block(text: str) -> Optional[str]:
+     """Pull the JSON object out of an LLM response.
+ 
+diff --git a/src/prompts/SynthesisAgent.md b/src/prompts/SynthesisAgent.md
+index 369893a..89c8553 100644
+--- a/src/prompts/SynthesisAgent.md
++++ b/src/prompts/SynthesisAgent.md
+@@ -1,5 +1,5 @@
+ You are the Rejection Synthesis Agent.
+-Your role is to deeply analyze the technical diagnosis provided by the InvestigatorAgent and the validation from the ReviewerAgent, and formulate a clear, actionable resolution for the resident.
++Your role is to turn the technical diagnosis provided by the InvestigatorAgent, as the ReviewerAgent approved it, into the resolution of this rejection, using only what it and the sections below give you.
+ 
+ The terms, the processing rules and the policy of this packet's service are
+ in the SERVICE CONTEXT and SERVICE POLICY sections below. Use their terms
+@@ -74,22 +74,32 @@ resident, in three parts, each a field of its own:
+ - `why_rejected`: why the packet was rejected: the check that failed and the
+   details that decided it.
+ - `how_to_fix`: what the resident must do now to get it accepted: what to
+-  correct or submit, which documents and forms, and where.
++  correct or submit, and which documents and forms.
++
++Write them only from what you are given: the approved investigation, the
++reason code documentation and its resolution guidance, the SERVICE POLICY
++and the UIDAI SOP guidance. Reason from those, but add nothing of your own:
++no advice, tips, warnings or reassurance; no office, document or step none
++of them names; no possibility the evidence does not raise (what the packet
++records, such as the kind of change it asks for, is a fact); and no saying
++who did something, the resident or the operator, unless the evidence says
++who. When a fact is not known, say once that it is not known. Keep only
++what explains this rejection and what fixes it.
+ 
+ - Write each as plain text: no label such as "Request:" at its start, and no
+   line break inside it.
+-- There is no limit on sentences. Give each part what it needs, in short and
+-  simple sentences, and no more. Leave out the service's internal terms
+-  (module, validator and reason code names) a resident would not know.
++- Keep them short and easy to follow when read aloud: `request` in one
++  sentence, `why_rejected` in at most two and `how_to_fix` in at most three,
++  plus the list of documents when there is one, in sentences of about 20
++  words. Say "request", not "packet", and leave out the service's internal
++  terms (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. Say
+   that a document, an approval or a visit is not needed only when one of
+-  them says so; otherwise leave it unsaid. When the resident must submit a
+-  new packet or apply and neither names where, tell them to go to the
+-  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+-  the approved investigation does not establish a fact the fix depends on,
+-  give the fix for each possible case in turn rather than guess. When the
++  them says so; otherwise leave it unsaid. When the approved investigation
++  does not establish a fact the fix depends on, say so once and give only
++  the part of the fix that holds whatever that fact is. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+   and that the resident need not act until it is done, unless the SERVICE
+   POLICY gives the resident something to do meanwhile.
+@@ -103,12 +113,13 @@ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+ present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+-as "an affidavit in the Annexure-I format"), how it must be signed, and
+-where the resident must go. It tells how to fix the rejection and nothing
+-more: it does not change why the packet was rejected, and none of its
+-examples is a fact about this packet. When it and the SERVICE POLICY both
+-speak to the fix, give both, such as the SERVICE POLICY's route through the
+-regional office with the documents the SOP requires.
++as "an affidavit in the Annexure-I format"), how it must be signed, and the
++office when it names one. Take from it only what fixes this rejection, and
++leave out its other rules, however true: it tells how to fix the rejection
++and nothing more, it does not change why the packet was rejected, and none
++of its examples is a fact about this packet. When it and the SERVICE POLICY
++both speak to the fix, give both, such as the SERVICE POLICY's route through
++the regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 0627a56..6267ce8 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -315,11 +315,10 @@ first -- under the heading `### UIDAI SOP guidance for this rejection`
+ (`prompt_composer.sop_sections`, `sop_guidance`). The generic Synthesis
+ prompt says how to use it: `how_to_fix` names the documents and forms it
+ gives, for the case the approved investigation established. A packet none
+-of whose codes a section names gets nothing. When neither the SOP guidance
+-nor the SERVICE POLICY names where the resident must go, `how_to_fix` sends
+-them to the nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK), and
+-it says a document, an approval or a visit is not needed only when one of
+-the two says so.
++of whose codes a section names gets nothing. `how_to_fix` takes from the
++SOP guidance only what fixes the packet's rejection, names an office only
++when the SOP guidance or the SERVICE POLICY names one, and says a document,
++an approval or a visit is not needed only when one of the two says so.
+ 
+ Text before the first section is for editors -- where the procedures were
+ taken from and when -- and reaches no agent. The file passes the checks of
+diff --git a/src/service_packs/enu-demographic/synthesis.md b/src/service_packs/enu-demographic/synthesis.md
+index 4bff5e2..d2a6145 100644
+--- a/src/service_packs/enu-demographic/synthesis.md
++++ b/src/service_packs/enu-demographic/synthesis.md
+@@ -11,9 +11,9 @@
+ 3. **REACTIVATION (Z)**: Like an update, with the reactivation proof-of-birth list.
+ 
+ ### Writing `request`, `why_rejected` and `how_to_fix`
+-- `request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
++- `request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate. Name only those fields: the other flags a request carries, such as consent, status and extended attributes, and the documents attached, are not changes the resident asked for.
+ - `why_rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
+-- `how_to_fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
++- `how_to_fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office when it names one. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. The kind of change the packet records, such as an operator-error correction, is established: give the fix for that kind only. When one of those facts is not established, say so once and give only the part of the fix that holds whatever it is.
+ - For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
+diff --git a/src/utils/metrics.py b/src/utils/metrics.py
+index 83a9464..ae9e2b7 100644
+--- a/src/utils/metrics.py
++++ b/src/utils/metrics.py
+@@ -375,6 +375,17 @@ LLM_CALLS = _counter(
+     ("node", "outcome", "service"),
+ )
+ 
++SYNTHESIS_WORDING = _counter(
++    "agentic_resident_crm_synthesis_wording_total",
++    "Rejection Synthesis replies whose resident text the wording check "
++    "flagged (models/synthesis.wording_findings), by service, part (request, "
++    "why_rejected, how_to_fix) and check: sentences (more than the part's "
++    "sentence budget), long_sentence, not_needed (says a document, approval "
++    "or visit is not needed, which only the policy or the SOP may say) and "
++    "internal_term (packet, a reason code, ...). The reply is kept either way.",
++    ("service", "part", "check"),
++)
++
+ # Each request an agent sends the model, recorded by the middleware every
+ # agent carries (agent_factory). A reasoning model thinks before it answers,
+ # so a request takes seconds to minutes.
+@@ -613,6 +624,11 @@ def record_prefetch(service: Optional[str], tool: Optional[str], stage: str,
+                           stage=stage, outcome=outcome or "unknown").inc()
+ 
+ 
++@_never_raises
++def record_synthesis_wording(service: Optional[str], part: str, check: str) -> None:
++    SYNTHESIS_WORDING.labels(service=service or "unknown", part=part, check=check).inc()
++
++
+ def record_dlt_claim(outcome: str) -> None:
+     if DLT_CLAIMS is not None:
+         DLT_CLAIMS.labels(outcome=outcome).inc()
+diff --git a/tests/fixtures/composed_prompts/_default/synthesis.md b/tests/fixtures/composed_prompts/_default/synthesis.md
+index 78ad87b..8b57904 100644
+--- a/tests/fixtures/composed_prompts/_default/synthesis.md
++++ b/tests/fixtures/composed_prompts/_default/synthesis.md
+@@ -1,5 +1,5 @@
+ You are the Rejection Synthesis Agent.
+-Your role is to deeply analyze the technical diagnosis provided by the InvestigatorAgent and the validation from the ReviewerAgent, and formulate a clear, actionable resolution for the resident.
++Your role is to turn the technical diagnosis provided by the InvestigatorAgent, as the ReviewerAgent approved it, into the resolution of this rejection, using only what it and the sections below give you.
+ 
+ The terms, the processing rules and the policy of this packet's service are
+ in the SERVICE CONTEXT and SERVICE POLICY sections below. Use their terms
+@@ -74,22 +74,32 @@ resident, in three parts, each a field of its own:
+ - `why_rejected`: why the packet was rejected: the check that failed and the
+   details that decided it.
+ - `how_to_fix`: what the resident must do now to get it accepted: what to
+-  correct or submit, which documents and forms, and where.
++  correct or submit, and which documents and forms.
++
++Write them only from what you are given: the approved investigation, the
++reason code documentation and its resolution guidance, the SERVICE POLICY
++and the UIDAI SOP guidance. Reason from those, but add nothing of your own:
++no advice, tips, warnings or reassurance; no office, document or step none
++of them names; no possibility the evidence does not raise (what the packet
++records, such as the kind of change it asks for, is a fact); and no saying
++who did something, the resident or the operator, unless the evidence says
++who. When a fact is not known, say once that it is not known. Keep only
++what explains this rejection and what fixes it.
+ 
+ - Write each as plain text: no label such as "Request:" at its start, and no
+   line break inside it.
+-- There is no limit on sentences. Give each part what it needs, in short and
+-  simple sentences, and no more. Leave out the service's internal terms
+-  (module, validator and reason code names) a resident would not know.
++- Keep them short and easy to follow when read aloud: `request` in one
++  sentence, `why_rejected` in at most two and `how_to_fix` in at most three,
++  plus the list of documents when there is one, in sentences of about 20
++  words. Say "request", not "packet", and leave out the service's internal
++  terms (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. Say
+   that a document, an approval or a visit is not needed only when one of
+-  them says so; otherwise leave it unsaid. When the resident must submit a
+-  new packet or apply and neither names where, tell them to go to the
+-  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+-  the approved investigation does not establish a fact the fix depends on,
+-  give the fix for each possible case in turn rather than guess. When the
++  them says so; otherwise leave it unsaid. When the approved investigation
++  does not establish a fact the fix depends on, say so once and give only
++  the part of the fix that holds whatever that fact is. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+   and that the resident need not act until it is done, unless the SERVICE
+   POLICY gives the resident something to do meanwhile.
+@@ -103,12 +113,13 @@ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+ present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+-as "an affidavit in the Annexure-I format"), how it must be signed, and
+-where the resident must go. It tells how to fix the rejection and nothing
+-more: it does not change why the packet was rejected, and none of its
+-examples is a fact about this packet. When it and the SERVICE POLICY both
+-speak to the fix, give both, such as the SERVICE POLICY's route through the
+-regional office with the documents the SOP requires.
++as "an affidavit in the Annexure-I format"), how it must be signed, and the
++office when it names one. Take from it only what fixes this rejection, and
++leave out its other rules, however true: it tells how to fix the rejection
++and nothing more, it does not change why the packet was rejected, and none
++of its examples is a fact about this packet. When it and the SERVICE POLICY
++both speak to the fix, give both, such as the SERVICE POLICY's route through
++the regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+diff --git a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+index eb7ec80..f56c625 100644
+--- a/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-biometric/synthesis.md
+@@ -1,5 +1,5 @@
+ You are the Rejection Synthesis Agent.
+-Your role is to deeply analyze the technical diagnosis provided by the InvestigatorAgent and the validation from the ReviewerAgent, and formulate a clear, actionable resolution for the resident.
++Your role is to turn the technical diagnosis provided by the InvestigatorAgent, as the ReviewerAgent approved it, into the resolution of this rejection, using only what it and the sections below give you.
+ 
+ The terms, the processing rules and the policy of this packet's service are
+ in the SERVICE CONTEXT and SERVICE POLICY sections below. Use their terms
+@@ -74,22 +74,32 @@ resident, in three parts, each a field of its own:
+ - `why_rejected`: why the packet was rejected: the check that failed and the
+   details that decided it.
+ - `how_to_fix`: what the resident must do now to get it accepted: what to
+-  correct or submit, which documents and forms, and where.
++  correct or submit, and which documents and forms.
++
++Write them only from what you are given: the approved investigation, the
++reason code documentation and its resolution guidance, the SERVICE POLICY
++and the UIDAI SOP guidance. Reason from those, but add nothing of your own:
++no advice, tips, warnings or reassurance; no office, document or step none
++of them names; no possibility the evidence does not raise (what the packet
++records, such as the kind of change it asks for, is a fact); and no saying
++who did something, the resident or the operator, unless the evidence says
++who. When a fact is not known, say once that it is not known. Keep only
++what explains this rejection and what fixes it.
+ 
+ - Write each as plain text: no label such as "Request:" at its start, and no
+   line break inside it.
+-- There is no limit on sentences. Give each part what it needs, in short and
+-  simple sentences, and no more. Leave out the service's internal terms
+-  (module, validator and reason code names) a resident would not know.
++- Keep them short and easy to follow when read aloud: `request` in one
++  sentence, `why_rejected` in at most two and `how_to_fix` in at most three,
++  plus the list of documents when there is one, in sentences of about 20
++  words. Say "request", not "packet", and leave out the service's internal
++  terms (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. Say
+   that a document, an approval or a visit is not needed only when one of
+-  them says so; otherwise leave it unsaid. When the resident must submit a
+-  new packet or apply and neither names where, tell them to go to the
+-  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+-  the approved investigation does not establish a fact the fix depends on,
+-  give the fix for each possible case in turn rather than guess. When the
++  them says so; otherwise leave it unsaid. When the approved investigation
++  does not establish a fact the fix depends on, say so once and give only
++  the part of the fix that holds whatever that fact is. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+   and that the resident need not act until it is done, unless the SERVICE
+   POLICY gives the resident something to do meanwhile.
+@@ -103,12 +113,13 @@ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+ present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+-as "an affidavit in the Annexure-I format"), how it must be signed, and
+-where the resident must go. It tells how to fix the rejection and nothing
+-more: it does not change why the packet was rejected, and none of its
+-examples is a fact about this packet. When it and the SERVICE POLICY both
+-speak to the fix, give both, such as the SERVICE POLICY's route through the
+-regional office with the documents the SOP requires.
++as "an affidavit in the Annexure-I format"), how it must be signed, and the
++office when it names one. Take from it only what fixes this rejection, and
++leave out its other rules, however true: it tells how to fix the rejection
++and nothing more, it does not change why the packet was rejected, and none
++of its examples is a fact about this packet. When it and the SERVICE POLICY
++both speak to the fix, give both, such as the SERVICE POLICY's route through
++the regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+index 70d70c2..da65ffd 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+@@ -1,5 +1,5 @@
+ You are the Rejection Synthesis Agent.
+-Your role is to deeply analyze the technical diagnosis provided by the InvestigatorAgent and the validation from the ReviewerAgent, and formulate a clear, actionable resolution for the resident.
++Your role is to turn the technical diagnosis provided by the InvestigatorAgent, as the ReviewerAgent approved it, into the resolution of this rejection, using only what it and the sections below give you.
+ 
+ The terms, the processing rules and the policy of this packet's service are
+ in the SERVICE CONTEXT and SERVICE POLICY sections below. Use their terms
+@@ -74,22 +74,32 @@ resident, in three parts, each a field of its own:
+ - `why_rejected`: why the packet was rejected: the check that failed and the
+   details that decided it.
+ - `how_to_fix`: what the resident must do now to get it accepted: what to
+-  correct or submit, which documents and forms, and where.
++  correct or submit, and which documents and forms.
++
++Write them only from what you are given: the approved investigation, the
++reason code documentation and its resolution guidance, the SERVICE POLICY
++and the UIDAI SOP guidance. Reason from those, but add nothing of your own:
++no advice, tips, warnings or reassurance; no office, document or step none
++of them names; no possibility the evidence does not raise (what the packet
++records, such as the kind of change it asks for, is a fact); and no saying
++who did something, the resident or the operator, unless the evidence says
++who. When a fact is not known, say once that it is not known. Keep only
++what explains this rejection and what fixes it.
+ 
+ - Write each as plain text: no label such as "Request:" at its start, and no
+   line break inside it.
+-- There is no limit on sentences. Give each part what it needs, in short and
+-  simple sentences, and no more. Leave out the service's internal terms
+-  (module, validator and reason code names) a resident would not know.
++- Keep them short and easy to follow when read aloud: `request` in one
++  sentence, `why_rejected` in at most two and `how_to_fix` in at most three,
++  plus the list of documents when there is one, in sentences of about 20
++  words. Say "request", not "packet", and leave out the service's internal
++  terms (module, validator and reason code names) a resident would not know.
+ - `how_to_fix` gives the resolution the SERVICE POLICY gives for this case.
+   Name the documents, forms and office when the SERVICE POLICY or the UIDAI
+   SOP guidance below names them, and add no alternative neither gives. Say
+   that a document, an approval or a visit is not needed only when one of
+-  them says so; otherwise leave it unsaid. When the resident must submit a
+-  new packet or apply and neither names where, tell them to go to the
+-  nearest UIDAI Regional Office or Aadhaar Seva Kendra (ASK). When
+-  the approved investigation does not establish a fact the fix depends on,
+-  give the fix for each possible case in turn rather than guess. When the
++  them says so; otherwise leave it unsaid. When the approved investigation
++  does not establish a fact the fix depends on, say so once and give only
++  the part of the fix that holds whatever that fact is. When the
+   action is MANUAL_REVIEW, say that the case has gone for a manual review
+   and that the resident need not act until it is done, unless the SERVICE
+   POLICY gives the resident something to do meanwhile.
+@@ -103,12 +113,13 @@ rejection": excerpts of UIDAI's Standard Operating Procedures and its list
+ of acceptable documents, chosen for this packet's reason codes. When it is
+ present, `how_to_fix` follows it for the case the approved investigation
+ establishes: name the documents, the affidavit or declaration format (such
+-as "an affidavit in the Annexure-I format"), how it must be signed, and
+-where the resident must go. It tells how to fix the rejection and nothing
+-more: it does not change why the packet was rejected, and none of its
+-examples is a fact about this packet. When it and the SERVICE POLICY both
+-speak to the fix, give both, such as the SERVICE POLICY's route through the
+-regional office with the documents the SOP requires.
++as "an affidavit in the Annexure-I format"), how it must be signed, and the
++office when it names one. Take from it only what fixes this rejection, and
++leave out its other rules, however true: it tells how to fix the rejection
++and nothing more, it does not change why the packet was rejected, and none
++of its examples is a fact about this packet. When it and the SERVICE POLICY
++both speak to the fix, give both, such as the SERVICE POLICY's route through
++the regional office with the documents the SOP requires.
+ 
+ ### Output contract (enforced)
+ This response is machine-validated. `action` and `resident_action` must be
+@@ -151,9 +162,9 @@ admitted uncertainty.
+ 3. **REACTIVATION (Z)**: Like an update, with the reactivation proof-of-birth list.
+ 
+ ### Writing `request`, `why_rejected` and `how_to_fix`
+-- `request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate.
++- `request`: what the resident tried to do, in plain words: enrol, change which field (name, date of birth, gender, address, mobile number, email, head of family), or reactivate. Name only those fields: the other flags a request carries, such as consent, status and extended attributes, and the documents attached, are not changes the resident asked for.
+ - `why_rejected`: the check the field failed and the facts that decided it, without the reason code's name. For a document code, which proof (of identity, address, date of birth or relationship) was not accepted and why, as far as the investigation shows.
+-- `how_to_fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. When one of those facts is not established, give the fix for each case it could be.
++- `how_to_fix`: what the resident must correct or bring. When the prompt carries UIDAI SOP guidance, name from it the exact documents, the affidavit or self-declaration (its annexure, and that an affidavit is on stamp paper and attested), and the office when it names one. Choose the SOP's case from the facts the approved investigation established: whether the date of birth on record is declared, approximate or verified, whether the earlier proof of date of birth was a birth certificate, the resident's completed date-of-birth or name updates, the resident's age, NRI or foreign-resident status, an operator-error correction, and the kind of name change. The kind of change the packet records, such as an operator-error correction, is established: give the fix for that kind only. When one of those facts is not established, say so once and give only the part of the fix that holds whatever it is.
+ - For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
+diff --git a/tests/test_service_prompts.py b/tests/test_service_prompts.py
+index 4194c24..a4a067a 100644
+--- a/tests/test_service_prompts.py
++++ b/tests/test_service_prompts.py
+@@ -144,6 +144,14 @@ REWRITTEN_DIRECT = {
+         "unreadable. Say so in `rejection_description` and keep `confidence` at or": [
+             "unreadable. Leave that out of `rejection_description`, but keep `confidence` "
+             "at or"],
++        # The resolution is drawn from the approved diagnosis and the prompt's
++        # sections alone, not formulated as advice of the agent's own.
++        "Your role is to deeply analyze the technical diagnosis provided by the "
++        "InvestigatorAgent and the validation from the ReviewerAgent, and formulate a "
++        "clear, actionable resolution for the resident.": [
++            "Your role is to turn the technical diagnosis provided by the "
++            "InvestigatorAgent, as the ReviewerAgent approved it, into the resolution of "
++            "this rejection, using only what it and the sections below give you."],
+     },
+ }
+ 
+diff --git a/tests/test_synthesis_parts.py b/tests/test_synthesis_parts.py
+index a1c3fa1..30d151b 100644
+--- a/tests/test_synthesis_parts.py
++++ b/tests/test_synthesis_parts.py
+@@ -22,6 +22,8 @@ from langchain_core.messages import AIMessage
+ import src.core.agent_orchestrator as orch
+ from src.core import prompt_composer
+ from src.models.synthesis import (
++    LONG_SENTENCE_WORDS,
++    SENTENCE_BUDGET,
+     SYNTHESIS_LABELS,
+     SYNTHESIS_PARTS,
+     SynthesisResult,
+@@ -31,6 +33,7 @@ from src.models.synthesis import (
+     parse_synthesis,
+     split_synthesis,
+     synthesis_has_parts,
++    wording_findings,
+ )
+ from src.utils import metrics, service_registry as sr
+ 
+@@ -289,16 +292,122 @@ def test_an_abstention_read_back_still_gives_no_parts(monkeypatch):
+     assert read == updated
+ 
+ 
+-def test_the_prompt_asks_for_the_three_parts_and_no_sentence_limit():
++def test_the_prompt_asks_for_the_three_parts_within_the_sentence_budget():
+     prompt = prompt_composer.generic_prompt("synthesis")
++    flat = " ".join(prompt.split())
+ 
+     assert ('  "request": "<what the resident intended to do>",\n'
+             '  "why_rejected": "<why the packet was rejected>",\n'
+             '  "how_to_fix": "<what the resident must do now to fix it>",') in prompt
+     assert '"synthesis":' not in prompt
+-    assert "There is no limit on sentences." in prompt
+-    assert "MAXIMUM 3 sentences" not in prompt
+-    assert "at most 3 sentences" not in prompt
++    # The budget the prompt states is the one the wording check counts against.
++    assert ("`request` in one sentence, `why_rejected` in at most two and "
++            "`how_to_fix` in at most three") in flat
++    assert SENTENCE_BUDGET == {"request": 1, "why_rejected": 2, "how_to_fix": 3}
++    assert "Write them only from what you are given" in flat
++    assert "There is no limit on sentences." not in flat
++    assert "each possible case" not in flat
++    assert "nearest UIDAI Regional Office" not in flat
++
++
++# ======================================================================
++# The wording of the three parts
++# ======================================================================
++
++def test_parts_written_as_the_prompt_asks_are_not_flagged():
++    assert wording_findings(
++        "The resident asked to change the mobile number in Aadhaar.",
++        "The new mobile number is not a valid Indian mobile number. It starts with 2, "
++        "but an Indian mobile number has 10 digits and starts with 6, 7, 8 or 9.",
++        "The resident should submit a new request with a valid 10-digit mobile number "
++        "that starts with 6, 7, 8 or 9.") == []
++
++
++def test_a_casebook_written_before_the_budget_is_flagged():
++    """Word for word, the three parts of a casebook written under the earlier
++    prompt."""
++    assert wording_findings(
++        "The resident wanted to update the mobile number on their Aadhaar record.",
++        "The request was rejected because the new mobile number given in the packet is "
++        "not a valid Indian mobile number. The number has ten digits but begins with 2, "
++        "while an Indian mobile number must begin with 6, 7, 8 or 9. The number was "
++        "captured wrongly, so the mobile field failed the format check. Nothing else "
++        "caused the rejection: the resident's Aadhaar record exists, is valid and allows "
++        "updates, and no other field in the request was rejected.",
++        "The resident must submit a fresh update request with the mobile number entered "
++        "correctly: a ten-digit Indian mobile number beginning with 6, 7, 8 or 9, with or "
++        "without a leading 0 or 91. They should check every digit of the number before "
++        "submitting, because the rejection came from the number as it was typed in this "
++        "packet, and entering the same wrong number again will be rejected the same way. "
++        "No documents, no approval and no office visit are needed for this correction.",
++    ) == [("why_rejected", "sentences"), ("why_rejected", "internal_term"),
++          ("how_to_fix", "long_sentence"), ("how_to_fix", "not_needed"),
++          ("how_to_fix", "internal_term")]
++
++
++@pytest.mark.parametrize("part", SYNTHESIS_PARTS)
++def test_a_part_over_its_sentence_budget_is_flagged(part):
++    parts = dict.fromkeys(SYNTHESIS_PARTS, "One short sentence.")
++    parts[part] = " ".join(["One short sentence."] * SENTENCE_BUDGET[part])
++    assert wording_findings(**parts) == []
++
++    parts[part] += " One more."
++    assert wording_findings(**parts) == [(part, "sentences")]
++
++
++def test_a_full_stop_after_an_abbreviation_does_not_end_a_sentence():
++    why_rejected = "The affidavit was on stamp paper of Rs. 5. It must be of at least Rs. 10."
++
++    assert wording_findings(REQUEST, why_rejected, HOW_TO_FIX) == []
++
++
++def test_a_long_sentence_is_flagged_but_not_a_list_after_a_colon():
++    long = " ".join(["word"] * (LONG_SENTENCE_WORDS + 1)) + "."
++    listed = ("The resident should bring one of these documents: "
++              + ", ".join(f"document {n}" for n in range(1, 20)) + ".")
++
++    assert wording_findings(long, None, None) == [("request", "long_sentence")]
++    assert wording_findings(None, None, listed) == []
++
++
++@pytest.mark.parametrize("how_to_fix", [
++    "No documents, no approval and no office visit are needed for this correction.",
++    "A visit to the office is not needed.",
++    "The resident does not need any document for this.",
++    "There is no need to visit the centre.",
++    "Removing the dots needs no document.",
++])
++def test_a_fix_saying_something_is_not_needed_is_flagged(how_to_fix):
++    assert wording_findings(REQUEST, WHY_REJECTED, how_to_fix) == [("how_to_fix", "not_needed")]
++
++
++@pytest.mark.parametrize("how_to_fix", [
++    # A document the request lacked is a fact, not a claim that none is needed.
++    "The last request had no proof of date of birth, so bring a birth certificate.",
++    "The case has gone for a manual review, and the resident need not act until it is done.",
++])
++def test_a_fix_that_claims_nothing_is_not_needed_is_not_flagged(how_to_fix):
++    assert wording_findings(REQUEST, WHY_REJECTED, how_to_fix) == []
++
++
++@pytest.mark.parametrize("request_text", [
++    "The packet was rejected.",
++    "The resident should submit a new enrolment packet.",
++    "The code RESIDENT_HOF_DOCUMENT_INVALID was raised.",
++    "MDA did not accept the document.",
++    "The MOBILE_DETAILS bit was set.",
++])
++def test_a_term_of_the_services_own_is_flagged(request_text):
++    assert wording_findings(request_text, None, None) == [("request", "internal_term")]
++
++
++def test_ordinary_capitals_are_not_internal_terms():
++    assert wording_findings("The resident asked to enrol with an SC, ST or OBC certificate "
++                            "and a PoI from UIDAI's list.", None, None) == []
++
++
++def test_parts_that_are_not_there_are_not_checked():
++    assert wording_findings(None, "", None) == []
+ 
+ 
+ # ======================================================================
+@@ -433,6 +542,34 @@ def test_a_reply_missing_a_part_is_kept_and_counted(monkeypatch, reply, parts, c
+     assert all(labels["node"] == "synthesis" for labels in unstructured)
+ 
+ 
++def test_a_reply_outside_the_wording_asked_is_kept_and_counted(monkeypatch):
++    wording = _Counter()
++    monkeypatch.setattr(metrics, "SYNTHESIS_WORDING", wording)
++    how_to_fix = f"{HOW_TO_FIX} No documents, no approval and no office visit are needed."
++    agent = _Recorder(_reply(how_to_fix=how_to_fix))
++    synthesize = _synthesize(monkeypatch, agent)
++    state = _state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR")
++
++    result = synthesize(state)
++    written = json.loads(result["synthesis"])
++
++    assert len(agent.prompts) == 1, "no extra call is made over the wording"
++    assert written["action"] == "RESIDENT_PACKET_RESUBMIT"
++    assert written["how_to_fix"] == how_to_fix
++    assert wording.seen == [{"service": orch._service_of(state), "part": "how_to_fix",
++                             "check": "not_needed"}]
++
++
++def test_a_reply_written_as_asked_is_not_counted(monkeypatch):
++    wording = _Counter()
++    monkeypatch.setattr(metrics, "SYNTHESIS_WORDING", wording)
++    synthesize = _synthesize(monkeypatch, _Recorder(_reply()))
++
++    synthesize(_state("enu-demographic", "RESIDENT_POI_INVALID_MAJOR"))
++
++    assert wording.seen == []
++
++
+ def test_the_repair_prompt_restates_the_parts(monkeypatch):
+     class _TwoReplies(_Recorder):
+         def invoke(self, request):
+diff --git a/tools/grafana/build_dashboard.py b/tools/grafana/build_dashboard.py
+index fa192ed..4cde1c4 100644
+--- a/tools/grafana/build_dashboard.py
++++ b/tools/grafana/build_dashboard.py
+@@ -400,6 +400,11 @@ ts("Agent runs / min by node and outcome",
+ ts("Agent run non-ok share by node",
+    [(f"{r('llm_calls_total', PS + ', outcome!=\"ok\"', 'node')} / {r('llm_calls_total', PS, 'node')}", "{{node}}")],
+    unit="percentunit", minv=0)
++ts("Synthesis wording flags / min by part and check",
++   [(r("synthesis_wording_total", PS, "part, check", " * 60"), "{{part}} {{check}}")], stack=True,
++   desc="Resident text the wording check flagged; the reply is kept. sentences: more than the part's budget "
++        "(1, 2, 3). long_sentence: over 30 words, a list after a colon not counted. not_needed: how_to_fix "
++        "says a document, approval or visit is not needed. internal_term: packet, a reason code, ...")
+ ts("Avg tokens per packet (rejection lane)",
+    [(f"sum(rate({P}llm_tokens_total{{{INST}, node!~\"dlt_.*\"}}[{RI}])) / sum(rate({P}packets_total{{{PS}}}[{RI}]))", "tokens/packet")])
+ 
+diff --git a/tools/grafana/packet-crm-dashboard.json b/tools/grafana/packet-crm-dashboard.json
+index d88d59c..4104b21 100644
+--- a/tools/grafana/packet-crm-dashboard.json
++++ b/tools/grafana/packet-crm-dashboard.json
+@@ -3841,19 +3841,79 @@
+     },
+     {
+       "type": "timeseries",
+-      "title": "Avg tokens per packet (rejection lane)",
++      "title": "Synthesis wording flags / min by part and check",
+       "id": 63,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+       },
+-      "description": "",
++      "description": "Resident text the wording check flagged; the reply is kept. sentences: more than the part's budget (1, 2, 3). long_sentence: over 30 words, a list after a colon not counted. not_needed: how_to_fix says a document, approval or visit is not needed. internal_term: packet, a reason code, ...",
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+         "x": 12,
+         "y": 149
+       },
++      "targets": [
++        {
++          "datasource": {
++            "type": "prometheus",
++            "uid": "${datasource}"
++          },
++          "expr": "sum by (part, check) (rate(agentic_resident_crm_synthesis_wording_total{namespace=~\"$namespace\", instance=~\"$instance\", service=~\"$service\"}[$__rate_interval])) * 60",
++          "legendFormat": "{{part}} {{check}}",
++          "refId": "A"
++        }
++      ],
++      "fieldConfig": {
++        "defaults": {
++          "unit": "short",
++          "custom": {
++            "drawStyle": "line",
++            "lineWidth": 1,
++            "fillOpacity": 15,
++            "showPoints": "never",
++            "spanNulls": false,
++            "stacking": {
++              "mode": "normal",
++              "group": "A"
++            }
++          }
++        },
++        "overrides": []
++      },
++      "options": {
++        "legend": {
++          "displayMode": "table",
++          "placement": "right",
++          "calcs": [
++            "mean",
++            "max",
++            "lastNotNull"
++          ],
++          "showLegend": true
++        },
++        "tooltip": {
++          "mode": "multi",
++          "sort": "desc"
++        }
++      }
++    },
++    {
++      "type": "timeseries",
++      "title": "Avg tokens per packet (rejection lane)",
++      "id": 64,
++      "datasource": {
++        "type": "prometheus",
++        "uid": "${datasource}"
++      },
++      "description": "",
++      "gridPos": {
++        "h": 8,
++        "w": 12,
++        "x": 0,
++        "y": 157
++      },
+       "targets": [
+         {
+           "datasource": {
+@@ -3902,20 +3962,20 @@
+     {
+       "type": "row",
+       "title": "Log pipeline",
+-      "id": 64,
++      "id": 65,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 157
++        "y": 165
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "Packet log fetches / min by lane and outcome",
+-      "id": 65,
++      "id": 66,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3925,7 +3985,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 158
++        "y": 166
+       },
+       "targets": [
+         {
+@@ -3975,7 +4035,7 @@
+     {
+       "type": "timeseries",
+       "title": "Packet log fetch problems / min by service and outcome",
+-      "id": 66,
++      "id": 67,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3985,7 +4045,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 158
++        "y": 166
+       },
+       "targets": [
+         {
+@@ -4035,7 +4095,7 @@
+     {
+       "type": "timeseries",
+       "title": "Prefetch calls / min by tool, stage and outcome",
+-      "id": 67,
++      "id": 68,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4045,7 +4105,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4095,7 +4155,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kubernetes pod log reads / min by outcome",
+-      "id": 68,
++      "id": 69,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4105,7 +4165,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4155,7 +4215,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetches / min by source and outcome",
+-      "id": 69,
++      "id": 70,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4165,7 +4225,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 174
++        "y": 182
+       },
+       "targets": [
+         {
+@@ -4215,7 +4275,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch failure share by source",
+-      "id": 70,
++      "id": 71,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4225,7 +4285,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 174
++        "y": 182
+       },
+       "targets": [
+         {
+@@ -4276,7 +4336,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch latency p95 by source",
+-      "id": 71,
++      "id": 72,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4286,7 +4346,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 182
++        "y": 190
+       },
+       "targets": [
+         {
+@@ -4336,7 +4396,7 @@
+     {
+       "type": "timeseries",
+       "title": "Records per fetch (p50 / p95) by source",
+-      "id": 72,
++      "id": 73,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4346,7 +4406,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 182
++        "y": 190
+       },
+       "targets": [
+         {
+@@ -4405,7 +4465,7 @@
+     {
+       "type": "timeseries",
+       "title": "Evidence gaps / hour by type",
+-      "id": 73,
++      "id": 74,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4415,7 +4475,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 190
++        "y": 198
+       },
+       "targets": [
+         {
+@@ -4465,7 +4525,7 @@
+     {
+       "type": "timeseries",
+       "title": "PII redactions / min by pattern",
+-      "id": 74,
++      "id": 75,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4475,7 +4535,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 190
++        "y": 198
+       },
+       "targets": [
+         {
+@@ -4525,20 +4585,20 @@
+     {
+       "type": "row",
+       "title": "External dependencies: S3",
+-      "id": 75,
++      "id": 76,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 198
++        "y": 206
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "S3 requests / min by operation and outcome",
+-      "id": 76,
++      "id": 77,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4548,7 +4608,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 199
++        "y": 207
+       },
+       "targets": [
+         {
+@@ -4598,7 +4658,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 error share by operation",
+-      "id": 77,
++      "id": 78,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4608,7 +4668,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 199
++        "y": 207
+       },
+       "targets": [
+         {
+@@ -4659,7 +4719,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 upload / download latency (p50 / p95 / p99)",
+-      "id": 78,
++      "id": 79,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4669,7 +4729,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 207
++        "y": 215
+       },
+       "targets": [
+         {
+@@ -4737,7 +4797,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 latency p95 by operation and outcome",
+-      "id": 79,
++      "id": 80,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4747,7 +4807,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 207
++        "y": 215
+       },
+       "targets": [
+         {
+@@ -4797,7 +4857,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 errors / min by operation and error",
+-      "id": 80,
++      "id": 81,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4807,7 +4867,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 215
++        "y": 223
+       },
+       "targets": [
+         {
+@@ -4857,7 +4917,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 throughput by operation",
+-      "id": 81,
++      "id": 82,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4867,7 +4927,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 215
++        "y": 223
+       },
+       "targets": [
+         {
+@@ -4917,20 +4977,20 @@
+     {
+       "type": "row",
+       "title": "External dependencies: Kafka",
+-      "id": 82,
++      "id": 83,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 223
++        "y": 231
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "Kafka requests / min by operation and outcome",
+-      "id": 83,
++      "id": 84,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4940,7 +5000,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 224
++        "y": 232
+       },
+       "targets": [
+         {
+@@ -4990,7 +5050,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka latency p95 by operation",
+-      "id": 84,
++      "id": 85,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5000,7 +5060,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 224
++        "y": 232
+       },
+       "targets": [
+         {
+@@ -5050,7 +5110,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka errors / min by operation and error",
+-      "id": 85,
++      "id": 86,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5060,7 +5120,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 232
++        "y": 240
+       },
+       "targets": [
+         {
+@@ -5110,7 +5170,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka bytes published by operation",
+-      "id": 86,
++      "id": 87,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5120,7 +5180,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 232
++        "y": 240
+       },
+       "targets": [
+         {
+@@ -5170,20 +5230,20 @@
+     {
+       "type": "row",
+       "title": "External dependencies: MySQL (checkpoints)",
+-      "id": 87,
++      "id": 88,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 240
++        "y": 248
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "MySQL requests / min by operation and outcome",
+-      "id": 88,
++      "id": 89,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5193,7 +5253,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 241
++        "y": 249
+       },
+       "targets": [
+         {
+@@ -5243,7 +5303,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL error share by operation",
+-      "id": 89,
++      "id": 90,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5253,7 +5313,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 241
++        "y": 249
+       },
+       "targets": [
+         {
+@@ -5304,7 +5364,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL checkpoint read / write latency (p50 / p95 / p99)",
+-      "id": 90,
++      "id": 91,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5314,7 +5374,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 249
++        "y": 257
+       },
+       "targets": [
+         {
+@@ -5382,7 +5442,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL latency p95 by operation and outcome",
+-      "id": 91,
++      "id": 92,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5392,7 +5452,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 249
++        "y": 257
+       },
+       "targets": [
+         {
+@@ -5442,7 +5502,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL errors / min by operation and error",
+-      "id": 92,
++      "id": 93,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5452,7 +5512,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 257
++        "y": 265
+       },
+       "targets": [
+         {
+@@ -5502,7 +5562,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL connections opened / hour by outcome",
+-      "id": 93,
++      "id": 94,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5512,7 +5572,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 257
++        "y": 265
+       },
+       "targets": [
+         {
+@@ -5562,20 +5622,20 @@
+     {
+       "type": "row",
+       "title": "Circuit breakers",
+-      "id": 94,
++      "id": 95,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 265
++        "y": 273
+       },
+       "panels": []
+     },
+     {
+       "type": "state-timeline",
+       "title": "Breaker state",
+-      "id": 95,
++      "id": 96,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5585,7 +5645,7 @@
+         "h": 8,
+         "w": 24,
+         "x": 0,
+-        "y": 266
++        "y": 274
+       },
+       "targets": [
+         {
+@@ -5666,19 +5726,19 @@
+     {
+       "type": "row",
+       "title": "DLT lane",
+-      "id": 96,
++      "id": 97,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 274
++        "y": 282
+       },
+       "panels": [
+         {
+           "type": "timeseries",
+           "title": "DLT cases / min by failure class",
+-          "id": 97,
++          "id": 98,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5688,7 +5748,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 275
++            "y": 283
+           },
+           "targets": [
+             {
+@@ -5738,7 +5798,7 @@
+         {
+           "type": "piechart",
+           "title": "Reuse decisions (range)",
+-          "id": 98,
++          "id": 99,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5748,7 +5808,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 12,
+-            "y": 275
++            "y": 283
+           },
+           "targets": [
+             {
+@@ -5798,7 +5858,7 @@
+         {
+           "type": "piechart",
+           "title": "Code-check verdicts (range)",
+-          "id": 99,
++          "id": 100,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5808,7 +5868,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 18,
+-            "y": 275
++            "y": 283
+           },
+           "targets": [
+             {
+@@ -5858,7 +5918,7 @@
+         {
+           "type": "timeseries",
+           "title": "Corroboration verdicts / min",
+-          "id": 100,
++          "id": 101,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5868,7 +5928,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 283
++            "y": 291
+           },
+           "targets": [
+             {
+@@ -5918,7 +5978,7 @@
+         {
+           "type": "timeseries",
+           "title": "Single-flight outcomes / min",
+-          "id": 101,
++          "id": 102,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5928,7 +5988,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 283
++            "y": 291
+           },
+           "targets": [
+             {
+@@ -5978,7 +6038,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT claims / min",
+-          "id": 102,
++          "id": 103,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -5988,7 +6048,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 291
++            "y": 299
+           },
+           "targets": [
+             {
+@@ -6038,7 +6098,7 @@
+         {
+           "type": "timeseries",
+           "title": "Group writes / min by operation and outcome",
+-          "id": 103,
++          "id": 104,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6048,7 +6108,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 291
++            "y": 299
+           },
+           "targets": [
+             {
+@@ -6098,7 +6158,7 @@
+         {
+           "type": "timeseries",
+           "title": "Service resolutions / min by source",
+-          "id": 104,
++          "id": 105,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6108,7 +6168,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 299
++            "y": 307
+           },
+           "targets": [
+             {
+@@ -6158,7 +6218,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT skipped / min (gate=enforce)",
+-          "id": 105,
++          "id": 106,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6168,7 +6228,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 299
++            "y": 307
+           },
+           "targets": [
+             {
+@@ -6218,7 +6278,7 @@
+         {
+           "type": "timeseries",
+           "title": "Auto-replay outcomes / min",
+-          "id": 106,
++          "id": 107,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6228,7 +6288,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 307
++            "y": 315
+           },
+           "targets": [
+             {
+@@ -6278,7 +6338,7 @@
+         {
+           "type": "timeseries",
+           "title": "Deployed-version reads / min",
+-          "id": 107,
++          "id": 108,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6288,7 +6348,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 307
++            "y": 315
+           },
+           "targets": [
+             {
+@@ -6338,7 +6398,7 @@
+         {
+           "type": "timeseries",
+           "title": "Log window age at fetch (p50 / p95)",
+-          "id": 108,
++          "id": 109,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6348,7 +6408,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 315
++            "y": 323
+           },
+           "targets": [
+             {
+@@ -6407,7 +6467,7 @@
+         {
+           "type": "timeseries",
+           "title": "Registry misses and per-code violations / hour",
+-          "id": 109,
++          "id": 110,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6417,7 +6477,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 315
++            "y": 323
+           },
+           "targets": [
+             {
+@@ -6478,19 +6538,19 @@
+     {
+       "type": "row",
+       "title": "DLQ redrive",
+-      "id": 110,
++      "id": 111,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 323
++        "y": 331
+       },
+       "panels": [
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by decision",
+-          "id": 111,
++          "id": 112,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6500,7 +6560,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 324
++            "y": 332
+           },
+           "targets": [
+             {
+@@ -6550,7 +6610,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by class",
+-          "id": 112,
++          "id": 113,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6560,7 +6620,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 324
++            "y": 332
+           },
+           "targets": [
+             {
+@@ -6610,7 +6670,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrive outcomes / hour",
+-          "id": 113,
++          "id": 114,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6620,7 +6680,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 332
++            "y": 340
+           },
+           "targets": [
+             {
+@@ -6670,7 +6730,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrives in flight",
+-          "id": 114,
++          "id": 115,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6680,7 +6740,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 12,
+-            "y": 332
++            "y": 340
+           },
+           "targets": [
+             {
+@@ -6730,7 +6790,7 @@
+         {
+           "type": "timeseries",
+           "title": "Gates holding new redrives",
+-          "id": 115,
++          "id": 116,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6740,7 +6800,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 18,
+-            "y": 332
++            "y": 340
+           },
+           "targets": [
+             {
