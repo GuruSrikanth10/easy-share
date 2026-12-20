@@ -1,0 +1,1850 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 35e2cac..70cbc92 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -289,7 +289,9 @@ flowchart TD
+ 
+     A["fetch_and_persist_logs<br/>tool_registry.py"] --> EN{"ENABLE_LOG_FETCHING?"}
+     EN -->|false| DIS["logs = 'Log fetching disabled.'<br/>persisted verbatim"]
+-    EN -->|true| CHAIN["reduce_logs, then fetch_with_fallback<br/>over the LOG_SOURCE chain"]
++    EN -->|true| PACKOFF{"the pack's<br/>logs.rejection false?"}
++    PACKOFF -->|yes| OFF["logs = 'Logs are not fetched for this service.'<br/>persisted verbatim, nothing fetched"]
++    PACKOFF -->|no| CHAIN["reduce_logs, then fetch_with_fallback<br/>over the LOG_SOURCE chain"]
+ 
+     subgraph K8S["Kubernetes source -- sources/k8s/"]
+         CHAIN --> BRK{"k8s_breaker open?<br/>3 failures / 60s"}
+@@ -394,7 +396,10 @@ flowchart TD
+ > The DB rule and the documentation still explain the rejection, so these are
+ > not the gap ceiling; the defaults match the DLT lane's
+ > `DLT_LOGS_UNAVAILABLE_CEILING` / `DLT_LOGS_SILENT_CEILING`. Where several
+-> apply, the lowest binds.
++> apply, the lowest binds. A service whose pack analyses its rejections
++> without logs (`logs.rejection` false, LOGS_OFF_AND_FIELDS_PLAN.md) gets
++> neither: `classify_logs` reads its placeholder as `off`, the tool results
++> are its evidence by design, and no log ceiling applies.
+ 
+ #### 1.3.3 LangGraph state machine
+ 
+@@ -840,6 +845,8 @@ agentic-resident-crm/
+ │   ├── test_service_rules.py       # Rule source per pack: the rules table, the notes, the case files
+ │   ├── test_service_runbooks.py    # Runbooks and learned rules per service: store, binding, allowlist, scope
+ │   ├── test_service_logs.py        # Logs per service: routing, catalogs, vocabulary, key redaction, audit
++│   ├── test_logs_off.py            # A service analysed without logs (`logs.rejection` false): fetch, prompts, casebook, confidence
++│   ├── test_tool_fields_report.py  # The report of the fields the Investigator asks its tools for
+ │   ├── test_service_pilot.py       # Pilot mode: the gate, no replay tool, casebook flag, accuracy per service
+ │   ├── test_service_dlt.py         # DLT per service: contract, identity, resolution, gate, packs, fingerprint
+ │   ├── test_service_pack_enu_demographic.py # The shipped enu-demographic pack: shape, map and docs,
+@@ -980,6 +987,7 @@ agentic-resident-crm/
+ │   │   ├── pod_split_audit.py      # CLI: packets that logged on two pods of one deployment
+ │   │   ├── eval_harness.py         # CLI: Stage 6 evaluation harness for pipeline accuracy
+ │   │   ├── accuracy_report.py      # CLI: resolution accuracy by service and reason code (runbook and pilot gate)
++│   │   ├── tool_fields_report.py   # CLI: the fields the Investigator asks its tools for, by service, reason code and tool
+ │   │   ├── prune_checkpoints.py    # CLI: SQLite checkpoint pruning utility
+ │   │   ├── prune_casesheets.py     # CLI: Old/orphaned casesheet cleanup
+ │   │   ├── probe_s3_cas.py         # CLI: does this S3 endpoint honour conditional writes?
+@@ -1936,7 +1944,7 @@ Instead of relying on an unpredictable LLM to orchestrate the subagents, the sys
+ 4. **Reviewer Node**: A distinct deep agent, built once at graph-construction time (not per review) and bound to the `complex` LLM tier (the cheaper `simple` tier was declined; section 3.2), that acts as a strict QC validator holding one tool (`add_learning_rule`). The tool no longer closes over the current `event_id`/investigation text per call -- it reads them from a pair of `contextvars.ContextVar`s that `reviewer_node` sets before each invocation, since each packet already runs on its own dedicated thread. `REJECTION_REVIEWER_EVIDENCE` defaults to **true**, so on the direct path it is now given the same evidence the Investigator had -- including what the Investigator's tools returned, as an `Evidence retrieved with tools` section, without which every finding resting on a tool result could only be rejected -- the rule, the enrolment type, the projected payload, the logs, and the stored document -- through `build_review_prompt`, rather than the investigation text alone. It could not otherwise check the citation it most often rejects for, while `ReviewerAgent.md` asked it to do exactly that; setting the variable to false restores the older prompt character for character. It returns `reviewer_path` alongside its verdict.
+ 5. **Conditional Router & Loop Guard**: A pure Python control edge that checks the Reviewer's output via `is_reviewer_approved()`: the first non-empty line, stripped of markdown, must *be* the verdict `APPROVED` -- optionally ending its sentence (`APPROVED.`, `APPROVED! ...`) -- not merely contain it or start with it. A substring match approved "NOT APPROVED"/"DISAPPROVED"; a prefix match approved "APPROVED: NO -- not grounded", "APPROVED? No." and "Approved with corrections: ..."; each is a rejection, as `ReviewerAgent.md` says anything but the one word is. A leading `<think>` block (a model served without a reasoning parser) is skipped. The routing rule is `review_decision()`, shared with the trace's account of each review: approved goes to Synthesis; otherwise, once `retry_count >= MAX_INVESTIGATION_RETRIES` it routes to the `escalate` node (preventing infinite LLM loops), else it loops back to the Investigator Node. A fresh (non-resumed) invocation always starts `retry_count` at 0, on a thread emptied of any earlier run (`invoke_fresh`, section 1.3.4), so a redelivered packet can never resume a stale checkpoint with the retry budget already exhausted, nor a packet run again inherit an old verdict.
+ 6. **Synthesis Node**: The final agent that takes the approved, heavily vetted technical diagnosis and writes its conclusion as the Synthesis contract's JSON: `rejection_description`, `request`, `why_rejected`, `how_to_fix`, `action`, `resident_action` and `confidence`. `synthesis`, the one string the casebook's earlier readers take, is built from the three parts in code (`models/synthesis.with_synthesis_parts`). That conclusion is all the casebook takes from an agent; `routes.py` fills every other field in code, from the payload, the evidence and the graph's state (section 3.8). It holds the `queue_for_replay` tool, except for a pilot service's packet, whose Synthesis is built without it (section 3.2.3, Phase 7). In shadow mode, it also compares its output to the runbook's pre-built resolution and logs a warning on any `action` divergence. When `REJECTION_SYNTHESIS_DOC_GUIDANCE=true` **and** the stored document both hit and carries `resolution_guidance`, the prompt gains a `### Resolution guidance from the reason code documentation` section holding those `- action: X | resident_action: Y | when: Z` lines; the validator has already checked the values against `ACTIONS` and `RESIDENT_ACTIONS`, so the model is never offered an action the contract would then reject. It has its own switch, **off by default**, so its effect on the chosen action can be measured apart from everything else the documentation changes. The repair prompt is untouched.
+-7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence: `evidence.log_path`, `evidence.log_gaps_banner` and `evidence.log_coverage`. `log_path` records the **relative** name of the artifact that already holds the trace, so the evidence travels with the casebook and resolves identically on local disk and on S3. That name comes from the graph's `logs_artifact` state field: `fetch_logs_node` sets it to the name it read the trace from, `"fetched_logs.txt"` or `"fetched_logs.txt.zst"` (section 3.8), and `filter_logs_node` overwrites it with `"filtered_logs.txt"` once that artifact is successfully written (on a failed write the pointer stays on the fetched trace, which exists and holds a superset, rather than naming a key nothing wrote). A checkpoint resumed from state serialised before the field existed falls back to `"fetched_logs.txt"`, the only name that build wrote. There is no size threshold and no truncation: whatever was fetched is persisted whole. When no logs were obtained (or `ENABLE_LOG_FETCHING=false`), `log_path` is the literal string `"No logs found"` and `log_gaps_banner` is `null`.
++7. **Log Processor**: After the graph completes, `routes.py` writes the final casebook's log evidence: `evidence.log_path`, `evidence.log_gaps_banner` and `evidence.log_coverage`. `log_path` records the **relative** name of the artifact that already holds the trace, so the evidence travels with the casebook and resolves identically on local disk and on S3. That name comes from the graph's `logs_artifact` state field: `fetch_logs_node` sets it to the name it read the trace from, `"fetched_logs.txt"` or `"fetched_logs.txt.zst"` (section 3.8), and `filter_logs_node` overwrites it with `"filtered_logs.txt"` once that artifact is successfully written (on a failed write the pointer stays on the fetched trace, which exists and holds a superset, rather than naming a key nothing wrote). A checkpoint resumed from state serialised before the field existed falls back to `"fetched_logs.txt"`, the only name that build wrote. There is no size threshold and no truncation: whatever was fetched is persisted whole. When no logs were obtained (or `ENABLE_LOG_FETCHING=false`, or the packet's pack analyses its rejections without logs), `log_path` is the literal string `"No logs found"` and `log_gaps_banner` is `null`; `filter_logs_node` makes no LogFilter call for any of these.
+ 
+    > **Nothing is written here.** This step used to `save_artifact(event_id, "supported_logs.txt", ...)` from the final graph state. That state is only ever the content of `fetched_logs.txt`, or of `filtered_logs.txt` when the LogFilter replaced it, so the write produced a byte-for-byte duplicate of an object already in the store -- and nothing ever read the duplicate back. `reduce_logs` had the same shape: it wrote `reduced_logs.txt` and then returned the identical string, which both production callers persist themselves as `fetched_logs.txt` (`fetch_and_persist_logs` in the rejection lane, `dlt_routes` in the DLT lane). Both writes are gone. A rejected packet's S3 prefix therefore holds `fetched_logs.txt` as the single canonical reduced trace, and `filtered_logs.txt` only when `ENABLE_LOG_FILTER_AGENT=true` -- five log objects down to two (section 3.8), beside the Kubernetes source's own snapshot. `reduced_logs.txt` is deliberately still listed in `prune_casesheets.LOG_ARTEFACTS` so cases written before this change are still cleaned up. The field was always a locator rather than the text, so no reader changes. The `gaps` field carries the evidence-gap banner lifted out of the raw trace (matched on `BANNER_HEADER`/`BANNER_FOOTER` from `k8s/gaps.py`) so operators retain the incompleteness warning without inline clutter.
+ 
+@@ -2387,7 +2395,15 @@ Elasticsearch logs for the payload (`fetch_and_persist_logs` in
+ `fetch_logs_for` call `fetch_logs_node` used to run itself), persists the
+ result to `CasebookStorage` as `fetched_logs.txt`, writes a non-terminal
+ `LOGS_FETCHED` status, and republishes the payload onto the analysis queue.
+-It touches neither the LangGraph agent nor its checkpointer. It is
++It touches neither the LangGraph agent nor its checkpointer. A packet whose
++pack sets `logs.rejection` to false (enu-demographic since 2026-12-20,
++LOGS_OFF_AND_FIELDS_PLAN.md) has nothing fetched: `fetch_and_persist_logs`
++persists the placeholder `Logs are not fetched for this service.`
++(`synthesis.LOGS_OFF_FOR_SERVICE`) and counts the outcome `off_for_service`;
++the stage still resolves the service, applies the gate, writes the status and
++publishes, as for any packet. `ENABLE_LOG_FETCHING=false` still switches
++every fetch off first. Only the rejection lane reads the key: the DLT lane
++searches the pack's `logs` section as before. It is
+ idempotent on redelivery: an already-terminal event is skipped entirely, an
+ already-fetched event reuses the persisted artifact instead of re-fetching,
+ and it never overwrites a `status.json` that has already advanced to
+@@ -2415,8 +2431,10 @@ and a packet with no refId are `gap`, `tool_error`, `call_failed`,
+ as before whatever the tools do. Counted by
+ `agentic_resident_crm_prefetch_calls_total{service, tool, stage, outcome}`;
+ each call is an "Agent tool call" log line with role `prefetch`.
+-`enu-demographic` prefetches `demo_get_packet_details`, the packet as it was
+-submitted.
++No shipped pack prefetches anything since 2026-12-20: enu-demographic's
++Investigator calls `demo_get_packet_details` itself, naming the fields it
++needs (LOGS_OFF_AND_FIELDS_PLAN.md D4), a call the prefetch contract (the
++refId alone) no longer fits. The mechanism stays for a later service.
+ 
+ **`POST /analyze-rejection`** (slow consumer's target): byte-for-byte the
+ same body as `/process-rejection` -- both call the same `_investigate_packet`
+@@ -2550,11 +2568,12 @@ Notes for separate Deployments:
+ - Neither lane's agents are built until the first analysis (`get_agent()`,
+   `get_dlt_agent()`), and only the analysis stage uses this repository's own
+   agent tool server, so the fetch Deployment can set `AGENT_MCP_SERVE=false`
+-  and skip that process. The rejection fetch stage does call the packs'
+-  `prefetch` tools (section 3.11), so the fetch Deployment needs
+-  `AGENT_MCP_SERVERS` naming the server that serves them (samadhaan-db-mcp
+-  for `demo_get_packet_details`), and `NO_PROXY` covering its address: a
+-  server not on loopback is reached through any configured proxy. A
++  and skip that process. The rejection fetch stage calls the packs'
++  `prefetch` tools (section 3.11), when a pack names any -- none of the
++  shipped packs does since 2026-12-20 -- so for such a pack the fetch
++  Deployment needs `AGENT_MCP_SERVERS` naming the server that serves them,
++  and `NO_PROXY` covering its address: a server not on loopback is reached
++  through any configured proxy. A
+   prefetch call reads only what could serve its tool (`mcp_client._locate`):
+   the agents' catalog when it is loaded and lists the tool, else where the
+   tool was found before, else the tools servers one at a time until one
+@@ -3160,6 +3179,7 @@ python3 -m src.tools.record_outcome         # attach a verdict to a completed in
+ python3 -m src.tools.accuracy_report        # accuracy by service and reason code
+ python3 -m src.tools.accuracy_report --service <name>  # one service's (a pilot's promotion gate)
+ python3 -m src.tools.accuracy_report --shadow  # would the shadowed runbook have been right?
++python3 -m src.tools.tool_fields_report --service <name>  # which fields its tools were asked for, per reason code
+ 
+ # Runbooks
+ python3 -m src.tools.build_runbooks --dry-run          # draft generic runbooks from casebooks
+diff --git a/LOGS_OFF_AND_FIELDS_PLAN.md b/LOGS_OFF_AND_FIELDS_PLAN.md
+new file mode 100644
+index 0000000..a27fe5b
+--- /dev/null
++++ b/LOGS_OFF_AND_FIELDS_PLAN.md
+@@ -0,0 +1,476 @@
++# Logs Off per Service, and Packet Details as an Agent Tool -- Implementation Plan
++
++- **Date:** 2026-12-20
++- **Status:** Built on 2026-12-20, not committed. The full suite gives
++  3768 passed, 9 skipped and 1 xfailed (3741 passed before), and ruff is
++  clean. The enu-demographic investigator and reviewer snapshots were
++  regenerated. samadhaan-db-mcp's side is built too (its FIELDS_PLAN.md).
++  Section 5's deploy steps are still to do. The build differs from this plan
++  in three places:
++  - The logs warning (3.1) checks policy.md and synthesis.md as well as
++    investigator.md and reviewer.md, since every rejection role reads
++    policy.md.
++  - investigator.md also says that demo_get_update_history needs the field
++    `packets` for counting DOB updates (L29). Without `packets` that tool
++    returns this_packet alone. policy.md plus investigator.md is now 19,805
++    characters, leaving 195.
++  - Checked end to end on the Mac: a local samadhaan-db-mcp served
++    readPacket from its test fake. Through packet-CRM's own client,
++    enu-demographic's Investigator got all six demo_ tools. A call with
++    fields returned the core, those fields and `not_requested`, and its
++    audit line recorded the fields. An unknown or missing `fields` came
++    back as `tool_error` naming the allowed values.
++- **Scope:**
++  1. A service pack can turn off log fetching for the rejection lane.
++     enu-demographic turns it off. The DLT lane and enu-biometric keep their
++     logs.
++  2. enu-demographic's Investigator calls `demo_get_packet_details` itself,
++     with only the fields it needs. The pipeline stops prefetching it.
++  3. The pack's prompts stop relying on logs. They tell the Investigator how
++     to choose `fields` on all six demo_ tools.
++  4. A report shows which fields the agent asks for, per reason code, so
++     the team can later write stable patterns into the pack as data.
++
++  samadhaan-db-mcp's side (the `fields` argument on all six demo_ tools) is
++  its own plan, `samadhaan-db-mcp/FIELDS_PLAN.md`. Section 5 gives the
++  deploy order of the two.
++- **Rules:** follow `.agents/AGENTS.md`: update ARCHITECTURE.md, use no
++  emojis, and do not commit or push without permission.
++
++## 1. Why
++
++User decisions on 2026-12-18 and 2026-12-20:
++
++- For enu-demographic, the tools give enough evidence and the resident
++  needs no timestamps or pod names. Logs also tie the pipeline to recently
++  rejected packets, because pods keep minutes of logs and an older packet
++  gets a missing-logs banner.
++- The agent decides which resident fields to fetch. The team watches what
++  it asks for and later turns stable patterns into pack data, not code.
++  There is no per-reason-code map in code.
++- The switch is a pack key, not an environment variable. There is no
++  `reason` argument on the tools.
++
++What the logs gave that no tool gives (from the code docs, 2026-12-18):
++
++- MDA "not valid" vs "not active" (13001, 13002, 13005);
++- 16 codes that the documented build cannot raise, where the docs say to
++  find the component in the logs (13004, 13030, 13031, 13044, 13049,
++  13050, 13055, 13062-13064, 13069, 13075, 13076, 13080, 13081, 13085);
++- why the 13077 DGN/ECMP waiver did not apply;
++- dependency fallbacks, for example 13001 is also raised when the Name
++  Match LLM is off.
++
++For these codes the casebook will say that the evidence does not show the
++fact. The prompts in 3.7 make the agents say this instead of guessing.
++
++## 2. Decisions
++
++**D1. The switch is `logs.rejection` in service.json: a boolean, default
++true.**
++
++- It sits in the pack's existing `logs` section. When it is false, the
++  rejection lane fetches no logs for packets analysed with that pack.
++- The DLT lane ignores it and still uses `app_names`, `k8s_match` and
++  `decision_vocabulary`. So does another pack that lists this service
++  under `also_search`.
++- `ENABLE_LOG_FETCHING` stays the global switch. Logs are fetched only
++  when both the global switch and the pack allow it.
++- The pack checked is the one the log search already uses
++  (`scope.service_to_search`). A packet that `record` mode analyses with
++  another pack, and an unscoped packet, are fetched as before.
++
++**D2. "Off" is its own state, not a failure.**
++
++- `fetch_and_persist_logs` writes its own placeholder,
++  `Logs are not fetched for this service.`, to `fetched_logs.txt`. It
++  already writes `Log fetching disabled.` in the same way. A file that
++  exists still means "a fetch was attempted", so neither stage tries
++  again.
++- `classify_logs` gets a fourth state, `off`. It is handled wherever the
++  code checks for the disabled placeholder today (3.6):
++  - the LogFilter node skips it. Otherwise it would spend an LLM call on
++    one line.
++  - the casebook records `log_path: "No logs found"`, as it does for
++    disabled logs. The evidence display service already handles that
++    value, so it needs no change. Tell its team anyway (5.1).
++- The fetch counter gets the outcome `off_for_service`.
++- **No confidence cap for `off`.** The 0.75 `logs_unavailable` cap
++  (`SYNTHESIS_LOGS_UNAVAILABLE_CEILING`) is for logs that should have been
++  there. Here the tool results are the evidence, by design.
++  `SYNTHESIS_CONFIDENCE_THRESHOLD` is 0, so nothing escalates either way
++  today. A cap based on tool gaps is later work (section 6).
++
++**D3. The prompt text for `off` is generic.** The logs section of the
++Investigator's and the Reviewer's prompts says (draft):
++
++> This service's packets are analysed without logs: its service pack does
++> not fetch them. The packet-specific facts come from the payload and the
++> tool results. Where these instructions or the documentation point to
++> the logs, use a tool result that shows the same fact, or say that no
++> evidence here shows it. Do not cite log lines.
++
++- This covers the reason-code documentation too. 76 of enu-demographic's
++  118 entries mention logs, and they stay as they are.
++- The generic prompts already have no-logs rules, and they apply as
++  written:
++  - InvestigatorAgent.md: "state plainly that runtime logs were not
++    available";
++  - ReviewerAgent.md: "do NOT reject the investigation for lacking log
++    citations".
++- No generic prompt file changes, so enu-biometric's prompts stay
++  byte-identical.
++
++**D4. `demo_get_packet_details` moves from `prefetch` to
++`tools.investigator`.**
++
++- `src/core/prefetch.py` stays, unused by the shipped packs. It is generic
++  and a later service may need it. Its contract is a tool that takes
++  `refid` alone. demo_get_packet_details no longer fits that contract once
++  it requires `fields`, so it cannot be listed under `prefetch` again.
++- The Reviewer and Synthesis get no tools. As with every demo_ tool today,
++  the Reviewer reads the Investigator's calls and results under "Evidence
++  retrieved with tools".
++- The result now goes into `tool_evidence`. That list keeps the newest 30
++  records, and the prompt drops the oldest first to fit
++  `AGENT_TOOL_EVIDENCE_MAX_CHARS` (40,000). This is why PREFETCH_PLAN.md D4
++  kept the prefetched packet apart. Here it is acceptable:
++  - with fields chosen, the result is well under the 2 KB of the full
++    fixture;
++  - the Investigator's seven tools (get_request_tracker_status and the six
++    demo_ tools) make far fewer than 30 calls;
++  - a cut list says how many results it left out.
++- Packets in flight at the deploy are handled:
++  - A packet whose fetch stage already saved `prefetched_evidence.json`
++    and is analysed after the deploy: the pack lists no prefetch tool, so
++    `_prefetched_update` returns nothing and the Investigator calls the
++    tool itself.
++  - A packet resumed from a checkpoint that already holds
++    `prefetched_evidence` still shows it. That is harmless.
++- enu-demographic's prompt fingerprint changes:
++  `mcp_client.fingerprint_material` stops hashing the prefetched tool's
++  description.
++
++**D5. The agent chooses the fields, and the prompt frames the choice as
++the scope of the investigation.**
++
++- investigator.md says:
++  - name in `fields` only the result keys that the failed check reads, as
++    the code's documentation and the SERVICE POLICY describe that check;
++  - each tool's core comes back anyway;
++  - call again if another field turns out to be needed.
++- The prompt does not warn that the data is personal. A model told that
++  data is sensitive tends to keep it out of its answer too, and that would
++  fight the casebook's "state every fact" rule.
++- Nothing in code maps a code to fields (no per-service or per-code
++  logic). Until the report (D7) shows patterns, the agent's choice is the
++  only mapping.
++- The core of each tool's result has no resident values (see
++  FIELDS_PLAN.md D4): the bitmap, the DGN flag, the changed flags and
++  `this_packet`'s changed and rejected fields. So Synthesis's
++  `resolution.request` ("you asked to update your date of birth") can still
++  be written when no value was fetched.
++
++**D6. The fetch stage stays.** For enu-demographic it now:
++
++- resolves the service;
++- applies the gate;
++- writes the placeholder;
++- sets `LOGS_FETCHED`;
++- publishes the packet to the analysis queue.
++
++It makes no samadhaan_db call for this service any more. The status name
++and the stage split stay as they are.
++
++**D7. A report shows what the agent asks for.**
++
++- Command: `python -m src.tools.tool_fields_report [--service
++  enu-demographic] [--since YYYY-MM-DD] [--json]`.
++- It reads casebooks through the storage layer (`list_events`, then
++  `as_unified`). From each it takes:
++  - the reason code: `failure.reason_code`;
++  - the enrolment type: `packet_metadata.packet_type`;
++  - the calls: `provenance.tool_calls`, each a tool and its arguments.
++- It reads no tool results, so it reads no resident values, and it prints
++  no refIds.
++- For each service, reason code and tool, it shows:
++  - packets and calls;
++  - packets that called the tool more than once;
++  - the share of packets that asked for each field;
++  - the most common field set and its share. This shows how often the
++    runs agree.
++- For each reason code it also shows the packets with no
++  `demo_get_packet_details` call.
++- When a code's field set is stable, the team writes it into the pack as
++  data, such as a line in investigator.md or sop.md, or a later pack key.
++  It never goes into code.
++
++## 3. Changes
++
++### 3.1 Pack schema: `src/utils/service_registry.py`
++
++- Add `"rejection"` to `_LOGS_KEYS`. In `_parse_logs`, any value other
++  than `true` or `false` is an error.
++- Add `rejection_logs(name, registry=None) -> bool`. It is False only when
++  the pack sets `logs.rejection` to false. It is True for no pack, for
++  `_default`, and when the key is absent.
++- Add a warning, not an error, for a pack that sets the key to false while
++  its investigator.md or reviewer.md still mentions logs (`\blogs?\b`,
++  ignoring case), for example: "enu-demographic/service.json:
++  logs.rejection is false, but investigator.md mentions logs 3 times; its
++  agents are told there are none." This helps whoever onboards the next
++  service.
++- `src/service_packs/README.md`: document the key, and move the
++  `prefetch` example off enu-demographic.
++
++### 3.2 Fetch: `src/tools/tool_registry.py`, `fetch_and_persist_logs`
++
++- After the `ENABLE_LOG_FETCHING` check, add: when `service` is set and
++  `service_registry.rejection_logs(service)` is False:
++  - the logs are the `off` placeholder;
++  - the outcome is `off_for_service`;
++  - one INFO line is logged;
++  - the placeholder is saved as today.
++- `/get-logs` and `fetch_logs_node`'s live fallback both call this
++  function, so both stages follow the switch.
++
++### 3.3 Metrics: `src/utils/metrics.py`
++
++- Add `off_for_service` to the help text of `PACKET_LOG_FETCHES`. No new
++  metric is needed. The Grafana dashboard already charts this counter by
++  outcome.
++- `PREFETCH_CALLS` goes quiet for enu-demographic. Its panel stays.
++
++### 3.4 Classification and confidence: `src/models/synthesis.py`
++
++- Add `LOGS_OFF_FOR_SERVICE = "Logs are not fetched for this service."`
++  beside `_LOGS_DISABLED`. tool_registry.py imports it.
++- `classify_logs` returns `off` for it, after stripping whitespace. Update
++  the docstring to describe four states.
++- `_confidence_ceilings` adds no cap for `off` (D2).
++
++### 3.5 Prompts: `src/core/rejection_context.py`
++
++- Add a `LOGS_OFF` constant with the D3 text, beside `NO_LOGS`.
++- `_logs_body` returns `LOGS_OFF` for `off`. The three builders (first
++  pass, retry, review) all go through it.
++- Every other state gives a byte-identical prompt. Extend the existing
++  byte-identity tests to cover this.
++
++### 3.6 Checks of the placeholder by its exact text
++
++Replace each with a `classify_logs` check, so that `off` is treated like
++`unavailable`:
++
++- `src/core/agent_orchestrator.py:1353`, `filter_logs_node`: skip on
++  `unavailable` or `off`.
++- `src/core/agent_orchestrator.py:1501` and `:1515`, the two
++  Investigator branches that run with the documentation off: include the
++  logs only when they are `present` or `silent`. enu-demographic cannot
++  run with the documentation off, since its pilot requires it, so these
++  branches matter only for consistency.
++- `src/api/routes.py:1249`, the casebook's log evidence: `off` records
++  `log_path: "No logs found"`, as disabled logs do.
++- Leave `src/dlt/corroborate.py` alone. It belongs to the DLT lane.
++
++### 3.7 The enu-demographic pack
++
++`service.json`:
++
++- In the `logs` section, add `"rejection": false`.
++- Remove `"prefetch": ["demo_get_packet_details"]`.
++- Add `"demo_get_packet_details"` to `tools.investigator`.
++
++`investigator.md`. Each line number is in today's file, and every draft
++wording is to be checked against the size limit:
++
++- **L14** (the payload and the packet): replace the sentence that says the
++  packet is "fetched before you start" with:
++  > demo_get_packet_details gives the packet as submitted, not the master
++  > record: always its update bitmap, DGN flag and changed flags, and the
++  > values and documents you name in `fields`. It needs no UID, so it also
++  > answers for an N packet. Do not decode its bitmapInd: for U and Z,
++  > demo_get_update_history's this_packet names the fields changed and
++  > rejected. Where it is a gap or found false, state no packet value that
++  > another tool result does not show.
++- **New bullet**, after L14:
++  > Every demo_ tool takes `fields`: the result keys to return besides the
++  > core its description lists. Name the keys the failed check reads, as
++  > the code's documentation and the SERVICE POLICY describe that check,
++  > and call again if another turns out to be needed. A key listed in
++  > not_requested was not read: do not treat it as empty.
++- **L15** ("The logs name the failure..."): delete.
++- **L17**: replace "The logs show what the service read at the failure:
++  ... not as what the service read." with:
++  > They read the records as they are now: report their values as current,
++  > not as what the service read, unless the tool's own dates show them
++  > unchanged since the failure.
++- **L18**: "The class is the LLM's, which the code and the logs show:
++  report it from them" becomes "The class is the LLM's, which the code
++  names (..._MAJOR or ..._MINOR): report it from the code".
++- **L22**: "in the logs and tool results" becomes "in the tool results".
++  Keep the facts that a tool shows: the field changed and rejected
++  (this_packet), the updates counted for a limit, the UID status, the
++  documents carried, and when each happened. End with:
++  > No tool shows the document type or age group of an MDA lookup, the
++  > candidate count for a mobile or head-of-family association, or whether
++  > a DGN or ECMP exemption was applied: say so where the code turns on
++  > one.
++- **L24**: "that the logs or a tool result show" becomes "that a tool
++  result shows". Drop "and whether the logs or an MDA call name it a birth
++  certificate". The packet's `dob` and `proofDocuments` give the proof
++  sent.
++- **L28** (EXT_PKT_*): replace with:
++  > An EXT_PKT_* code is shared with other services, and no tool shows
++  > which one raised it: say so.
++- **L31** (13094-13099): "Explain such a code from the logs." becomes
++  "Give such a code by its number, and say that its name is not
++  verified."
++
++**Size.** policy.md plus investigator.md is 19,755 characters today. The
++limit, `SERVICE_PACK_MAX_CHARS`, is 20,000, and over it the API refuses to
++start. Deleting L15 alone frees about 425 characters, more than the new
++bullet's roughly 330. The other edits roughly balance out. The registry's
++validation checks the size, and so does the pack test (section 4).
++
++`reviewer.md`:
++
++- **L7**: "that neither the logs, the payload nor a tool result shows"
++  becomes "that neither the payload nor a tool result shows, or that comes
++  from a key the tool listed in not_requested".
++- **L12**: "when the logs, or the tool's own dates, show it changed"
++  becomes "when the tool's own dates show it changed".
++- **L13**: "rather than from the code and the logs" becomes "rather than
++  from the code".
++
++policy.md, synthesis.md and sop.md do not mention logs (checked with a
++whole-word search). dlt.md belongs to the DLT lane and keeps its logs.
++
++**Langfuse:** upload `packs/enu-demographic/investigator` and
++`packs/enu-demographic/reviewer` with `python -m src.tools.upload_prompts`
++before any instance with `PROMPT_SOURCE=langfuse` starts. At the office,
++run it in cmd.
++
++### 3.8 Report: `src/tools/tool_fields_report.py` (D7)
++
++- Model it on `accuracy_report.py`: call `load_dotenv()` first, so that
++  `CASEBOOK_STORAGE_BACKEND=s3` is seen, and add a `--json` option.
++- It reads `provenance.tool_calls` only, never `tool_evidence.json`, so it
++  touches no resident values.
++- A casebook that cannot be read is counted and skipped, never fatal.
++
++### 3.9 Docs
++
++- **ARCHITECTURE.md:** the fetch stage and the per-pack switch, the four
++  log states, the new metric outcome, enu-demographic no longer
++  prefetching, and the new report in the tools listing.
++- **PREFETCH_PLAN.md:** add a status line saying that on <date>
++  enu-demographic moved `demo_get_packet_details` to its Investigator, and
++  that the mechanism stays.
++- **local_test/crm.py** needs no change. The Mac cannot reach readPacket or
++  RISA, so a replay's demo_ calls are recorded as gaps, as they are today.
++
++## 4. Tests
++
++- **Registry:**
++  - `logs.rejection` parses;
++  - a value other than true or false is an error;
++  - `rejection_logs` defaults to True;
++  - the warning about logs mentioned in the pack text.
++- **Fetch stage**, in the style of `tests/test_fetch_analyze_split.py`.
++  With the pack's switch off:
++  - `/get-logs` saves the `off` placeholder and counts `off_for_service`;
++  - no log source is called (patch `fetch_logs_for` and assert that it is
++    not called);
++  - the status is `LOGS_FETCHED`, the packet is published, and the route
++    answers `queued_for_analysis`.
++
++  Also:
++  - with `ENABLE_LOG_FETCHING=false`, the outcome is still `disabled`;
++  - a pack without the key fetches as before;
++  - `fetch_logs_node`'s live fallback follows the switch.
++- **DLT lane:** a DLT log fetch for enu-demographic still searches its apps
++  with the switch off.
++- **Classification:**
++  - `classify_logs` gives `off`, also with whitespace around it;
++  - no confidence cap for `off`;
++  - `unavailable` still caps at 0.75.
++- **Prompts:**
++  - `LOGS_OFF` is in the Investigator's first pass, its retry and the
++    Reviewer's prompt;
++  - every other state gives a byte-identical prompt;
++  - `filter_logs_node` makes no LLM call for `off`;
++  - the casebook records `log_path: "No logs found"`.
++- **Pack pins:**
++  - `tests/test_service_pack_enu_demographic.py`:
++    - `PREFETCHED` becomes `()`;
++    - `demo_get_packet_details` is in `tools.investigator`;
++    - `rejection_logs` is False;
++    - the note no longer says the packet is under "Evidence retrieved with
++      tools" (line 136);
++    - the registry still validates, which also checks the size.
++  - `tests/test_service_tools.py`:
++    - `SERVED_ELSEWHERE["enu-demographic"]` gains
++      `demo_get_packet_details`;
++    - `PREFETCHED_ELSEWHERE` becomes empty, and the test expects no
++      "prefetch lists" warning.
++- **Selection:** with a stub server that lists it, enu-demographic's
++  Investigator gets `demo_get_packet_details`.
++- **Report:** run it against local storage holding a few casebooks. Check
++  the counts and the field shares, and check that no result text and no
++  refId appears in its output.
++- **Full suite:** compare with the baseline by diffing the FAILED lines.
++  The last recorded figure is 3741 passed, 9 skipped and 1 strict xfail,
++  with the synthesis wording check that is now 9667e80. Re-run it before
++  starting. `test_the_source_says_what_it_skipped` can flake.
++
++## 5. Deploying
++
++The two repositories' changes go out in this order:
++
++1. **packet-CRM first.** It works against today's samadhaan-db-mcp. Today's
++   listing has no `fields`, so the Investigator calls
++   `demo_get_packet_details` without it and gets every field, as the
++   prefetch did. From this release, enu-demographic's rejections are
++   analysed without logs.
++   - Upload the prompts first (3.7).
++   - Tell the evidence display team that enu-demographic casebooks now
++     record `log_path: "No logs found"`.
++2. **samadhaan-db-mcp**, from its FIELDS_PLAN.md.
++3. **Restart packet-CRM's analysis pods right after step 2.** If the stages
++   are not split, restart every pod.
++   - `mcp_client` lists the tool servers once per process. It never
++     reloads a catalog in which every server answered (`is_stale`).
++   - So running pods keep the old schema, which has no `fields`, and the
++     new server refuses their demo_ calls because a required argument is
++     missing.
++   - Between steps 2 and 3, those calls are recorded as evidence gaps and
++     no packet fails. Steps 2 and 3 should still be done back to back.
++4. **Rollback:**
++   - To turn logs back on: release with `logs.rejection` removed or set to
++     true, together with the old prompts. It is a pack change, so it needs
++     a release.
++   - If samadhaan-db-mcp is rolled back: restart packet-CRM's analysis
++     pods afterwards, for the reason in step 3.
++5. **Watch:**
++   - `agentic_resident_crm_packet_log_fetches_total{service="enu-demographic",outcome="off_for_service"}`;
++   - the "Agent tool call" lines for the demo_ tools. `tool_error` means
++     the server refused the arguments;
++   - the report, after a few days of packets;
++   - samadhaan-db-mcp's field counter.
++
++## 6. Not in this plan
++
++- A confidence cap based on tool gaps, for example when
++  `demo_get_packet_details` was never called or read nothing. That first
++  needs a decision on which calls count as required.
++- Turning observed field sets into fixed rules. That waits for the report.
++- Removing the fetch stage for services without logs.
++- The DLT lane.
++- Older packets: the manual-trigger API is item 2 of the team's to-do
++  list. Without logs, nothing ties the analysis to the pods' retention.
++  The rejection event's codes still depend on Kafka retention and
++  request_tracker, and RISA reads live records.
++- Optional check, not required: analyse one pilot batch with logs on and
++  with logs off, and compare how often the log-only codes in section 1 end
++  in "not shown".
+diff --git a/PREFETCH_PLAN.md b/PREFETCH_PLAN.md
+index 55db093..428c159 100644
+--- a/PREFETCH_PLAN.md
++++ b/PREFETCH_PLAN.md
+@@ -1,6 +1,11 @@
+ # Prefetched Tool Evidence -- Implementation Plan
+ 
+ - **Date:** 2026-12-17
++- **2026-12-20:** enu-demographic no longer prefetches. Its Investigator calls
++  `demo_get_packet_details` itself, naming the fields it needs
++  (LOGS_OFF_AND_FIELDS_PLAN.md D4). The tool now requires `fields`, so it
++  no longer fits this plan's refId-only contract. The mechanism stays, and
++  no shipped pack uses it.
+ - **Status:** Built here on 2026-12-17, not committed. The full suite gives
+   3718 passed, 0 failed, 9 skipped and 1 xfailed (3676 passed before), and
+   ruff is clean. samadhaan-db-mcp has `demo_get_packet_details`, not yet
+diff --git a/src/api/routes.py b/src/api/routes.py
+index 64ef113..61b2c34 100644
+--- a/src/api/routes.py
++++ b/src/api/routes.py
+@@ -21,7 +21,7 @@ from src.models.unified_casebook import (
+     save_casebook,
+ )
+ from src.models.schemas import EVENT_ID_PATTERN, MessagePayload
+-from src.models.synthesis import parse_synthesis
++from src.models.synthesis import classify_logs, parse_synthesis
+ from src.utils import metrics
+ from src.utils.outcomes import (
+     InvalidVerdictError,
+@@ -1246,7 +1246,9 @@ async def _investigate_packet(signal: MessagePayload, outcome: dict):
+         None,
+     )
+ 
+-    if not raw_logs or raw_logs == "Log fetching disabled.":
++    # No trace: fetching disabled or failed, or a service analysed without
++    # logs (`logs.rejection` false), whose placeholder is no evidence to show.
++    if classify_logs(raw_logs) in ("unavailable", "off"):
+         log_evidence = {"log_path": "No logs found", "log_coverage": None,
+                         "log_gaps_banner": None}
+     else:
+diff --git a/src/core/agent_orchestrator.py b/src/core/agent_orchestrator.py
+index 55aa9ca..4a337d2 100644
+--- a/src/core/agent_orchestrator.py
++++ b/src/core/agent_orchestrator.py
+@@ -30,6 +30,7 @@ from src.models.synthesis import (
+     SYNTHESIS_FORMAT,
+     SYNTHESIS_PARTS,
+     apply_confidence_policy,
++    classify_logs,
+     parse_synthesis,
+     wording_findings,
+ )
+@@ -1350,7 +1351,9 @@ def _build_agent():
+         log = logger.bind(event_id=event_id)
+         
+         logs = state.get("logs", "")
+-        if not logs or logs == "Log fetching disabled.":
++        # No trace to filter: fetching disabled or failed, or a service
++        # analysed without logs, whose placeholder is one line of ours.
++        if classify_logs(logs) in ("unavailable", "off"):
+             return {}
+             
+         log.info("Log Filter node started", state="FILTERING")
+@@ -1498,7 +1501,7 @@ def _build_agent():
+                 f"Your previous analysis:\n{investigation}\n\n"
+                 f"Reviewer Feedback (You MUST fix your previous analysis): {feedback}\n\n"
+             )
+-            if logs and logs != "Log fetching disabled.":
++            if classify_logs(logs) in ("present", "silent"):
+                 prompt += f"Elasticsearch Logs (cite these):\n{logs}\n\n"
+             if prior_tool_evidence:
+                 prompt += (f"{rejection_context.TOOL_EVIDENCE} (cite these):\n"
+@@ -1512,7 +1515,7 @@ def _build_agent():
+             # the JSON.
+             prompt += f"Enrolment Type: {enrolment_type_display(payload, pack)}\n\n"
+ 
+-            if logs and logs != "Log fetching disabled.":
++            if classify_logs(logs) in ("present", "silent"):
+                 prompt += f"Elasticsearch Logs: {logs}\n\n"
+             if prior_tool_evidence:
+                 prompt += (f"{rejection_context.TOOL_EVIDENCE} (cite these):\n"
+diff --git a/src/core/rejection_context.py b/src/core/rejection_context.py
+index a3e2240..73feebe 100644
+--- a/src/core/rejection_context.py
++++ b/src/core/rejection_context.py
+@@ -102,6 +102,17 @@ NO_LOGS = (
+     "fetch failed). Do not cite log lines, and do not state packet-specific "
+     "facts that only logs could show.")
+ 
++#: Said in place of the logs for a service whose pack analyses its rejections
++#: without them (`logs.rejection` false; LOGS_OFF_AND_FIELDS_PLAN.md D3).
++#: Distinct from NO_LOGS: nothing failed, and the tool results are the
++#: evidence. Generic, so it also covers documentation that points to logs.
++LOGS_OFF = (
++    "This service's packets are analysed without logs: its service pack does "
++    "not fetch them. The packet-specific facts come from the payload and the "
++    "tool results. Where these instructions or the documentation point to the "
++    "logs, use a tool result that shows the same fact, or say that no evidence "
++    "here shows it. Do not cite log lines.")
++
+ #: Said when the logs would not fit at all. Distinct from NO_LOGS: the trace
+ #: exists, and knowing that it was dropped for size is different from knowing
+ #: it was never fetched.
+@@ -320,8 +331,12 @@ def _docs_tools_note(doc_state) -> str:
+ def _logs_body(logs) -> str:
+     """The logs section. A `silent` trace keeps its "No logs found" line and
+     any gaps banner -- both are things the prompt files already explain, and
+-    both say something an empty section does not."""
+-    return NO_LOGS if classify_logs(logs) == "unavailable" else str(logs)
++    both say something an empty section does not. A service analysed
++    without logs is told so (`off`), rather than that a fetch failed."""
++    kind = classify_logs(logs)
++    if kind == "off":
++        return LOGS_OFF
++    return NO_LOGS if kind == "unavailable" else str(logs)
+ 
+ 
+ def _render(sections) -> str:
+diff --git a/src/models/synthesis.py b/src/models/synthesis.py
+index f11ea52..705b87c 100644
+--- a/src/models/synthesis.py
++++ b/src/models/synthesis.py
+@@ -378,6 +378,10 @@ def gap_confidence_ceiling() -> float:
+ #:                The rule stands alone and nothing contradicts it.
+ #:   silent       we looked and the log source had nothing for this packet.
+ #:                The logs could have spoken and did not, so it is lower.
++#:
++#: A packet whose service pack fetches no logs for its rejections
++#: (`logs.rejection` false: `off`) gets neither: the tool results are its
++#: evidence by design, not logs that should have been there.
+ DEFAULT_LOGS_UNAVAILABLE_CEILING = 0.75
+ DEFAULT_LOGS_SILENT_CEILING = 0.6
+ 
+@@ -385,6 +389,9 @@ DEFAULT_LOGS_SILENT_CEILING = 0.6
+ #: `tool_registry.fetch_and_persist_logs` and `log_pipeline.pipeline`.
+ _LOGS_DISABLED = "Log fetching disabled."
+ _NO_LOGS_FOUND = "No logs found for ID:"
++#: Stored for a packet whose service pack fetches no logs for its
++#: rejections (`service_registry.rejection_logs`).
++LOGS_OFF_FOR_SERVICE = "Logs are not fetched for this service."
+ 
+ 
+ def _ceiling_env(name: str, default: float) -> float:
+@@ -406,8 +413,11 @@ def logs_silent_ceiling() -> float:
+ def classify_logs(logs: Optional[str]) -> str:
+     """What the log slot in graph state actually holds.
+ 
+-    Three states, and the difference between the last two matters:
++    Four states, and the difference between `unavailable` and `silent`
++    matters:
+ 
++      off          the packet's service pack fetches no logs for its
++                   rejections: the tool results are the evidence, by design.
+       unavailable  we never looked -- fetching disabled, or the fetch failed.
+       silent       we looked and the log source had nothing for this packet.
+       present      there is a trace, gaps banner or not.
+@@ -420,6 +430,8 @@ def classify_logs(logs: Optional[str]) -> str:
+     never disagree about what the evidence was.
+     """
+     text = (logs or "").strip()
++    if text == LOGS_OFF_FOR_SERVICE:
++        return "off"
+     if not text or text == _LOGS_DISABLED:
+         return "unavailable"
+     if _NO_LOGS_FOUND in text:
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 6267ce8..9264772 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -96,6 +96,7 @@ nothing.
+ | `logs.app_names`, `logs.k8s_match` | The service's Elasticsearch `application_name` values, which are also its Kubernetes app names, and how its pods are found (`name_contains` or `label_selector`, not both). A packet of the service searches these apps and nothing else of its own. `app_names` defaults to the service name. A `K8S_SERVICE_MAP` entry for an app overrides `k8s_match`, and namespaces stay in the environment |
+ | `logs.also_search` | Other registered services whose apps are searched too for this service's packets. Their own `also_search` is not followed |
+ | `logs.decision_vocabulary` | A regular expression, matched case-insensitively, OR-ed with the generic decision vocabulary for this service's packets and its catalog |
++| `logs.rejection` | `false` to analyse the service's rejections without logs (below). Default `true`. The DLT lane does not read it, and keeps using the other `logs` keys |
+ | `tools.<role>` | The exact names of the tools this service's agent of that role is given: `investigator`, `reviewer`, `synthesis`, `dlt_investigator`, `dlt_reviewer` or `dlt_synthesis`. A role not listed is given none (below) |
+ | `tools.exclude` | Tools this service's agents are never given, whatever else would: how to take away a documentation tool, which no pack lists |
+ | `prefetch` | The exact names of the tools the rejection lane calls itself, in this order, for every packet of the service, before its agents run (below). Each takes the packet's refId as `refid` and nothing else. No rejection agent is given them, so none may also be listed under `tools.investigator`, `tools.reviewer` or `tools.synthesis`. Not for `_default` |
+@@ -238,9 +239,11 @@ tools.
+ A tool whose answer every packet of the service needs is better called by the
+ pipeline than offered to an agent. An agent spends a model round trip on each
+ call, may skip it, and calls when the analysis runs, which can be hours after
+-the rejection. `enu-demographic` names `demo_get_packet_details` here: the
+-packet as it was submitted, which every one of its packets needs and no other
+-source has.
++the rejection. No shipped pack names one: `enu-demographic` did, for
++`demo_get_packet_details`, until its Investigator came to ask for the packet
++itself with only the fields it needs (2026-12-20). A tool listed here is
++called with the refId alone, so a tool that requires another argument, as
++the `demo_` tools now require `fields`, cannot be.
+ 
+ For each name under `prefetch`, `src/core/prefetch.py`:
+ 
+@@ -261,6 +264,24 @@ service that needs nothing fetched leaves the key out. The fetch stage needs
+ 3.11.1). Start-up warns of a listed name this repository does not have and of
+ one named for another service, as for `tools`.
+ 
++## Rejections analysed without logs: `logs.rejection`
++
++A service whose tools give its agents enough can be analysed without logs:
++`"logs": {..., "rejection": false}`. The rejection lane then fetches nothing
++for its packets -- the fetch stage still resolves, gates, writes the status
++and queues the packet -- and stores the placeholder `Logs are not fetched for
++this service.` in place of the trace. The Investigator and the Reviewer are
++told the service is analysed without logs, and that a fact the instructions
++or the documentation look for in the logs comes from a tool result or is
++said to be unshown. The LogFilter is not called, the casebook's
++`evidence.log_path` is `No logs found`, and no missing-logs confidence
++ceiling applies. `ENABLE_LOG_FETCHING=false` still switches every fetch off,
++and the DLT lane, which reads the other `logs` keys, is unaffected.
++
++The pack's text has to agree: start-up warns of a pack with the key false
++whose `policy.md`, `investigator.md`, `reviewer.md` or `synthesis.md` still
++mentions logs. `enu-demographic` sets it (LOGS_OFF_AND_FIELDS_PLAN.md).
++
+ ## `_default`
+ 
+ It matches nothing, has no data of its own (`tool_prefix` is not allowed) and
+diff --git a/src/service_packs/enu-demographic/investigator.md b/src/service_packs/enu-demographic/investigator.md
+index 554f833..ca7ee83 100644
+--- a/src/service_packs/enu-demographic/investigator.md
++++ b/src/service_packs/enu-demographic/investigator.md
+@@ -11,22 +11,22 @@
+ 5. Any remaining business error rejects the packet. With none, the packet is written to the Solr index and passed; a Solr failure there is a technical failure that is retried, not a rejection.
+ 
+ ### What you can and cannot see
+-- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. The packet as submitted (its update bitmap, DGN flag, values and documents; not the master record) is demo_get_packet_details under "Evidence retrieved with tools", fetched before you start. Do not decode its bitmapInd: for U and Z, demo_get_update_history's this_packet names the fields changed and rejected. Where it is a gap or found false, state no packet value that the logs or another tool result do not show.
+-- The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
++- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. demo_get_packet_details gives the packet as submitted, not the master record: always its update bitmap, DGN flag and changed flags, and the values and documents you name in `fields`. It needs no UID, so it also answers for an N packet. Do not decode its bitmapInd: for U and Z, demo_get_update_history's this_packet names the fields changed and rejected. Where it is a gap or found false, state no packet value that another tool result does not show.
++- Every demo_ tool takes `fields`: the result keys to return besides the core its description lists. Name the keys the failed check reads, as the code's documentation and the SERVICE POLICY describe that check, and call again if another turns out to be needed. A key listed in not_requested was not read: do not treat it as empty.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
+-- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows whether a DGN or ECMP exemption was applied.
+-- demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code and the logs show: report it from them, and do not class the change yourself by comparing the names.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now: report their values as current, not as what the service read, unless the tool's own dates show them unchanged since the failure. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows whether a DGN or ECMP exemption was applied.
++- demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code names (..._MAJOR or ..._MINOR): report it from the code, and do not class the change yourself by comparing the names.
+ - demo_get_enrolment_dob, for a DOB age-group code (RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT): the check compares the resident's age group on the original enrolment date (new_enrollment_date) by the DOB on record with the age group by the packet's new DOB. For an update-client (UC) packet the DOB on record is the one the resident enrolled with (dob_in_new_enrollment); for any other packet it is the master DOB (dob). Where the two DOBs are equal, the tool cannot tell a DOB unchanged since enrolment from a missing history row, for which the master DOB is sent instead: say so rather than state that the DOB never changed.
+ 
+ ### Packet-specific facts to look for
+-For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
++For this service, the packet-specific facts in the tool results are, for example, which fields the packet changed and which were rejected (this_packet), the earlier completed and in-process updates counted for an update limit, the head of family's relation and proof as the packet sent them, the UID status named for a status rejection, the documents the packet carried, and when each happened. No tool shows the check at which a validator failed, the document type or age group of an MDA lookup, the candidate count for a mobile or head-of-family association, or whether a DGN or ECMP exemption was applied: say so where the code turns on one.
+ 
+-The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group now and on the enrolment date (demo_get_enrolment_dob), NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
++The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that a tool result shows, and say which none shows: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and the one the packet sent (its dob), the resident's completed date-of-birth and name updates, the resident's age group now and on the enrolment date (demo_get_enrolment_dob), NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
+ 
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+-- An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+-- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name. With demo_get_update_history, count them from its packets as they stood at the failure (completed by then, with the DOB updated and not rejected), not from completed_updates, which counts up to now.
++- An EXT_PKT_* code is shared with other services, and no tool shows which one raised it: say so.
++- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name. With demo_get_update_history (fields: packets), count them from its packets as they stood at the failure (completed by then, with the DOB updated and not rejected), not from completed_updates, which counts up to now.
+ - The address checks beyond the mandatory fields, and the head-of-family gender check, are off in the shipped configuration: if one of their codes appears, the deployed configuration runs them.
+-- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so a log showing only the number may not name it. Explain such a code from the logs.
++- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so the number alone does not name it for certain. Give such a code by its number, and say that its name is not verified.
+ - The Name Match LLM strips the characters in `exclude.spl.chars.name` (deployed as `[()']`) from the resident's historical enrolment names before comparing them with the candidate name. A candidate name and a historical name that differ only by `(`, `)` or `'` can therefore be classed as matching (MINOR); do not treat that difference alone as evidence the names did not match.
+diff --git a/src/service_packs/enu-demographic/reviewer.md b/src/service_packs/enu-demographic/reviewer.md
+index fa1d904..605d728 100644
+--- a/src/service_packs/enu-demographic/reviewer.md
++++ b/src/service_packs/enu-demographic/reviewer.md
+@@ -4,11 +4,11 @@ Enrolment types: N = NEW, validated with no UID master record (no status check,
+ 
+ Also reject an investigation that:
+ - concludes a same-as-master code rejected the packet on its own;
+-- states a field value, an update-bitmap bit, the DGN flag, a UID status or a document id that neither the logs, the payload nor a tool result shows;
++- states a field value, an update-bitmap bit, the DGN flag, a UID status or a document id that neither the payload nor a tool result shows, or that comes from a key the tool listed in not_requested;
+ - explains the rejection with a technical failure (cache, database, MDA, Solr, Exception Handler or Kafka), which this service retries and dead-letters instead of rejecting;
+ - tells a first-time from a subsequent DOB update by the name of RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE or RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE rather than by the resident's completed DOB updates;
+ - reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id;
+ - reads a demo_ tool's result as being about the head of family: those tools look up the resident the packet belongs to;
+-- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now;
+-- classes a name change MINOR or MAJOR by comparing the names demo_get_name_history returned, rather than from the code and the logs, or takes those names for every name the Name Match LLM compared: they may be only some of them;
++- treats a value a demo_ tool returned as what the service read at the failure when the tool's own dates show it changed after the failure: those tools read the records as they are now;
++- classes a name change MINOR or MAJOR by comparing the names demo_get_name_history returned, rather than from the code, or takes those names for every name the Name Match LLM compared: they may be only some of them;
+ - reads equal DOBs from demo_get_enrolment_dob as proof that the DOB never changed (the master DOB is sent in place of a missing history row), or works out an age group on the enrolment date for a packet other than an update-client (UC) one from the DOB enrolled with, where the check reads the master DOB.
+diff --git a/src/service_packs/enu-demographic/service.json b/src/service_packs/enu-demographic/service.json
+index 97062e0..601ad7e 100644
+--- a/src/service_packs/enu-demographic/service.json
++++ b/src/service_packs/enu-demographic/service.json
+@@ -28,11 +28,13 @@
+     "app_names": ["enu-demographic"],
+     "k8s_match": {"name_contains": "enu-demographic"},
+     "also_search": [],
+-    "decision_vocabulary": "Demographic Validations? (Passed|Failed)|same as (the )?master data|Same Dob day|UidMasterData data not found|Document provided is not (valid|active)|Address-PinCode Mapping|(RESIDENT|HOF|NRI|PKT)_[A-Z0-9_]*(INVALID|LIMIT_EXCEED|NOT_FOUND|MISMATCH|SAME_AS_MASTER_DATA|NOT_VALID_FOR|SAME_AS_RESIDENT_UID|AGE_GROUP_CHANGE|ABSENT_FOR|NOT_AVAILABLE|UPDATE_REQUIRED|FRAUD_ENROLMENT)|EXT_PKT_[A-Z_]+_(MISSING|EMPTY)"
++    "decision_vocabulary": "Demographic Validations? (Passed|Failed)|same as (the )?master data|Same Dob day|UidMasterData data not found|Document provided is not (valid|active)|Address-PinCode Mapping|(RESIDENT|HOF|NRI|PKT)_[A-Z0-9_]*(INVALID|LIMIT_EXCEED|NOT_FOUND|MISMATCH|SAME_AS_MASTER_DATA|NOT_VALID_FOR|SAME_AS_RESIDENT_UID|AGE_GROUP_CHANGE|ABSENT_FOR|NOT_AVAILABLE|UPDATE_REQUIRED|FRAUD_ENROLMENT)|EXT_PKT_[A-Z_]+_(MISSING|EMPTY)",
++    "rejection": false
+   },
+   "tools": {
+     "investigator": [
+       "get_request_tracker_status",
++      "demo_get_packet_details",
+       "demo_get_uid_status",
+       "demo_get_update_history",
+       "demo_get_mbu_status",
+@@ -40,7 +42,6 @@
+       "demo_get_enrolment_dob"
+     ]
+   },
+-  "prefetch": ["demo_get_packet_details"],
+   "dlt": {
+     "consumer_groups": ["enu-demographic-cg"],
+     "original_topics": [
+diff --git a/src/tools/tool_fields_report.py b/src/tools/tool_fields_report.py
+new file mode 100644
+index 0000000..54948dd
+--- /dev/null
++++ b/src/tools/tool_fields_report.py
+@@ -0,0 +1,219 @@
++#!/usr/bin/env python3
++"""
++Operator CLI: which fields the Investigator asks its tools for, by service,
++reason code and tool.
++
++    python3 -m src.tools.tool_fields_report
++    python3 -m src.tools.tool_fields_report --service enu-demographic
++    python3 -m src.tools.tool_fields_report --since 2026-12-20 --json
++
++enu-demographic's tools return only the fields a call names in its `fields`
++argument, and the Investigator chooses them (LOGS_OFF_AND_FIELDS_PLAN.md D5,
++D7). This shows what it chose, so that a code whose choice is stable can be
++written into the service pack as data. For each service, reason code and
++tool: how many packets called the tool and how many did not, how many calls
++were made and how many packets called more than once, the share of the
++calling packets that asked for each field, and the most common set of
++fields a packet asked for, with its share -- how often the runs agree.
++
++It reads each casebook's `provenance.tool_calls`, the tools the Investigator
++called and the arguments it called them with, and nothing else: no tool
++result, so no resident's value, and it prints no refId. A casebook that
++cannot be read is counted and skipped.
++"""
++import argparse
++import json
++import sys
++from collections import Counter, defaultdict
++from datetime import datetime, timezone
++from typing import Optional
++
++from dotenv import load_dotenv
++
++# Before the storage layer resolves its backend, as accuracy_report does:
++# without it, CASEBOOK_STORAGE_BACKEND=s3 in .env is never seen and the
++# report reads the local filesystem instead of the bucket.
++load_dotenv()
++
++from src.models.unified_casebook import as_unified  # noqa: E402
++from src.storage.factory import get_casebook_storage  # noqa: E402
++
++#: The argument a tool's field names are passed in.
++FIELDS_ARGUMENT = "fields"
++
++
++class _Tool:
++    """What the casebooks of one service and reason code say of one tool."""
++
++    def __init__(self):
++        self.packets_calling = 0
++        self.calls = 0
++        self.calls_without_fields = 0
++        self.repeat_packets = 0
++        self.field_packets = Counter()
++        self.sets = Counter()
++
++
++def _since(value: Optional[str]) -> Optional[datetime]:
++    if not value:
++        return None
++    return datetime.fromisoformat(value).replace(tzinfo=timezone.utc) \
++        if len(value) == 10 else datetime.fromisoformat(value.replace("Z", "+00:00"))
++
++
++def _when(casebook: dict) -> Optional[datetime]:
++    """When the packet was rejected, else when its casebook was made."""
++    meta = casebook.get("packet_metadata") or {}
++    for key in ("rejected_at", "created_at"):
++        value = meta.get(key)
++        if isinstance(value, str) and value.strip():
++            try:
++                parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
++            except ValueError:
++                continue
++            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
++    return None
++
++
++def _fields_of(arguments) -> Optional[tuple]:
++    """The fields a call asked for, sorted, or None when it named none."""
++    if not isinstance(arguments, dict):
++        return None
++    asked = arguments.get(FIELDS_ARGUMENT)
++    if not isinstance(asked, list):
++        return None
++    return tuple(sorted({str(name) for name in asked}))
++
++
++def collect(storage=None, service: Optional[str] = None,
++            since: Optional[datetime] = None) -> dict:
++    """Read every rejection casebook once.
++
++    Returns {"read": n, "skipped": n, "packets": {(service, code): n},
++    "tools": {(service, code, tool): _Tool}}.
++    """
++    storage = storage or get_casebook_storage()
++    read = skipped = 0
++    packets: Counter = Counter()
++    tools: dict = defaultdict(_Tool)
++    for event_id in storage.list_events():
++        try:
++            casebook = as_unified(storage.load(event_id), key=event_id)
++        except Exception:
++            casebook = None
++        if not casebook or casebook.get("lane") != "rejection":
++            skipped += 1
++            continue
++        owner = (casebook.get("packet_metadata") or {}).get("service") or "unresolved"
++        if service and owner != service:
++            continue
++        if since is not None:
++            when = _when(casebook)
++            if when is None or when < since:
++                continue
++        read += 1
++        code = (casebook.get("failure") or {}).get("reason_code") or "unknown"
++        packets[(owner, code)] += 1
++        calls = (casebook.get("provenance") or {}).get("tool_calls") or []
++        by_tool: dict = defaultdict(list)
++        for call in calls:
++            if isinstance(call, dict) and isinstance(call.get("tool"), str):
++                by_tool[call["tool"]].append(_fields_of(call.get("args")))
++        for tool, asked in by_tool.items():
++            stats = tools[(owner, code, tool)]
++            stats.packets_calling += 1
++            stats.calls += len(asked)
++            stats.calls_without_fields += sum(1 for fields in asked if fields is None)
++            if len(asked) > 1:
++                stats.repeat_packets += 1
++            named = [fields for fields in asked if fields is not None]
++            if named:
++                union = tuple(sorted(set().union(*named)))
++                stats.sets[union] += 1
++                stats.field_packets.update(union)
++    return {"read": read, "skipped": skipped, "packets": dict(packets), "tools": dict(tools)}
++
++
++def summarise(collected: dict) -> list:
++    """One row per service, reason code and tool, most packets first."""
++    rows = []
++    for (owner, code, tool), stats in collected["tools"].items():
++        packets = collected["packets"].get((owner, code), 0)
++        with_fields = sum(stats.sets.values())
++        top_set, top_count = (stats.sets.most_common(1) or [((), 0)])[0]
++        rows.append({
++            "service": owner, "reason_code": code, "packets": packets, "tool": tool,
++            "packets_calling": stats.packets_calling,
++            "packets_not_calling": packets - stats.packets_calling,
++            "calls": stats.calls,
++            "packets_calling_more_than_once": stats.repeat_packets,
++            "calls_without_fields": stats.calls_without_fields,
++            "field_share": {field: round(count / with_fields, 3)
++                            for field, count in stats.field_packets.most_common()}
++            if with_fields else {},
++            "most_common_set": list(top_set) if with_fields else None,
++            "most_common_set_share": round(top_count / with_fields, 3) if with_fields else None,
++        })
++    rows.sort(key=lambda row: (row["service"], -row["packets"], row["reason_code"],
++                               row["tool"]))
++    return rows
++
++
++def _percent(share: float) -> str:
++    return f"{round(share * 100)}%"
++
++
++def render(collected: dict, rows: list) -> str:
++    lines = [f"Tool fields asked for, by service and reason code "
++             f"({collected['read']} casebooks read, {collected['skipped']} skipped)"]
++    if not rows:
++        lines.append("No tool calls recorded.")
++        return "\n".join(lines)
++    current = None
++    for row in rows:
++        heading = (row["service"], row["reason_code"])
++        if heading != current:
++            current = heading
++            lines.append("")
++            lines.append(f"{row['service']}  {row['reason_code']}  {row['packets']} packets")
++        lines.append(f"  {row['tool']}: called in {row['packets_calling']} "
++                     f"({row['packets_not_calling']} without), {row['calls']} calls, "
++                     f"{row['packets_calling_more_than_once']} called it more than once")
++        if row["calls_without_fields"]:
++            lines.append(f"    {row['calls_without_fields']} calls named no fields")
++        if row["field_share"]:
++            shares = ", ".join(f"{field} {_percent(share)}"
++                               for field, share in row["field_share"].items())
++            lines.append(f"    fields: {shares}")
++            chosen = ", ".join(row["most_common_set"]) or "(the core alone)"
++            lines.append(f"    most common set: {chosen} "
++                         f"({_percent(row['most_common_set_share'])} of the packets "
++                         f"that named fields)")
++    return "\n".join(lines)
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0].strip())
++    parser.add_argument("--service", help="only this service's casebooks")
++    parser.add_argument("--since", help="only packets rejected on or after this date "
++                                        "(YYYY-MM-DD, or an ISO 8601 time)")
++    parser.add_argument("--json", action="store_true", help="print the rows as JSON")
++    args = parser.parse_args(argv)
++    try:
++        since = _since(args.since)
++    except ValueError:
++        print(f"--since must be a date (YYYY-MM-DD) or an ISO 8601 time; got "
++              f"{args.since!r}.", file=sys.stderr)
++        return 2
++    collected = collect(service=args.service, since=since)
++    rows = summarise(collected)
++    if args.json:
++        print(json.dumps({"read": collected["read"], "skipped": collected["skipped"],
++                          "rows": rows}, indent=2))
++    else:
++        print(render(collected, rows))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/tools/tool_registry.py b/src/tools/tool_registry.py
+index 909402b..3fff113 100644
+--- a/src/tools/tool_registry.py
++++ b/src/tools/tool_registry.py
+@@ -491,12 +491,27 @@ def fetch_and_persist_logs(event_id: str, payload: dict,
+     whether it holds the substage that rejected the packet, not by whether
+     the pods still hold K8S_DEFAULT_SINCE_HOURS of logs, which they never do.
+ 
++    A service whose pack sets `logs.rejection` to false is analysed without
++    logs (LOGS_OFF_AND_FIELDS_PLAN.md D1, D2): nothing is fetched, and the
++    placeholder `synthesis.LOGS_OFF_FOR_SERVICE` is persisted in their place,
++    so its presence still says the stage ran. ENABLE_LOG_FETCHING=false
++    still switches every fetch off first.
++
+     Every call is counted (metrics.PACKET_LOG_FETCHES), however it went.
+     """
++    from src.models.synthesis import LOGS_OFF_FOR_SERVICE
++    from src.utils import service_registry
++
+     outcome = {"status": None}
+     if not get_bool_env("ENABLE_LOG_FETCHING", False):
+         logs = "Log fetching disabled."
+         outcome["status"] = "disabled"
++    elif service and not service_registry.rejection_logs(service):
++        logs = LOGS_OFF_FOR_SERVICE
++        outcome["status"] = "off_for_service"
++        logger.bind(event_id=event_id).info(
++            "No logs fetched; the service pack analyses its rejections without logs",
++            service=service)
+     else:
+         from src.log_pipeline.pipeline import rejection_window
+         from src.utils.timestamps import parse_producer_time
+diff --git a/src/utils/metrics.py b/src/utils/metrics.py
+index ae9e2b7..d4c8c4c 100644
+--- a/src/utils/metrics.py
++++ b/src/utils/metrics.py
+@@ -293,7 +293,9 @@ PACKET_LOG_FETCHES = _counter(
+     "no_logs (every source looked and found nothing), failed (no source "
+     "could be read), breaker_open, error (the pipeline raised), not_searched "
+     "(no service is known to hold the packet's logs), disabled "
+-    "(ENABLE_LOG_FETCHING=false), and in the DLT lane no_ref_id, "
++    "(ENABLE_LOG_FETCHING=false), off_for_service (the service pack analyses "
++    "its rejections without logs: logs.rejection false), and in the DLT lane "
++    "no_ref_id, "
+     "no_timestamp and too_old, where no fetch is attempted. One count per "
+     "attempt: a packet the fetch stage could not fetch is fetched again by "
+     "the analysis stage.",
+diff --git a/src/utils/service_registry.py b/src/utils/service_registry.py
+index 398ad4f..d521109 100644
+--- a/src/utils/service_registry.py
++++ b/src/utils/service_registry.py
+@@ -166,7 +166,13 @@ _MATCH_KEYS = {"stages", "sub_stages", "source_topics"}
+ _ENROLMENT_KEYS = {"payload", "family_labels", "doc_aliases"}
+ _ENROLMENT_ENTRY_KEYS = {"family", "label"}
+ _RULE_SOURCE_KEYS = {"type", "enrolment_type_filter"}
+-_LOGS_KEYS = {"app_names", "k8s_match", "also_search", "decision_vocabulary"}
++_LOGS_KEYS = {"app_names", "k8s_match", "also_search", "decision_vocabulary",
++              "rejection"}
++#: In a pack's `logs`: whether the rejection lane fetches logs for its
++#: packets (`rejection_logs`). The DLT lane does not read it.
++_LOGS_REJECTION = "rejection"
++#: What the logs-off warning counts in a pack's rejection texts.
++_LOGS_WORD = re.compile(r"\blogs?\b", re.IGNORECASE)
+ _K8S_MATCH_KEYS = {"name_contains", "label_selector"}
+ #: In a pack's `tools`, beside the roles (`roles_for`): the tools its agents
+ #: are never given.
+@@ -363,6 +369,8 @@ def _build(directory: Path) -> Registry:
+         before = len(errors)
+         pack = _parse_pack(entry.name, label, document, errors, warnings)
+         pack_texts = _read_pack_texts(entry, errors)
++        if pack is not None:
++            _warn_logs_off(label, document, pack_texts, warnings)
+         if pack is not None and len(errors) == before:
+             packs[pack.name] = replace(
+                 pack, texts=pack_texts,
+@@ -373,6 +381,21 @@ def _build(directory: Path) -> Registry:
+                     warnings=tuple(warnings), sha256=_digest(texts))
+ 
+ 
++def _warn_logs_off(label: str, document: dict, texts: dict, warnings: list) -> None:
++    """A pack whose rejections are analysed without logs (`logs.rejection`
++    false) while its rejection texts still speak of logs: its agents are
++    told there are none, so those words send them looking for nothing."""
++    logs = document.get("logs")
++    if not isinstance(logs, dict) or logs.get(_LOGS_REJECTION) is not False:
++        return
++    for filename in (POLICY_FILE, *ROLE_FILES.values()):
++        count = len(_LOGS_WORD.findall(texts.get(filename, "")))
++        if count:
++            warnings.append(f"{label}: logs.rejection is false, but {filename} "
++                            f"mentions logs {count} time(s); its agents are told "
++                            f"there are none.")
++
++
+ def _digest(texts: list) -> str:
+     digest = hashlib.sha256()
+     for name, text in sorted(texts):
+@@ -660,6 +683,9 @@ def _parse_logs(label: str, value, errors: list) -> None:
+             if not isinstance(item, str) or not item.strip():
+                 errors.append(f"{where}.k8s_match.{key} must be a non-empty "
+                               f"string.")
++    rejection = value.get(_LOGS_REJECTION)
++    if rejection is not None and not isinstance(rejection, bool):
++        errors.append(f"{where}.{_LOGS_REJECTION} must be true or false.")
+     vocabulary = value.get("decision_vocabulary")
+     if vocabulary is not None:
+         if not isinstance(vocabulary, str) or not vocabulary.strip():
+@@ -1427,6 +1453,18 @@ def log_options(name: Optional[str], registry: Optional[Registry] = None) -> dic
+             "decision_vocabulary": logs.get("decision_vocabulary")}
+ 
+ 
++def rejection_logs(name: Optional[str], registry: Optional[Registry] = None) -> bool:
++    """Whether the rejection lane fetches logs for a packet analysed with
++    the pack `name` (LOGS_OFF_AND_FIELDS_PLAN.md D1): False only when the
++    pack's `logs.rejection` is false. True for no pack, for `_default`, and
++    when the key is absent. ENABLE_LOG_FETCHING still switches every fetch
++    off, and the DLT lane does not read this."""
++    registry = registry or load()
++    found = pack(name, registry)
++    logs = (found.document.get("logs") or {}) if found else {}
++    return logs.get(_LOGS_REJECTION) is not False
++
++
+ # ======================================================================
+ # Tools per service and role (MULTI_SERVICE_PLAN.md D7, D8)
+ # ======================================================================
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/investigator.md b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+index bb922fe..3690302 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/investigator.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/investigator.md
+@@ -181,24 +181,24 @@ Pass your detailed technical findings and DB rule analysis to the ReviewerAgent.
+ 5. Any remaining business error rejects the packet. With none, the packet is written to the Solr index and passed; a Solr failure there is a technical failure that is retried, not a rejection.
+ 
+ ### What you can and cannot see
+-- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. The packet as submitted (its update bitmap, DGN flag, values and documents; not the master record) is demo_get_packet_details under "Evidence retrieved with tools", fetched before you start. Do not decode its bitmapInd: for U and Z, demo_get_update_history's this_packet names the fields changed and rejected. Where it is a gap or found false, state no packet value that the logs or another tool result do not show.
+-- The logs name the failure: an ERROR line with the reason code and its description, then "Demographic Validations Failed" for a rejection or "Demographic Validations Passed" for a pass. Other lines worth quoting: "... same as the master data", "UidMasterData data not found for update request", "Document provided is not valid" or "not active" before a document code, and the MDA, Name Match LLM and Exception Handler calls.
++- The payload gives refId, enrolmentType, pktSource (UC, ECMP and SSUP change the rules), isNRI, isForeignResident and the errorData codes. demo_get_packet_details gives the packet as submitted, not the master record: always its update bitmap, DGN flag and changed flags, and the values and documents you name in `fields`. It needs no UID, so it also answers for an N packet. Do not decode its bitmapInd: for U and Z, demo_get_update_history's this_packet names the fields changed and rejected. Where it is a gap or found false, state no packet value that another tool result does not show.
++- Every demo_ tool takes `fields`: the result keys to return besides the core its description lists. Name the keys the failed check reads, as the code's documentation and the SERVICE POLICY describe that check, and call again if another turns out to be needed. A key listed in not_requested was not read: do not treat it as empty.
+ - When get_request_tracker_status is offered: on a rejection this service writes the Demographic stage as Completed with the first reason code that is not a same-as-master code. Later stages overwrite the row, so it may already show a stage after Demographic.
+-- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now. The logs show what the service read at the failure: where a tool's value differs, it changed since; where the logs show nothing, report the tool's value as the current one, not as what the service read. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows whether a DGN or ECMP exemption was applied.
+-- demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code and the logs show: report it from them, and do not class the change yourself by comparing the names.
++- When the demo_ tools are offered (demo_get_uid_status, demo_get_update_history, demo_get_mbu_status, demo_get_name_history, demo_get_enrolment_dob): skip them for an N packet, which has no UID for them to find. They look up the resident the packet belongs to, never the head of family, so they neither confirm nor rule out a head-of-family code (RESIDENT_HOF_*, HOF_*, RESIDENT_UID_INVALID, RESIDENT_SID_INVALID, RESIDENT_EID_INVALID). They read the records as they are now: report their values as current, not as what the service read, unless the tool's own dates show them unchanged since the failure. For UID_MASTER_DATA_NOT_FOUND, report whether demo_get_uid_status finds a master record now: the SERVICE POLICY's REPLAY case turns on it. No tool shows whether a DGN or ECMP exemption was applied.
++- demo_get_name_history, for a name-change document code (RESIDENT_POI_INVALID_MAJOR, RESIDENT_POI_INVALID_MINOR): the resident's earlier names as the history master holds them for the completed name updates, which the Name Match LLM compared the new name with to class the change MINOR or MAJOR. They may be only some of the names it compared, and a name update completed after the failure is among them now but was not then. The class is the LLM's, which the code names (..._MAJOR or ..._MINOR): report it from the code, and do not class the change yourself by comparing the names.
+ - demo_get_enrolment_dob, for a DOB age-group code (RESIDENT_DOB_UNAUTHORISED_AGE_GROUP_CHANGE, RESIDENT_DOB_BIOMETRICS_NOT_AVAILABLE, RESIDENT_DOB_BIOMETRICS_UPDATE_REQUIRED, PKT_REJECT_FOR_DOB_FRAUD_ENROLMENT): the check compares the resident's age group on the original enrolment date (new_enrollment_date) by the DOB on record with the age group by the packet's new DOB. For an update-client (UC) packet the DOB on record is the one the resident enrolled with (dob_in_new_enrollment); for any other packet it is the master DOB (dob). Where the two DOBs are equal, the tool cannot tell a DOB unchanged since enrolment from a missing history row, for which the master DOB is sent instead: say so rather than state that the DOB never changed.
+ 
+ ### Packet-specific facts to look for
+-For this service, the packet-specific facts in the logs and tool results are, for example, which field's validator failed and at which check, the document type and age group in an MDA lookup, the earlier completed and in-process updates counted for an update limit, the head of family's id type and relation, the candidate count for a mobile or head-of-family association, the UID status named for a status rejection, whether a DGN or ECMP exemption was applied, and when each happened.
++For this service, the packet-specific facts in the tool results are, for example, which fields the packet changed and which were rejected (this_packet), the earlier completed and in-process updates counted for an update limit, the head of family's relation and proof as the packet sent them, the UID status named for a status rejection, the documents the packet carried, and when each happened. No tool shows the check at which a validator failed, the document type or age group of an MDA lookup, the candidate count for a mobile or head-of-family association, or whether a DGN or ECMP exemption was applied: say so where the code turns on one.
+ 
+-The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that the logs or a tool result show, and say which they do not: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and whether the logs or an MDA call name it a birth certificate, the resident's completed date-of-birth and name updates, the resident's age group now and on the enrolment date (demo_get_enrolment_dob), NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
++The resident's fix follows UIDAI's procedures, which branch on facts you can establish. For a date-of-birth, name or proof-document code, report each of these that a tool result shows, and say which none shows: the date-of-birth type on record (declared, approximate or verified: dob_type in demo_get_uid_status), the proof of birth on record (its proof_documents) and the one the packet sent (its dob), the resident's completed date-of-birth and name updates, the resident's age group now and on the enrolment date (demo_get_enrolment_dob), NRI or foreign-resident status, whether the packet is an operator-error correction, and for a name change its type or the Name Match LLM's MAJOR or MINOR class.
+ 
+ ### Rules that are easy to misapply
+ - A same-as-master code never rejects a packet on its own here. If one is the reason code, find the other failure, or say plainly that the evidence does not show it.
+-- An EXT_PKT_* code is shared with other services: say whether the logs show enu-demographic raising it.
+-- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name. With demo_get_update_history, count them from its packets as they stood at the failure (completed by then, with the DOB updated and not rejected), not from completed_updates, which counts up to now.
++- An EXT_PKT_* code is shared with other services, and no tool shows which one raised it: say so.
++- RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE and RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE: tell a first-time from a subsequent DOB update by the resident's completed DOB updates, not by the code's name. With demo_get_update_history (fields: packets), count them from its packets as they stood at the failure (completed by then, with the DOB updated and not rejected), not from completed_updates, which counts up to now.
+ - The address checks beyond the mandatory fields, and the head-of-family gender check, are off in the shipped configuration: if one of their codes appears, the deployed configuration runs them.
+-- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so a log showing only the number may not name it. Explain such a code from the logs.
++- The name-change and Baal Aadhaar document checks also raise numeric codes 13094 to 13099 (regional-language, post-marriage or divorce and gender-change name changes; a Baal Aadhaar resident aged 5 or more; a Baal Aadhaar proof of relationship not allowed). Their reason-code names are traceable from the POIValidatorForNameChange source (RESIDENT_POI_INVALID_POSTMARRAIGE_DIVORCE, RESIDENT_POI_INVALID_GENDER_CHANGE, RESIDENT_POI_INVALID_RLE_MAJOR, RESIDENT_POI_INVALID_RLE_MINOR, RESIDENT_POI_INVALID_REMOVAL_SALUTATION, RESIDENT_POI_INVALID_REMOVAL_ALIAS) but the mapping of each name to its numeric key is not verified against the catalogue, so the number alone does not name it for certain. Give such a code by its number, and say that its name is not verified.
+ - The Name Match LLM strips the characters in `exclude.spl.chars.name` (deployed as `[()']`) from the resident's historical enrolment names before comparing them with the candidate name. A candidate name and a historical name that differ only by `(`, `)` or `'` can therefore be classed as matching (MINOR); do not treat that difference alone as evidence the names did not match.
+ 
+ ### SERVICE POLICY -- ENU Demographic (DEMOGRAPHIC stage, DEMOVAL) [enu-demographic]
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+index a57a833..a5f1f00 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/reviewer.md
+@@ -141,13 +141,13 @@ Enrolment types: N = NEW, validated with no UID master record (no status check,
+ 
+ Also reject an investigation that:
+ - concludes a same-as-master code rejected the packet on its own;
+-- states a field value, an update-bitmap bit, the DGN flag, a UID status or a document id that neither the logs, the payload nor a tool result shows;
++- states a field value, an update-bitmap bit, the DGN flag, a UID status or a document id that neither the payload nor a tool result shows, or that comes from a key the tool listed in not_requested;
+ - explains the rejection with a technical failure (cache, database, MDA, Solr, Exception Handler or Kafka), which this service retries and dead-letters instead of rejecting;
+ - tells a first-time from a subsequent DOB update by the name of RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE or RESIDENT_POB_INVALID_FOR_SUBSEQUENT_UPDATE rather than by the resident's completed DOB updates;
+ - reads RESIDENT_UID_INVALID, RESIDENT_SID_INVALID or RESIDENT_EID_INVALID as a problem with the resident's own id: they are about the head of family's id;
+ - reads a demo_ tool's result as being about the head of family: those tools look up the resident the packet belongs to;
+-- treats a value a demo_ tool returned as what the service read at the failure when the logs, or the tool's own dates, show it changed after the failure: those tools read the records as they are now;
+-- classes a name change MINOR or MAJOR by comparing the names demo_get_name_history returned, rather than from the code and the logs, or takes those names for every name the Name Match LLM compared: they may be only some of them;
++- treats a value a demo_ tool returned as what the service read at the failure when the tool's own dates show it changed after the failure: those tools read the records as they are now;
++- classes a name change MINOR or MAJOR by comparing the names demo_get_name_history returned, rather than from the code, or takes those names for every name the Name Match LLM compared: they may be only some of them;
+ - reads equal DOBs from demo_get_enrolment_dob as proof that the DOB never changed (the master DOB is sent in place of a missing history row), or works out an age group on the enrolment date for a packet other than an update-client (UC) one from the DOB enrolled with, where the check reads the master DOB.
+ 
+ ### SERVICE POLICY -- ENU Demographic (DEMOGRAPHIC stage, DEMOVAL) [enu-demographic]
+diff --git a/tests/test_logs_off.py b/tests/test_logs_off.py
+new file mode 100644
+index 0000000..ef7485e
+--- /dev/null
++++ b/tests/test_logs_off.py
+@@ -0,0 +1,273 @@
++"""
++A service whose rejections are analysed without logs
++(LOGS_OFF_AND_FIELDS_PLAN.md): its pack sets `logs.rejection` to false.
++
++The rejection lane fetches nothing for its packets and stores a placeholder
++in place of the trace; the Investigator's and the Reviewer's prompts say the
++service is analysed without logs, not that a fetch failed; the LogFilter
++makes no call; the casebook records no log file; and confidence is not
++capped for the missing logs. Another service, an unscoped fetch, the DLT
++lane's scope and ENABLE_LOG_FETCHING=false are unaffected. enu-demographic
++is the pack that sets it.
++"""
++import asyncio
++import json
++from unittest.mock import MagicMock, patch
++
++import pytest
++from langchain_core.messages import AIMessage
++
++import src.core.agent_orchestrator as orch
++import src.tools.tool_registry as tool_registry
++from src.api.routes import analyze_rejection, fetch_logs
++from src.core import rejection_context as ctx
++from src.log_pipeline import scope as log_scope
++from src.models.schemas import MessagePayload
++from src.models.synthesis import (
++    LOGS_OFF_FOR_SERVICE,
++    SynthesisResult,
++    apply_confidence_policy,
++    classify_logs,
++)
++from src.storage.base import LOGS_FETCHED_STATUS
++from src.storage.local import LocalFilesystemCasebookStorage
++from src.utils import metrics
++from src.utils import service_registry as sr
++
++DEMO = "enu-demographic"
++BIO = "enu-biometric"
++
++
++def _demo_payload(event_id: str) -> dict:
++    """An enu-demographic rejection, placed by its stage and topic."""
++    return {
++        "eventId": event_id,
++        "sourceTopic": "ENU.DEMO.DEMOVAL.PROCESS.COMPLETION.V2",
++        "flowMetaData": {"stage": "DEMOGRAPHIC", "subStage": "DEMOVAL"},
++        "packetMetaData": {"refId": "REF-D1", "srn": "SRN-D1", "enrolmentType": "U",
++                           "pktSource": "REGISTRATION_CLIENT"},
++        "packetExecutionSummary": {
++            "packetStatus": "REJECTED",
++            "errorData": [{"type": None,
++                           "errorReasonCode": "RESIDENT_NAME_UPDATE_LIMIT_EXCEED"}],
++        },
++    }
++
++
++@pytest.fixture
++def storage(tmp_path, monkeypatch):
++    """test_fetch_analyze_split's isolation, with log fetching ON, so that
++    only the pack's switch can keep a fetch from happening, and
++    enu-demographic piloted, so that its packets are analysed with its pack.
++    No log source may be read."""
++    import src.api.routes as routes
++    import src.core.checkpointer as checkpointer
++
++    store = LocalFilesystemCasebookStorage(base_dir=str(tmp_path))
++    monkeypatch.setattr(routes, "get_casebook_storage", lambda: store)
++    monkeypatch.setattr(orch, "get_casebook_storage", lambda: store)
++    monkeypatch.setattr(tool_registry, "get_casebook_storage", lambda: store)
++    monkeypatch.setattr(tool_registry, "fetch_logs_for", MagicMock(side_effect=AssertionError(
++        "a service analysed without logs has none fetched")))
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "true")
++    monkeypatch.setenv("RUNBOOK_MODE", "off")
++    monkeypatch.setenv(sr.ENV_PILOT, DEMO)
++    monkeypatch.setenv("REJECTION_REASON_CODE_DOCS_ENABLED", "true")
++    monkeypatch.setenv("CHECKPOINT_BACKEND", "sqlite")
++    monkeypatch.setattr(checkpointer, "CHECKPOINT_DB_PATH", tmp_path / "checkpoints.db")
++    checkpointer.reset_checkpointer()
++    monkeypatch.setattr(orch, "_agent", None)
++    sr.reset()
++    yield store
++    checkpointer.reset_checkpointer()
++    sr.reset()
++
++
++@pytest.fixture
++def published(monkeypatch):
++    sent = []
++    monkeypatch.setattr("src.api.routes.publish_to_analysis_queue", sent.append)
++    return sent
++
++
++# ======================================================================
++# The switch
++# ======================================================================
++
++def test_the_switch_is_read_from_the_pack():
++    assert sr.rejection_logs(DEMO) is False
++    for name in (BIO, sr.DEFAULT_PACK, None, "no-such-service"):
++        assert sr.rejection_logs(name) is True, name
++
++
++def test_the_dlt_lane_still_finds_the_services_logs():
++    """The switch is the rejection lane's: the scope the DLT lane searches
++    is the pack's logs section, unchanged."""
++    found = log_scope.for_service(DEMO)
++    assert found.searchable
++    assert found.apps == (DEMO,)
++
++
++def _edit_logs(pack_copy, pack: str, **values) -> None:
++    path = pack_copy / pack / sr.SERVICE_FILE
++    document = json.loads(path.read_text(encoding="utf-8"))
++    document.setdefault("logs", {}).update(values)
++    path.write_text(json.dumps(document), encoding="utf-8")
++    sr.reset()
++
++
++@pytest.mark.parametrize("value", ["no", 0, None, ["false"]])
++def test_a_value_other_than_true_or_false_is_an_error(pack_copy, value):
++    if value is None:
++        # Written as JSON null: absent in effect, so not an error.
++        _edit_logs(pack_copy, BIO, rejection=None)
++        assert not [error for error in sr.validate()[0] if "logs.rejection" in error]
++        return
++    _edit_logs(pack_copy, BIO, rejection=value)
++    assert f"{BIO}/service.json logs.rejection must be true or false." in sr.validate()[0]
++
++
++def test_a_pack_off_whose_texts_still_mention_logs_is_warned(pack_copy):
++    """enu-biometric's texts speak of logs throughout: turned off, each file
++    that does is named, with how often."""
++    _edit_logs(pack_copy, BIO, rejection=False)
++    errors, warnings = sr.validate()
++    assert errors == []
++    named = [warning for warning in warnings if "logs.rejection is false" in warning]
++    assert named
++    assert all(warning.startswith(f"{BIO}/service.json: logs.rejection is false, but ")
++               and warning.endswith("; its agents are told there are none.")
++               for warning in named)
++    assert any("investigator.md mentions logs" in warning for warning in named)
++    assert sr.rejection_logs(BIO) is False
++
++
++# ======================================================================
++# The fetch
++# ======================================================================
++
++def _counted(service, outcome) -> float:
++    return metrics.PACKET_LOG_FETCHES.labels(lane="rejection", service=service,
++                                             outcome=outcome)._value.get()
++
++
++def test_nothing_is_fetched_and_the_placeholder_is_kept(storage):
++    before = _counted(DEMO, "off_for_service")
++
++    logs = tool_registry.fetch_and_persist_logs("lo-1", _demo_payload("lo-1"), service=DEMO)
++
++    assert logs == LOGS_OFF_FOR_SERVICE
++    assert storage.load_artifact("lo-1", "fetched_logs.txt") == LOGS_OFF_FOR_SERVICE
++    assert tool_registry.fetch_logs_for.call_count == 0
++    assert _counted(DEMO, "off_for_service") == before + 1
++
++
++def test_enable_log_fetching_false_still_switches_every_fetch_off(storage, monkeypatch):
++    monkeypatch.setenv("ENABLE_LOG_FETCHING", "false")
++    assert tool_registry.fetch_and_persist_logs("lo-2", _demo_payload("lo-2"),
++                                                service=DEMO) == "Log fetching disabled."
++
++
++@pytest.mark.parametrize("service", [BIO, None], ids=["another_service", "unscoped"])
++def test_another_service_and_an_unscoped_fetch_still_fetch(storage, monkeypatch, service):
++    fetch = MagicMock(return_value="--- trace ---")
++    monkeypatch.setattr(tool_registry, "fetch_logs_for", fetch)
++    assert tool_registry.fetch_and_persist_logs("lo-3", _demo_payload("lo-3"),
++                                                service=service) == "--- trace ---"
++    assert fetch.call_count == 1
++
++
++def test_get_logs_stores_the_placeholder_and_queues_the_packet(storage, published):
++    response = fetch_logs(MessagePayload(**_demo_payload("lo-get")))
++
++    assert response["status"] == "queued_for_analysis"
++    resolution = storage.load("lo-get", filename=sr.RESOLUTION_ARTIFACT)
++    assert resolution["service"] == DEMO
++    assert storage.load_artifact("lo-get", "fetched_logs.txt") == LOGS_OFF_FOR_SERVICE
++    status = storage.load("lo-get", filename="status.json")
++    assert status["packet_status"]["status"] == LOGS_FETCHED_STATUS
++    assert [message["eventId"] for message in published] == ["lo-get"]
++    # Its pack prefetches nothing any more: the Investigator asks for the
++    # packet itself.
++    assert not storage.artifact_exists("lo-get", "prefetched_evidence.json")
++
++
++# ======================================================================
++# The analysis
++# ======================================================================
++
++class _Agent:
++    """Answers at once and keeps each prompt with its role."""
++
++    def __init__(self, role, prompts, reply):
++        self.role, self.prompts, self.reply = role, prompts, reply
++
++    def invoke(self, request, *args, **kwargs):
++        self.prompts.append((self.role, request["messages"][-1].content))
++        return {"messages": [AIMessage(content=self.reply)]}
++
++
++def _analyse(event_id: str, monkeypatch) -> list:
++    """Run the packet through /analyze-rejection with agents that answer at
++    once. Returns the prompts, as (role, text), in the order sent."""
++    prompts = []
++    synthesis = json.dumps({
++        "rejection_description": "The name was updated twice already.",
++        "synthesis": "The update limit for the name was reached.",
++        "action": "RESIDENT_PACKET_RESUBMIT", "resident_action": "NEW_PACKET",
++        "confidence": 0.9,
++    })
++
++    def build(role, *args, **kwargs):
++        return _Agent(role, prompts, synthesis)
++
++    with patch.object(orch, "build_agent", side_effect=build), \
++            patch.object(orch, "get_llm", side_effect=lambda tier: MagicMock()):
++        monkeypatch.setattr(orch, "is_reviewer_approved", lambda _f: True)
++        response = asyncio.run(analyze_rejection(MessagePayload(**_demo_payload(event_id))))
++    assert response["status"] == "processed", response
++    return prompts
++
++
++def test_the_agents_are_told_the_service_is_analysed_without_logs(storage, published,
++                                                                  monkeypatch):
++    fetch_logs(MessagePayload(**_demo_payload("lo-run")))
++
++    prompts = _analyse("lo-run", monkeypatch)
++
++    by_role = {}
++    for role, text in prompts:
++        by_role.setdefault(role, []).append(text)
++    for role in ("investigator", "reviewer"):
++        [text] = by_role[role]
++        assert ctx.LOGS_OFF in text, role
++        assert ctx.NO_LOGS not in text, role
++        assert LOGS_OFF_FOR_SERVICE not in text, role
++    # The LogFilter had nothing to filter, so it was never asked.
++    assert "log_filter" not in by_role
++    casebook = storage.load("lo-run")
++    assert casebook["evidence"]["log_path"] == "No logs found"
++    # Not capped for logs it was never meant to have.
++    assert casebook["confidence"]["score"] == 0.9
++    assert not casebook["confidence"]["policy"]
++
++
++# ======================================================================
++# The classification and the confidence
++# ======================================================================
++
++@pytest.mark.parametrize("logs", [LOGS_OFF_FOR_SERVICE, f"  {LOGS_OFF_FOR_SERVICE}\n"])
++def test_the_placeholder_is_its_own_state(logs):
++    assert classify_logs(logs) == "off"
++
++
++def test_confidence_is_not_capped_for_a_service_analysed_without_logs(monkeypatch):
++    monkeypatch.delenv("SYNTHESIS_LOGS_UNAVAILABLE_CEILING", raising=False)
++    result = SynthesisResult(rejection_description="r", synthesis="s", action="REPLAY",
++                             resident_action="NEW_PACKET", confidence=0.95)
++
++    updated, abstained, reason = apply_confidence_policy(result, logs=LOGS_OFF_FOR_SERVICE)
++    assert (updated.confidence, abstained, reason) == (0.95, False, None)
++
++    disabled, _, _ = apply_confidence_policy(result, logs="Log fetching disabled.")
++    assert disabled.confidence == 0.75
+diff --git a/tests/test_rejection_context.py b/tests/test_rejection_context.py
+index d25794b..68b2e62 100644
+--- a/tests/test_rejection_context.py
++++ b/tests/test_rejection_context.py
+@@ -205,6 +205,18 @@ def test_an_absent_trace_is_stated_and_its_consequences_spelled_out(build, logs)
+     assert "Log fetching disabled." not in prompt
+ 
+ 
++@pytest.mark.parametrize("build", [_investigation, _retry, _review])
++def test_a_service_analysed_without_logs_is_told_so_not_that_a_fetch_failed(build):
++    """`logs.rejection` false (LOGS_OFF_AND_FIELDS_PLAN.md D3): the tool
++    results are the evidence, by design."""
++    from src.models.synthesis import LOGS_OFF_FOR_SERVICE
++
++    prompt, _ = build(logs=LOGS_OFF_FOR_SERVICE)
++    assert ctx.LOGS_OFF in prompt
++    assert ctx.NO_LOGS not in prompt
++    assert LOGS_OFF_FOR_SERVICE not in prompt
++
++
+ def test_a_silent_trace_keeps_its_own_words():
+     """"No logs found" is evidence: the source was asked and had nothing."""
+     logs = "No logs found for ID: <refId>"
+@@ -227,6 +239,8 @@ def test_a_gaps_banner_reaches_the_model_intact():
+     (" Log fetching disabled. ", "unavailable"),
+     ("No logs found for ID: x", "silent"),
+     ("a real trace line", "present"),
++    ("Logs are not fetched for this service.", "off"),
++    (" Logs are not fetched for this service.\n", "off"),
+ ])
+ def test_classify_logs_covers_every_sentinel(logs, expected):
+     assert classify_logs(logs) == expected
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index 12db9a2..146d380 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -35,17 +35,13 @@ TECHNICAL_CODES = ("REDIS_CACHE_MISS_EXCEPTION", "REDIS_CACHE_RESPONSE_EXCEPTION
+                    "SOLR_WRAPPER_FEIGN_REQUEST_FAILURE", "BHASHINI_FEIGN_RESPONSE_FAILURE",
+                    "UNHANDLED_EXCEPTION")
+ 
+-#: The service's own tools, which ask resident-info-search-api about the
+-#: resident. samadhaan-db-mcp serves them and this repository does not have
+-#: them: since the split, tools are added there only (DB_TOOLS_SPLIT_PLAN.md D6).
+-OWN_TOOLS = frozenset({"demo_get_uid_status", "demo_get_update_history",
+-                       "demo_get_mbu_status", "demo_get_name_history",
+-                       "demo_get_enrolment_dob"})
+-
+-#: The tools the pipeline calls itself for every packet of the service, before
+-#: its agents run (src/core/prefetch.py): the packet as it was submitted.
+-#: samadhaan-db-mcp serves it too.
+-PREFETCHED = ("demo_get_packet_details",)
++#: The service's own tools: the packet as it was submitted, and what
++#: resident-info-search-api says of the resident. samadhaan-db-mcp serves
++#: them and this repository does not have them: since the split, tools are
++#: added there only (DB_TOOLS_SPLIT_PLAN.md D6).
++OWN_TOOLS = frozenset({"demo_get_packet_details", "demo_get_uid_status",
++                       "demo_get_update_history", "demo_get_mbu_status",
++                       "demo_get_name_history", "demo_get_enrolment_dob"})
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -86,16 +82,13 @@ def test_the_pack_is_registered_and_the_registry_still_validates():
+     assert DEMO in registry.services()
+     assert BIO in registry.services()
+     # Among them: the Investigator's pack text (policy.md and investigator.md)
+-    # is within SERVICE_PACK_MAX_CHARS, which only 245 characters were left
+-    # of when the prefetch note was added.
++    # is within SERVICE_PACK_MAX_CHARS, which only 195 characters were left
++    # of when the `fields` note replaced the log lines (2026-12-20).
+     assert errors == []
+-    # The remarks: the start-up check knows only this repository's tools.
++    # The remark: the start-up check knows only this repository's tools.
+     assert [warning for warning in warnings if DEMO in warning] == [
+         f"{DEMO}/service.json: tools lists {sorted(OWN_TOOLS)}, which this repository "
+-        f"does not have; its agents get them only if another MCP server serves them.",
+-        f"{DEMO}/service.json: prefetch lists {sorted(PREFETCHED)}, which this "
+-        f"repository does not have; they are fetched only if another MCP server "
+-        f"serves them."]
++        f"does not have; its agents get them only if another MCP server serves them."]
+ 
+ 
+ def test_the_pack_describes_the_service():
+@@ -123,18 +116,36 @@ def test_the_investigator_is_given_the_tool_for_every_service_and_its_own():
+     assert {sr.load().tool_owner(tool) for tool in OWN_TOOLS} == {DEMO}
+ 
+ 
+-def test_the_packet_as_submitted_is_fetched_for_every_packet_and_given_to_no_agent():
+-    """N, U and Z all need it, and only the packet has it: the RISA tools
+-    read the master record, which a new enrolment does not have and a
+-    rejected update never reached."""
+-    assert sr.prefetch_tools(DEMO) == PREFETCHED
+-    assert {sr.load().tool_owner(tool) for tool in PREFETCHED} == {DEMO}
+-    for role in sr.roles_for(DEMO):
+-        assert not set(PREFETCHED) & sr.role_tools(DEMO, role), role
+-    # The Investigator is told where it is, and not to decode its bitmap.
++def test_the_investigator_asks_for_the_packet_with_the_fields_it_needs():
++    """N, U and Z all need the packet, and only the packet has it: the RISA
++    tools read the master record, which a new enrolment does not have and a
++    rejected update never reached. Since 2026-12-20 the Investigator calls
++    for it itself, naming the fields the failed check reads
++    (LOGS_OFF_AND_FIELDS_PLAN.md D4, D5), rather than the pipeline fetching
++    all of it for every packet."""
++    assert sr.prefetch_tools(DEMO) == ()
++    assert "demo_get_packet_details" in sr.role_tools(DEMO, "investigator")
+     note = sr.pack(DEMO).texts["investigator.md"]
+-    assert 'demo_get_packet_details under "Evidence retrieved with tools"' in note
++    assert "Evidence retrieved with tools" not in note
+     assert "Do not decode its bitmapInd" in note
++    assert "Every demo_ tool takes `fields`" in note
++    assert "not_requested" in note
++    assert "not_requested" in sr.pack(DEMO).texts["reviewer.md"]
++
++
++def test_its_rejections_are_analysed_without_logs_and_its_texts_say_none():
++    """The tools are the evidence (LOGS_OFF_AND_FIELDS_PLAN.md D1): the
++    rejection lane fetches no logs for the service, and no text its
++    rejection agents read tells them to look in the logs. The DLT lane
++    still reads its logs section."""
++    import re
++
++    assert sr.rejection_logs(DEMO) is False
++    assert sr.log_options(DEMO)["app_names"] == (DEMO,)
++    found = sr.pack(DEMO)
++    for name in ("policy.md", "investigator.md", "reviewer.md", "synthesis.md"):
++        assert not re.search(r"\blogs?\b", found.texts[name], re.IGNORECASE), name
++    assert not [warning for warning in sr.validate()[1] if "logs.rejection" in warning]
+ 
+ 
+ # ======================================================================
+diff --git a/tests/test_service_tools.py b/tests/test_service_tools.py
+index 90d1f29..f6d0b0b 100644
+--- a/tests/test_service_tools.py
++++ b/tests/test_service_tools.py
+@@ -309,14 +309,14 @@ def test_the_default_pack_listing_one_services_tool_fails_start_up(estate):
+ #: this repository's tools, so it remarks on these until Phase 3 drops it.
+ SERVED_ELSEWHERE = {
+     "enu-demographic": ["demo_get_enrolment_dob", "demo_get_mbu_status",
+-                        "demo_get_name_history", "demo_get_uid_status",
+-                        "demo_get_update_history"],
++                        "demo_get_name_history", "demo_get_packet_details",
++                        "demo_get_uid_status", "demo_get_update_history"],
+ }
+ 
+-#: The same, for the tools the shipped packs list under `prefetch`.
+-PREFETCHED_ELSEWHERE = {
+-    "enu-demographic": ["demo_get_packet_details"],
+-}
++#: The same, for the tools the shipped packs list under `prefetch`: none
++#: since enu-demographic's Investigator calls for its packet itself
++#: (LOGS_OFF_AND_FIELDS_PLAN.md D4).
++PREFETCHED_ELSEWHERE: dict = {}
+ 
+ 
+ def test_the_shipped_packs_list_every_shipped_tool_and_no_unexpected_other():
+diff --git a/tests/test_tool_fields_report.py b/tests/test_tool_fields_report.py
+new file mode 100644
+index 0000000..e0e63be
+--- /dev/null
++++ b/tests/test_tool_fields_report.py
+@@ -0,0 +1,111 @@
++"""
++The report of which fields the Investigator asks its tools for
++(src/tools/tool_fields_report.py; LOGS_OFF_AND_FIELDS_PLAN.md D7), read from
++the casebooks' `provenance.tool_calls` alone.
++"""
++import json
++
++import pytest
++
++from src.storage.local import LocalFilesystemCasebookStorage
++from src.tools import tool_fields_report as report
++
++DEMO = "enu-demographic"
++LIMIT = "RESIDENT_NAME_UPDATE_LIMIT_EXCEED"
++POB = "RESIDENT_POB_INVALID_FOR_FIRST_TIME_DOB_UPDATE"
++PACKET = "demo_get_packet_details"
++HISTORY = "demo_get_update_history"
++#: In a call's arguments, as a casebook keeps them: never to be printed.
++REFID = "5665407e-da41-4fe8-b6ab-14e3c8bb2699"
++
++
++def _casebook(code: str, calls: list, *, service: str = DEMO,
++              rejected_at: str = "2026-12-20T06:00:00Z") -> dict:
++    return {
++        "schema_version": "2.1", "lane": "rejection",
++        "packet_metadata": {"service": service, "rejected_at": rejected_at,
++                            "packet_type": "U"},
++        "failure": {"reason_code": code},
++        "resolution": {"synthesis": None},
++        "provenance": {"tool_calls": [{"tool": tool, "args": args} for tool, args in calls]},
++    }
++
++
++def _call(tool: str, *fields) -> tuple:
++    return tool, {"refid": REFID, "fields": list(fields)}
++
++
++@pytest.fixture
++def storage(tmp_path):
++    store = LocalFilesystemCasebookStorage(base_dir=str(tmp_path))
++    books = {
++        "e1": _casebook(LIMIT, [_call(PACKET, "name"), _call(HISTORY, "packets")]),
++        "e2": _casebook(LIMIT, [_call(PACKET, "name"), _call(HISTORY, "packets"),
++                                _call(HISTORY, "packets", "eid")]),
++        "e3": _casebook(LIMIT, [_call(PACKET, "name", "dob")]),
++        "e4": _casebook(POB, [(PACKET, {"refid": REFID})],
++                        rejected_at="2026-12-01T06:00:00Z"),
++        "e5": _casebook(LIMIT, [_call(PACKET, "name")], service="enu-biometric"),
++    }
++    for event_id, book in books.items():
++        store.save(event_id, book)
++    # A packet still in flight: no casebook yet.
++    store.save("e6", {"packet_status": {"status": "IN_PROGRESS"}}, filename="status.json")
++    return store
++
++
++def _rows(storage, **kwargs) -> dict:
++    collected = report.collect(storage, **kwargs)
++    return {(row["reason_code"], row["tool"]): row for row in report.summarise(collected)}
++
++
++def test_each_tool_is_counted_per_reason_code(storage):
++    rows = _rows(storage, service=DEMO)
++
++    packet = rows[(LIMIT, PACKET)]
++    assert (packet["packets"], packet["packets_calling"], packet["packets_not_calling"],
++            packet["calls"], packet["packets_calling_more_than_once"]) == (3, 3, 0, 3, 0)
++    assert packet["field_share"] == {"name": 1.0, "dob": 0.333}
++    assert (packet["most_common_set"], packet["most_common_set_share"]) == (["name"], 0.667)
++
++    history = rows[(LIMIT, HISTORY)]
++    assert (history["packets_calling"], history["packets_not_calling"], history["calls"],
++            history["packets_calling_more_than_once"]) == (2, 1, 3, 1)
++    # A packet's fields are what all its calls asked for together.
++    assert history["field_share"] == {"packets": 1.0, "eid": 0.5}
++
++
++def test_a_call_that_named_no_fields_is_counted_apart(storage):
++    row = _rows(storage, service=DEMO)[(POB, PACKET)]
++    assert (row["calls"], row["calls_without_fields"]) == (1, 1)
++    assert row["field_share"] == {}
++    assert row["most_common_set"] is None
++
++
++def test_since_and_service_narrow_what_is_read(storage):
++    collected = report.collect(storage, service=DEMO, since=report._since("2026-12-10"))
++    assert collected["read"] == 3
++    assert {code for _, code in collected["packets"]} == {LIMIT}
++    assert report.collect(storage)["read"] == 5
++
++
++def test_the_text_and_the_json_name_no_refid(storage, capsys, monkeypatch):
++    monkeypatch.setattr(report, "get_casebook_storage", lambda: storage)
++
++    assert report.main(["--service", DEMO]) == 0
++    text = capsys.readouterr().out
++    assert f"{DEMO}  {LIMIT}  3 packets" in text
++    assert "fields: name 100%, dob 33%" in text
++    assert "most common set: name (67% of the packets that named fields)" in text
++    assert REFID not in text
++
++    assert report.main(["--json"]) == 0
++    printed = json.loads(capsys.readouterr().out)
++    assert printed["read"] == 5
++    assert printed["skipped"] == 1
++    assert REFID not in json.dumps(printed)
++
++
++def test_a_bad_since_is_refused(capsys):
++    assert report.main(["--since", "yesterday"]) == 2
++    assert "--since" in capsys.readouterr().err
