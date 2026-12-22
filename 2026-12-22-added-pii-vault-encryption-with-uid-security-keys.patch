@@ -1,0 +1,2551 @@
+diff --git a/.env.example b/.env.example
+index 6db5ae9..c7b0f65 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1583,8 +1583,28 @@ PII_VAULT=off
+ # evidence_pii and nothing more; the engine adds charset=utf8mb4. Boot refuses
+ # a table whose enc_value column is not utf8mb4.
+ # PII_VAULT_DB_URI=mysql+pymysql://<user>:<password>@<host>:3306/evidence_store
+-# `off` stores values unencrypted (plain::<JSON>): Phases 1 to 4, stage only.
+-# Encryption is Phase 5 and is not built; any other value refuses the boot.
++# How the vault stores a value. `off`: unencrypted (plain::<JSON>), on stage
++# only. `uid-security`: encrypted as the organisation's uid-security-go does
++# it, with its keys: enc_value and integrity are <key index>::<base64>. With
++# PII_VAULT=mysql it must be set, so prod cannot start unencrypted by accident.
+ PII_ENCRYPTION=off
++# uid-security only. The organisation's key database (its security_keys
++# table), with a read-only user; read once at startup, then closed.
++# PII_KEY_DB_URI=mysql+pymysql://<read-only user>:<password>@<host>:3306/uid_security
++# The pool whose keys are read; new rows use one of its active keys.
++# PII_KEY_POOL=DEMO
++# The key_index of the pool's key that value_hash's key is derived from.
++# Never change it once rows exist: a value already stored would get a second
++# token.
++# PII_HASH_KEY_INDEX=<key_index>
++# No default: `on` when the key database keeps the keys for the HSM (the
++# organisation's HsmEnabled), `off` when it keeps them as they are.
++# PII_KEY_HSM=on
++# PII_KEY_HSM=on only: the HSM's PKCS#11 library, the slot, its PIN (from a
++# secret, never this file) and the label of the HSM key for the pool.
++# PII_HSM_LIB_PATH=<path to the HSM's PKCS#11 library>
++# PII_HSM_SLOT_ID=<slot>
++# PII_HSM_SLOT_PIN=<from a secret>
++# PII_HSM_KEY_LABEL=<the pool's HSM key alias>
+ # The field list: what every path of every tool result holds.
+ # PII_FIELDS_FILE=src/pii/personal_fields.toml
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index d9d71d6..b3ea1be 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -725,7 +725,7 @@ agentic-resident-crm/
+ ├── REASON_CODE_DOCS_PLAN.md        # Reason-code documentation for the rejection lane: plan
+ │                                   #   (document store, rollout)
+ ├── PII_VAULT_PLAN.md               # Tokens in place of the resident's values, and the vault
+-│                                   #   (section 3.16); Phases 1-4 built, unencrypted, stage only
++│                                   #   (section 3.16); Phases 1-5 built (5: the organisation's encryption)
+ ├── start.py                        # Process supervisor: spawns main_api.py + the consumers this
+ │                                   #   instance runs: fast_consumer.py + slow_consumer.py by
+ │                                   #   default (+ the two DLT consumers when DLT_ENABLED=true);
+@@ -932,9 +932,11 @@ agentic-resident-crm/
+ │   │   ├── matching.py             # Values in free text: normalization, five passes, shapes
+ │   │   ├── ledger.py               # One packet's tokens (Scope), and the per-process cache
+ │   │   ├── vault.py                # Where values live: MemoryVault; SqlVault over evidence_pii
+-│   │   ├── codec.py                # How a value is stored: plain::<JSON> until Phase 5
++│   │   ├── codec.py                # How a row is sealed and read: plain::<JSON>, or encrypted
++│   │   ├── crypto.py               # The organisation's field encryption (uid-security-go) and integrity
++│   │   ├── keys.py                 # The organisation's keys: security_keys, unwrapped by the HSM if kept so
+ │   │   ├── model.py                # The model wrapper: values in, tokens out, below the tracing
+-│   │   ├── settings.py             # PII_VAULT, PII_VAULT_DB_URI, PII_ENCRYPTION, PII_FIELDS_FILE
++│   │   ├── settings.py             # PII_VAULT, PII_VAULT_DB_URI, PII_ENCRYPTION, the key settings
+ │   │   └── errors.py               # PiiUnavailable (retried), PiiIntegrityError
+ │   ├── models/
+ │   │   ├── schemas.py              # Strict Pydantic data validation schemas
+@@ -3083,9 +3085,11 @@ checkpoints, `tool_evidence.json`, the "Agent tool call" log lines, Langfuse,
+ `pending_rules.jsonl` and the casebook. The model call itself is the one place
+ that gets the values. A vault keeps them, one row per value per packet, and
+ the casebook service gives them back to readers by role (not part of this
+-service). `PII_VAULT_PLAN.md` is the design. Phases 1 to 4 are built: the
+-values are stored **unencrypted, on stage only**; encryption (AES-GCM, keys
+-from the organisation's key database) is Phase 5, before any prod packet.
++service). `PII_VAULT_PLAN.md` is the design. The values are stored either
++**unencrypted, on stage only** (`PII_ENCRYPTION=off`), or encrypted the way
++the organisation's own Go library, uid-security-go, encrypts `uid_master`
++(`PII_ENCRYPTION=uid-security`, Phase 5), with its keys -- as every prod
++packet must be.
+ 
+ **Two switches.** `PII_VAULT` (`off`, the default; `memory`, for tests and the
+ Mac, refused in a pod; `mysql`) picks the vault, and a pack's
+@@ -3195,9 +3199,33 @@ text that was tokenized; a JSON-escaped form stands for the value itself.
+ `charset=utf8mb4`. A row holds the token (a random version 4 UUID, made here,
+ never by MySQL), `ref_id`, `sid`, `field_name`, `tool_field_name`
+ (`<tool>:<path>`, `text`, or `shape:<pattern>`), `enc_value`, `value_hash`,
+-`created_by` (the pod) and `creation_date` (UTC). Until Phase 5, `enc_value`
+-is `plain::<canonical JSON>` and `value_hash` the upper-case hex SHA-256 of the
+-ref_id, a zero byte and that JSON; `integrity` is NULL. A write is a plain
++`created_by` (the pod), `creation_date` (UTC) and `integrity`. The codec
++(`codec.py`) makes `enc_value`, `value_hash` and `integrity`:
++- *unencrypted*: `plain::<canonical JSON>`, the upper-case hex SHA-256 of the
++  ref_id, a zero byte and that JSON, and NULL;
++- *uid-security*: the canonical JSON PKCS#7-padded and encrypted with AES in
++  the key's own mode (ECB, or CBC with a zero IV), written
++  `<key index>::<base64>`, exactly as uid-security-go's Encrypt writes it and
++  its Decrypter reads it (`crypto.py`); HMAC-SHA256 of the same input under a
++  key derived (HKDF) from the pool key `PII_HASH_KEY_INDEX` names; and, since
++  that routine has no tamper check, an integrity as `uid_master`'s:
++  `1::<SHA-256 hex>` of token, ref_id, sid, field_name, tool_field_name, the
++  canonical JSON and value_hash joined by `|`, encrypted with the same key.
++  Reading a row decrypts it and checks the integrity: a changed byte, a
++  ciphertext copied from another row or a changed column is
++  `PiiIntegrityError`. A `plain::` row is read whatever the setting, so the
++  packets in flight across the switch finish.
++
++The keys (`keys.py`) are one pool (`PII_KEY_POOL`, DEMO) of the organisation's
++key database, table `security_keys`, read once by a read-only user and held
++in memory; new rows use one of its active keys at random, and a row is read
++with the key it names, whatever that key's state. A key index the process
++has not read makes it read the pool again, at most once a minute
++(`PiiUnavailable` meanwhile). Where the organisation keeps the keys for its
++HSM (`PII_KEY_HSM=on`), each one is unwrapped while the pool is read, as
++hsm-go does it: a PKCS#11 session through PyKCS11, the object labelled with
++the pool's alias, `CKM_AES_CBC_PAD` with a zero IV; a refused PIN is not tried
++again. A write is a plain
+ INSERT: on a duplicate key the row is read back by (ref_id, value_hash) --
+ another writer stored the value first -- and with no such row the token
+ clashed and a new one is drawn. The app needs SELECT and INSERT only. At boot
+@@ -3207,17 +3235,22 @@ retry until it answers. `PiiUnavailable` is in `TRANSIENT_EXCEPTIONS`; a row
+ that cannot be read raises `PiiIntegrityError`. No message names a value.
+ 
+ **Boot** (`pii.validate`, from `validate_config`) refuses an unknown
+-`PII_VAULT`, `mysql` without `PII_VAULT_DB_URI`, `memory` in a pod, any
+-`PII_ENCRYPTION` but `off`, a field list that does not parse, and a pack opted
+-in that prefetches tools or lists one with no section in the field list. It
+-warns of a pack opted in while the vault is off, and of a vault that stores
+-values unencrypted. `/health` shows `"pii": {"vault", "encryption",
++`PII_VAULT`, `mysql` without `PII_VAULT_DB_URI` or without `PII_ENCRYPTION`
++set, `memory` in a pod, an unknown `PII_ENCRYPTION`, `uid-security` without
++its key settings (`PII_KEY_HSM=on` without the HSM's), a key pool that cannot
++be used (a key that is not hex or not an AES key, no active key, no key
++`PII_HASH_KEY_INDEX`), a field list that does not parse, and a pack opted in
++that prefetches tools or lists one with no section in the field list. It
++warns of a pack opted in while the vault is off, of a vault that stores
++values unencrypted, and of a vault or key database out of reach. `/health` shows `"pii": {"vault", "encryption",
+ "token_format"}`. Langfuse's masking (`redaction.redact_text`, section 3.13)
+ shields tokens from its patterns -- one UUID in 280 ends in twelve digits --
+ and shows a token in a personal key's place rather than redacting it.
+ 
+-**Settings**: `PII_VAULT`, `PII_VAULT_DB_URI`, `PII_ENCRYPTION` (`off`; Phase 5
+-adds `aes-gcm`) and `PII_FIELDS_FILE` (`.env.example`). **Metrics**:
++**Settings**: `PII_VAULT`, `PII_VAULT_DB_URI`, `PII_ENCRYPTION` (`off` or
++`uid-security`), `PII_KEY_DB_URI`, `PII_KEY_POOL`, `PII_HASH_KEY_INDEX`,
++`PII_KEY_HSM`, `PII_HSM_LIB_PATH`, `PII_HSM_SLOT_ID`, `PII_HSM_SLOT_PIN`,
++`PII_HSM_KEY_LABEL` and `PII_FIELDS_FILE` (`.env.example`). **Metrics**:
+ `pii_tokens_total{field_name, how}`, `pii_unresolved_tokens_total{reason}`,
+ `pii_vault_errors_total{operation}`, `pii_vault_seconds{operation}`,
+ `pii_escalations_total{service}`, `pii_casebook_findings_total{field_name}`
+diff --git a/PII_VAULT_PLAN.md b/PII_VAULT_PLAN.md
+index 182a039..a70d7bc 100644
+--- a/PII_VAULT_PLAN.md
++++ b/PII_VAULT_PLAN.md
+@@ -2,17 +2,20 @@
+ 
+ - **Date:** 2026-12-21. Updated the same day with the table as reviewed by
+   the architect.
+-- **Status:** Phases 1 to 4 are built in packet-CRM (2026-12-21, not yet
+-  committed): `src/pii`, the call sites, the guidance, metrics, the
++- **Status:** Phases 1 to 4 are built in packet-CRM (2026-12-21, committed): `src/pii`, the call sites, the guidance, metrics, the
+   dashboard, `pii_audit`, the docs, and enu-demographic opted in. Section 11
+   lists where the build departs from this plan. Phase 4's operations remain:
+   the grants, the stage settings, the casebook-service handover and the
+   first packets' checks (section 8, steps 1 to 5). The vault table exists on
+   stage, as in Appendix B: `evidence_store.evidence_pii`, created and
+   altered on 2026-12-21. Values are stored without encryption, on stage
+-  only; encryption is Phase 5 (D14). Q1 and Q2 are settled, Q3 and Q4 wait
+-  for Phase 5, and Q5 stays open: the relation type is left plain until the
+-  architect answers (decided 2026-12-21).
++  only. Phase 5's code is built (2026-12-22, not yet committed): the
++  organisation's own encryption, as its Go library uid-security-go does it,
++  keys from its key database, unwrapped by the HSM where it keeps them so
++  (D14, section 11). Stage stays unencrypted until its settings change
++  (section 8, step 6). Q1 to Q4 are settled, and Q5 stays open: the
++  relation type is left plain until the architect answers (decided
++  2026-12-21).
+ - **Scope:** enu-demographic's rejection lane. The resident's values that
+   reach packet-CRM through its tools are replaced by tokens everywhere the
+   service stores or sends data, except the model call itself. A vault holds
+@@ -65,7 +68,7 @@ vault database exists.
+ | 2 | The call sites: the packet's scope, mcp_client, the model wrapper, the two checks, schema 2.2. Inert while off | M |
+ | 3 | The Synthesis personal-data guidance, metrics and dashboard, the `pii_audit` CLI, docs | S |
+ | 4 | Stage, unencrypted: grants on the stage table, the casebook-service handover, enu-demographic opted in, the first packets checked | ops |
+-| 5 | Encryption, once stage works: AES-GCM and a keyed hash, keys from the organisation's key database (Q3, Q4), stage's unencrypted rows deleted; then prod | M, ops |
++| 5 | Encryption, once stage works: the organisation's routine (uid-security-go) with an encrypted integrity per row and a keyed hash, keys from the organisation's key database, unwrapped by the HSM where it keeps them so (Q3, Q4); stage's unencrypted rows deleted; then prod. Code built 2026-12-22 | M, ops |
+ 
+ ## 2. What the code does today
+ 
+@@ -314,8 +317,8 @@ manual review.**
+ - **A token with no row, or another scope's,** is left as it is and
+   counted. One of its own scope is also logged at ERROR.
+ - **A row that cannot be read** raises `PiiIntegrityError`: an `enc_value`
+-  that is not `plain::` JSON or, from Phase 5, a ciphertext whose
+-  authentication tag fails. The packet fails, and the log names the token,
++  that is not `plain::` JSON or, from Phase 5, an encrypted row that does
++  not decrypt or whose integrity does not match. The packet fails, and the log names the token,
+   never the value.
+ 
+ **D14. Values are stored unencrypted first; encryption comes in Phase 5.**
+@@ -335,34 +338,52 @@ stages.
+     (ref_id, value_hash) still makes concurrent inserts of one value end
+     with one token. It needs no key while the value sits in the same row.
+   - `integrity` is NULL.
+-- **Phase 5: AES-256-GCM,** before any prod packet.
+-  - Each value's canonical JSON is encrypted with a random 12-byte nonce.
+-    The associated data is the ref_id, the token and the field_name, so a
+-    ciphertext copied to another row fails to decrypt. `enc_value` becomes
+-    `<key id>::<base64 of nonce, ciphertext and tag>`, the convention of
+-    the organisation's `uid_master` table.
+-  - `value_hash` becomes HMAC-SHA256 with a secret key. Once the value is
+-    encrypted, an unkeyed hash would give it away: a mobile number or a
+-    DOB can be found by hashing every possible value. The HMAC cannot be
+-    reversed without the key.
+-  - Two keys come from the organisation's key database. They are read
+-    when the process starts and held only in memory. One encrypts, and its
+-    id goes into every `enc_value`; the other makes `value_hash`.
+-  - A row is decrypted with the key its `enc_value` names, so the
+-    encryption key can be rotated. Changing the hash key only means that a
+-    value seen on both sides of the change gets a second token.
++- **Phase 5: the organisation's own encryption** (`PII_ENCRYPTION=uid-security`),
++  before any prod packet. Q3 and Q4 were answered on 2026-12-22 with the
++  organisation's Go code: uid-security-go, hsm-go and
++  uid-v2master-persistence-go. A Go service reads our rows with that code
++  as it reads `uid_master`.
++  - `enc_value` is the canonical JSON encrypted as uid-security-go's
++    Encrypt does it: PKCS#7 padding, then AES in the key's own mode, ECB or
++    CBC with an all-zero IV, written `<key index>::<base64>`. The key is an
++    active key of the pool (`PII_KEY_POOL`, DEMO), chosen at random as its
++    GetFrom does.
++  - That routine is deterministic and has no tamper check, so `integrity`
++    is filled as `uid_master.integrity` is: `1::<SHA-256 hex>` of token,
++    ref_id, sid, field_name, tool_field_name, the value's canonical JSON and
++    value_hash, joined by `|` (a NULL sid is `null`), encrypted with the
++    same key. A changed byte, a ciphertext copied from another row, or a
++    changed column fails the check: PiiIntegrityError.
++  - `value_hash` is HMAC-SHA256 of the same input as the plain hash, under
++    a key derived with HKDF-SHA256 (info `evidence_pii value_hash 1`) from
++    the pool key `PII_HASH_KEY_INDEX` names. Once the value is encrypted,
++    an unkeyed hash would give it away: a mobile number or a DOB can be
++    found by hashing every possible value.
++  - The keys come from the organisation's key database, table
++    `security_keys`: `key_index`, `key_value` (hex), `key_algo_index` (1
++    ECB, 2 CBC), `key_state` (1 active), `key_pool_name`. One pool is read
++    once, by a read-only user, and held in memory only.
++  - Where the organisation keeps the keys for the HSM (`PII_KEY_HSM=on`, its
++    HsmEnabled), each `key_value` is unwrapped as hsm-go does it: a PKCS#11
++    session on the slot, logged in with the slot's PIN, the first object
++    labelled with the pool's alias, `CKM_AES_CBC_PAD` with a zero IV; the
++    session is closed after the read. A refused PIN is not tried again,
++    since repeated failures can lock the slot.
++  - A row is decrypted with the key its field names, whatever that key's
++    state, so keys can be rotated. A key index this process has not read
++    makes it read the pool again, at most once a minute. Changing the hash
++    key only means that a value seen on both sides of the change gets a
++    second token.
+   - The key database and the vault are on separate servers, with separate
+-    users. packet-CRM's key-database user is read-only and sees only its
+-    own keys. The `env` key provider is for the Mac and the tests only.
+-  - `integrity` stays NULL, since each value carries its own tag. It is
+-    filled only if the organisation's routine replaces AES-GCM (Q3).
++    users. packet-CRM's key-database user is read-only.
+ - **The switch:** `PII_ENCRYPTION` (5.11) picks what new rows get.
+   - Readers go by the prefix: `plain::` is read as JSON, and any other
+-    prefix is a key id. `plain` is reserved, and no key may be named so.
++    prefix is a key index. `plain` is not a number, so no key is named so.
+   - Rows written before the switch therefore stay readable, so packets in
+     flight finish. Stage's unencrypted rows are then deleted (rollout
+     step 6).
+-  - Prod never runs without encryption.
++  - Prod never runs without encryption: with the mysql vault,
++    `PII_ENCRYPTION` has no default and must be set.
+ 
+ **D15. MySQL, with the stage table already made.**
+ 
+@@ -395,8 +416,8 @@ Settled on 2026-12-21:
+ 
+ | | Question | Recommendation |
+ |---|---|---|
+-| Q3 | For Phase 5: which routine encrypts `enc_value`: AES-256-GCM (D14), or the organisation's routine that writes `uid_master`? | AES-GCM, unless the casebook service must decrypt with the organisation's routine. Then use that routine, and fill `integrity` as `uid_master` does, since its values carry no tamper check of their own. |
+-| Q4 | For Phase 5, the key database: its table and columns, how a key is named, whether the stored keys are themselves encrypted, and how a service signs in. | Needed before `KeyDbProvider` (4.2) is written. |
++| Q3 | For Phase 5: which routine encrypts `enc_value`: AES-256-GCM, or the organisation's routine that writes `uid_master`? | **Settled 2026-12-22:** the organisation's routine (uid-security-go), with `integrity` filled as `uid_master` fills it (D14). |
++| Q4 | For Phase 5, the key database: its table and columns, how a key is named, whether the stored keys are themselves encrypted, and how a service signs in. | **Settled 2026-12-22** from uid-security-go and hsm-go: `security_keys`, a key named by its `key_index`, stored as is or wrapped by an HSM key, read by a database user (D14). Still to get: the key database's host, a read-only user, the hash key's index, and whether the pool is kept for the HSM. |
+ | Q5 | The relation type: `uid_master` encrypts `res_guardian_reltn_type`, but Appendix A leaves `guardian_details.guardian_relation_type` and `headOfFamily.relation.relType` as `none`. | Ask the architect. If it is personal data, add a field_name `relation`. |
+ 
+ ## 4. The layer
+@@ -439,9 +460,9 @@ pii.chat_model_class(cls)                        # the model wrapper (D6): a cac
+ | Part | Module | v1 | Later |
+ |---|---|---|---|
+ | Vault | `vault.py`: a `Vault` protocol with `put(scope, items) -> tokens`, `get(scope, tokens) -> {token: Entry}` and `entries(scope) -> [Entry]` | `MemoryVault`, `SqlVault` | an organisation service, behind the same protocol |
+-| Storage form | `codec.py`: a `Codec` that writes and reads `enc_value`, and makes `value_hash` | `PlainCodec`: `plain::<JSON>` and SHA-256 | `AesGcmCodec` (Phase 5): `<key id>::<base64>` and HMAC-SHA256 |
+-| Keys | `keys.py`: a `KeyProvider` with `encryption_key() -> (key_id, bytes)`, `key(key_id) -> bytes` and `hash_key() -> bytes` | none | Phase 5: `KeyDbProvider` (the organisation's key database, Q4), `EnvKeyProvider` (the Mac and tests) |
+-| Crypto | `crypto.py`: AES-GCM with associated data, HMAC-SHA256 | none | Phase 5 |
++| Storage form | `codec.py`: a codec that seals a row (`enc_value`, `integrity`), opens it, and makes `value_hash` | `PlainCodec`: `plain::<JSON>` and SHA-256 | `SecurityKeyCodec` (Phase 5): `<key index>::<base64>`, an encrypted integrity, HMAC-SHA256 |
++| Keys | `keys.py`: `KeyStore` (`for_encryption()`, `key(index)`), `read_pool`, `Hsm` | none | Phase 5: the organisation's key database, unwrapped by the HSM through PyKCS11 when `PII_KEY_HSM=on` |
++| Crypto | `crypto.py`: uid-security-go's AES routine and field format, the organisation's integrity text | none | Phase 5 |
+ | Tokens | `tokens.py`: the format, its regular expression, UUID generation | format 1 | |
+ | Field list | `fields.py` and `personal_fields.toml` | in packet-CRM | in samadhaan-db-mcp's tool `_meta`, if another project uses the tools |
+ | Matching | `matching.py`: variants per field_name, shapes, near-copies | | |
+@@ -473,11 +494,11 @@ Appendix B on 2026-12-21. The tests create the same table on SQLite.
+ | `sid` | varchar(40), indexed, may be NULL | the packet's SID; NULL when the event has none |
+ | `field_name` | varchar(16) | what the value is (D2) |
+ | `tool_field_name` | varchar(200) | where it came from: `<tool>:<path>` (e.g. `demo_get_uid_status:guardian_details.guardian_name`), `text` (a form the model wrote, near-copies included) or `shape:<pattern>` (found only by its shape) |
+-| `enc_value` | varchar(4000), utf8mb4 | `plain::<canonical JSON>` until Phase 5, then `<key id>::<base64>` (D14) |
++| `enc_value` | varchar(4000), utf8mb4 | `plain::<canonical JSON>` until Phase 5, then `<key index>::<base64>` (D14) |
+ | `value_hash` | char(64) | upper-case hex SHA-256 of (ref_id, value) until Phase 5, then HMAC-SHA256; unique with `ref_id` |
+ | `created_by` | varchar(64) | the pod that wrote the row |
+ | `creation_date` | datetime | UTC |
+-| `integrity` | varchar(224), may be NULL | NULL, both unencrypted and with AES-GCM (Q3) |
++| `integrity` | varchar(224), may be NULL | NULL while unencrypted; from Phase 5 `<key index>::<base64>` of `1::<SHA-256 hex>` over the row (D14), about 112 characters |
+ 
+ - The canonical JSON is `json.dumps(value, ensure_ascii=False,
+   sort_keys=True, separators=(",", ":"))`, in UTF-8.
+@@ -485,8 +506,8 @@ Appendix B on 2026-12-21. The tests create the same table on SQLite.
+   `src/tools/agent_tools/_database.py` already does. Without it, a Hindi
+   value is garbled on the way in or out.
+ - The hash input is the ref_id, a zero byte, then that JSON.
+-- From Phase 5, the associated data is the ref_id, the token and the
+-  field_name, joined by zero bytes.
++- From Phase 5, the integrity covers token, ref_id, sid, field_name,
++  tool_field_name, the canonical JSON and value_hash, joined by `|`.
+ - A value at a path the field list does not name gets `field_name`
+   `unknown`, with its real `<tool>:<path>` as `tool_field_name`.
+ 
+@@ -633,18 +654,18 @@ way it reports the checkpointer.
+ |---|---|---|
+ | `PII_VAULT` | `off` | off, memory or mysql |
+ | `PII_VAULT_DB_URI` | | `mysql+pymysql://<user>@<host>/evidence_store`; the engine adds `charset=utf8mb4`. A Postgres URL later |
+-| `PII_ENCRYPTION` | `off` | `off` writes `plain::` rows (Phases 1 to 4, stage only); `aes-gcm` from Phase 5. Phase 5 drops the default with the mysql vault, so prod cannot start unencrypted by accident |
+-| `PII_KEY_PROVIDER` | `keydb` | Phase 5: `keydb`, or `env` for the Mac and the tests |
+-| `PII_KEY_DB_URI` | | Phase 5: the key database, with a read-only user |
+-| `PII_ENC_KEY_ID` | | Phase 5: the key that new rows are encrypted with |
+-| `PII_HASH_KEY_ID` | | Phase 5: the key that makes `value_hash` |
+-| `PII_DEV_KEY` | | Phase 5, `env` only: 32 bytes in base64 |
++| `PII_ENCRYPTION` | `off`, none with the mysql vault | `off` writes `plain::` rows (stage only); `uid-security` encrypts (Phase 5). The mysql vault refuses to boot without it, so prod cannot start unencrypted by accident |
++| `PII_KEY_DB_URI` | | `uid-security`: the key database (`security_keys`), with a read-only user, e.g. `mysql+pymysql://<user>:<password>@<host>/uid_security` |
++| `PII_KEY_POOL` | `DEMO` | `uid-security`: the pool read; new rows use its active keys |
++| `PII_HASH_KEY_INDEX` | | `uid-security`: the `key_index` of the pool key that `value_hash`'s key is derived from. Never changed once rows exist |
++| `PII_KEY_HSM` | none | `uid-security`: `on` when the key database keeps the keys for the HSM, `off` when it keeps them as they are |
++| `PII_HSM_LIB_PATH`, `PII_HSM_SLOT_ID`, `PII_HSM_SLOT_PIN`, `PII_HSM_KEY_LABEL` | | `PII_KEY_HSM=on`: hsm-go's LibPath, SlotId and SlotPin (from a secret), and the pool's alias in the organisation's KeyPool |
+ | `PII_FIELDS_FILE` | `src/pii/personal_fields.toml` | |
+ 
+-The key settings are for Phase 5, and are drafts until Q4 is answered.
+-
+-- `requirements.txt` pins `regex` (Phase 1) and `cryptography` (Phase 5)
+-  at the installed versions (2026.9.29 and 50.0.2).
++- `requirements.txt` pins `regex` (Phase 1), `cryptography` and `PyKCS11`
++  (Phase 5) at 2026.9.29, 50.0.2 and 1.5.21. PyKCS11 loads no library
++  until `PII_KEY_HSM=on`; the image then also needs the HSM's PKCS#11
++  library and its client configuration.
+ - `.env.example` lists the settings.
+ 
+ ### 5.12 Docs
+@@ -774,11 +795,21 @@ SQLite:
+ - a row is `plain::` JSON, and a Hindi name comes back unchanged;
+ - a row that is not `plain::` JSON raises `PiiIntegrityError`.
+ 
+-Phase 5 adds, for `AesGcmCodec`:
+-- a changed byte fails the tag;
+-- a ciphertext copied to another row fails;
+-- a row encrypted with an older key id still decrypts;
+-- `plain::` rows written before the switch are still read.
++Phase 5 adds `tests/test_pii_encryption.py`, and runs the contract above
++with both codecs:
++- known answers made by the organisation's Go code (aes.go's Encrypt,
++  integrity.go's computeIntegrityHash): fields, a whole row, and the row
++  this build seals with the same key;
++- a changed byte, a ciphertext or integrity copied from another row, a
++  changed column, no integrity, another version: each refused, naming no
++  value;
++- a retired key still decrypts; a key not yet read is retried, then
++  refused; `plain::` rows written before the switch are still read;
++- the key database read, and refused for a key that is not hex or not an
++  AES key, or a pool with no active key;
++- the HSM through a stand-in for PyKCS11: the calls hsm-go makes, a refused
++  PIN not tried again, a missing label, an HSM out of reach;
++- the settings at boot.
+ 
+ **mcp_client:**
+ - arguments are values on the wire, and tokens in the log line and the
+@@ -855,13 +886,23 @@ The suite stood at 3768 at b885397, with 9 skips and 1 strict xfail.
+    - The vault metrics are flat, and `pii_casebook_findings_total` is zero.
+    - Read `pii_tokens_total{how="unlisted"}` and the `unknown` tokens, and
+      update the field list from them.
+-6. **Add encryption (Phase 5), once stage works.**
+-   - Answer Q3 and Q4, then build `AesGcmCodec` and the key provider.
+-   - From the key database: the two key ids, and a read-only user for
+-     packet-CRM that sees only those keys.
+-   - Deploy to stage with `PII_ENCRYPTION=aes-gcm` and the key settings
+-     (5.11), plus `NO_PROXY` for the key database host. New rows are
+-     `<key id>::<base64>`, and rows already written stay readable.
++6. **Add encryption (Phase 5), once stage works.** The code is built
++   (2026-12-22).
++   - **Before this deploy**, stage's settings must say
++     `PII_ENCRYPTION=off`: from this build the mysql vault refuses to boot
++     without it.
++   - The casebook service must decrypt first: until it reads
++     `<key index>::<base64>` rows with the organisation's code, it serves
++     a tokenized casebook with its tokens.
++   - From the key database's owners: its host, a read-only user (SELECT on
++     `security_keys`, or a view of the pool), the pool (DEMO), the
++     `key_index` for `value_hash`, and whether the pool is kept for the
++     HSM. With the HSM: the library path in the image, the slot, the PIN
++     as a secret, and the pool's alias.
++   - Deploy to stage with `PII_ENCRYPTION=uid-security` and the key
++     settings (5.11). `/health` shows `"encryption": "uid-security"`. New
++     rows are `<key index>::<base64>` with an integrity, and rows already
++     written stay readable.
+    - Once the packets in flight have finished, a database admin deletes
+      the unencrypted rows:
+      `DELETE FROM evidence_store.evidence_pii WHERE enc_value LIKE 'plain::%';`
+@@ -869,7 +910,7 @@ The suite stood at 3768 at b885397, with 9 skips and 1 strict xfail.
+      stage.
+ 7. **Prod, encrypted from the first packet.** Create the table from
+    Appendix B in its own database (never `agentic_crm`), make the grants
+-   and the key settings as on stage, set `PII_ENCRYPTION=aes-gcm`, and
++   and the key settings as on stage, set `PII_ENCRYPTION=uid-security`, and
+    check the first packets as in step 5.
+ 8. **To switch off:** set the pack's `tokenize` to false first. Set
+    `PII_VAULT=off` only once the tokenized packets in flight have finished,
+@@ -901,7 +942,25 @@ The suite stood at 3768 at b885397, with 9 skips and 1 strict xfail.
+   rows once encryption is on (rollout step 6).
+ - **From Phase 5, anyone who can read both the key database and the vault
+   can decrypt every value.** Keep them on separate servers with separate
+-  users, and keep packet-CRM's key-database user read-only.
++  users, and keep packet-CRM's key-database user read-only. The pool's
++  keys are the organisation's, shared with the services that use that
++  pool: any of them can read the vault.
++- **The organisation's routine is deterministic.** The same value under
++  the same key is the same `enc_value`, so equal values in two packets can
++  be told apart from different ones when the random key choice falls on
++  the same key; ECB also repeats equal 16-byte blocks within a value. The
++  integrity is what refuses a changed row, as in `uid_master`.
++- **A `plain::` row is read whatever the setting,** so packets in flight
++  finish across the switch. Someone with UPDATE on the table could write
++  one in place of an encrypted row; delete the unencrypted rows once the
++  switch is done (rollout step 6), and grant UPDATE to no one.
++- **`PII_KEY_HSM` must match the key database.** Read without the HSM, a
++  wrapped AES-256 key is refused (48 bytes), but a wrapped AES-128 key is
++  32 bytes and would encrypt as an AES-256 key that no other service has.
++  Check the first encrypted rows with the casebook service.
++- **The HSM path has not met a real HSM.** It follows hsm-go call for call
++  and is tested through a stand-in for PyKCS11; run it once against the
++  HSM (or SoftHSM) before prod relies on it.
+ - **Gender still shows in text.** The words male, female and transgender
+   are tokenized, but pronouns ("she", "his") and words such as "daughter"
+   are not. The Synthesis guidance can ask for "the resident" instead.
+@@ -974,8 +1033,8 @@ and why:
+   dead-letters the packet rather than a casebook being saved unchecked.
+ - **Boot (5.6):** a vault that does not answer is a warning, not an error,
+   so its outage does not stop packets that are not tokenized; a missing
+-  table, or an `enc_value` that is not utf8mb4, is an error. `PII_ENCRYPTION`
+-  accepts only `off` until Phase 5.
++  table, or an `enc_value` that is not utf8mb4, is an error. Until Phase 5,
++  `PII_ENCRYPTION` accepted only `off`.
+ - **The casebook's `pii` block (D10)** is required on every finished record
+   of both lanes (a DLT record's is always `tokenized: false`) and null on a
+   short record.
+@@ -1009,7 +1068,8 @@ and why:
+   `SELECT tool_field_name, COUNT(*) FROM evidence_store.evidence_pii WHERE
+   field_name = 'unknown' AND tool_field_name NOT LIKE 'shape:%' AND
+   tool_field_name <> 'text' GROUP BY tool_field_name;`
+-- **Not built:** Phase 5 (encryption, keys), and the operations of Phase 4.
++- **Not built then:** Phase 5 (encryption, keys), and the operations of
++  Phase 4.
+ 
+ Tests: tests/test_pii_matching.py, test_pii_vault.py (memory and SQLite;
+ MySQL when `PII_TEST_MYSQL_URI` names a database to create the table in),
+@@ -1017,6 +1077,44 @@ test_pii_ledger.py, test_pii_wiring.py and test_pii_end_to_end.py. The full
+ suite: 3988 passed, 26 skipped (the 9 before, and 17 MySQL cases), 1 strict
+ xfail.
+ 
++### Phase 5 build notes (2026-12-22)
++
++Built from the organisation's Go code, read on 2026-12-22: uid-security-go
++(aes.go, decrypter.go, keyprovider.go, securitykeyprovider.go), hsm-go, and
++uid-v2master-persistence-go (utils/integrity.go, the `uid_master` model).
++Where the build departs from the plan above:
++
++- **The organisation's routine, not AES-GCM (Q3).** `enc_value` is what
++  uid-security-go's Encrypt writes, so its Decrypter reads it. That routine
++  has no tamper check, so `integrity` is filled as `uid_master`'s is
++  (D14), instead of staying NULL.
++- **A key is named by its `key_index`,** a number, as the organisation's
++  fields name it; there is no separate encryption key setting. New rows use
++  an active key of the pool, chosen at random as GetFrom does, so rotation
++  is the key database's `key_state`, not a setting.
++- **No `env` key provider.** Tests and the Mac read a key database like
++  any other: a SQLite file with a `security_keys` table will do.
++- **The HSM is optional and has no default (`PII_KEY_HSM`).** It follows
++  hsm-go: the HSM is used only while the pool is read, and the session is
++  closed after. A refused PIN stops further logins in the process.
++- **A key the process has not read** -- one added after it started --
++  makes it read the pool again, at most once a minute; until then the read
++  is `PiiUnavailable`, so the packet retries rather than fails.
++- **Every key of the pool must be an AES key, or none is used,** as
++  uid-security-go refuses the whole pool. A key of a mode this build does
++  not know is read but never chosen for new rows.
++- **The mysql vault needs `PII_ENCRYPTION` said** (5.11): stage must set
++  `off` before this build is deployed there.
++- **Checked against the Go code itself.** The reviewed files, built in a
++  scratch module with stand-ins for the HSM and key database, read every
++  row this build wrote and refused the tampered ones, and wrote rows this
++  build read. Their answers are the known answers in
++  tests/test_pii_encryption.py.
++
++Tests: tests/test_pii_encryption.py (new), and the vault contract with both
++codecs. The full suite: 4104 passed, 38 skipped (the 26 before and 12 more
++MySQL cases), 1 strict xfail.
++
+ ## Appendix A. Personal paths
+ 
+ Reviewed on 2026-12-21 (Q2). Every path not listed here is `none`, in the
+@@ -1148,6 +1246,13 @@ GRANT SELECT, INSERT ON evidence_store.evidence_pii TO '<packet-crm user>'@'%';
+ GRANT SELECT ON evidence_store.evidence_pii TO '<casebook service user>'@'%';
+ ```
+ 
++From Phase 5, on the organisation's key database (its own server), a
++read-only user for packet-CRM:
++
++```sql
++GRANT SELECT ON uid_security.security_keys TO '<packet-crm key user>'@'%';
++```
++
+ - **Lookups:** a packet's rows by `ref_id`, through the first column of
+   `UQ_evidence_pii_ref_value`, or by `sid`, through `IX_evidence_pii_sid`.
+   A token's row by `token`.
+diff --git a/requirements.txt b/requirements.txt
+index 14a739d..95e1cda 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -37,6 +37,13 @@ SQLAlchemy==2.0.51
+ # The PII layer's matcher (src/pii/matching.py): Unicode-aware boundaries
+ # (\p{L}\p{M}\p{N}) and scoped flags; was only a dependency of tiktoken.
+ regex==2026.9.29
++# The PII vault's encryption (src/pii/crypto.py, codec.py): AES as the
++# organisation's uid-security-go uses it, HKDF and HMAC. Was only a
++# dependency of google-auth.
++cryptography==50.0.2
++# The HSM that unwraps the organisation's keys (src/pii/keys.py), through its
++# PKCS#11 library, when PII_KEY_HSM=on. Loads no library until then.
++PyKCS11==1.5.21
+ PyMySQL==1.2.0
+ boto3==1.43.18
+ # zstd for the compressed log artifacts (src/storage/artifact_codec.py) when
+diff --git a/src/pii/__init__.py b/src/pii/__init__.py
+index 1e9751d..51d4a1b 100644
+--- a/src/pii/__init__.py
++++ b/src/pii/__init__.py
+@@ -7,7 +7,8 @@ replaced by tokens such as `[[pii:name:3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab]]`
+ everywhere the service stores or sends data -- graph state and checkpoints,
+ tool_evidence.json, the log lines, Langfuse, pending_rules.jsonl and the
+ casebook -- except the model call itself. A vault holds the values, keyed by
+-the packet: unencrypted on stage until Phase 5, encrypted after.
++the packet: unencrypted on stage (PII_ENCRYPTION=off), or encrypted with the
++organisation's keys as its uid-security-go does it (PII_ENCRYPTION=uid-security).
+ 
+     from src import pii
+ 
+@@ -26,12 +27,13 @@ nothing, which is how every pack not opted in, and every packet while
+ PII_VAULT is off, runs exactly as before.
+ 
+ Behind the calls, each part can be replaced without touching a call site:
+-the vault (`vault.py`), the storage form (`codec.py`), the token format
+-(`tokens.py`), the field list (`fields.py`) and the matcher
+-(`matching.py`). Encryption and its keys are Phase 5.
++the vault (`vault.py`), the storage form (`codec.py`, with `crypto.py` and
++`keys.py`), the token format (`tokens.py`), the field list (`fields.py`) and
++the matcher (`matching.py`).
+ """
+ import contextlib
+ import contextvars
++import re
+ import threading
+ from typing import Optional
+ 
+@@ -73,8 +75,48 @@ def marker(tokens: bool) -> dict:
+     return {"tokenized": bool(tokens), "token_format": TOKEN_FORMAT if tokens else None}
+ 
+ 
++def _codec():
++    """The codec PII_ENCRYPTION names. With uid-security, the key pool is
++    read now: PiiUnavailable when the key database cannot be reached,
++    PiiIntegrityError when its keys cannot be used."""
++    from src.pii.codec import PlainCodec, SecurityKeyCodec
++
++    encryption = settings.encryption()
++    if encryption == settings.ENCRYPTION_OFF:
++        return PlainCodec()
++    if encryption != settings.ENCRYPTION_UID_SECURITY:
++        raise PiiUnavailable(f"{settings.ENV_ENCRYPTION}={encryption!r} is not one of "
++                             f"{list(settings.ENCRYPTION_MODES)}")
++    from src.pii.keys import KeyStore
++
++    if not settings.key_db_uri():
++        raise PiiUnavailable(f"{settings.ENV_ENCRYPTION}=uid-security needs "
++                             f"{settings.ENV_KEY_DB_URI}")
++    try:
++        hash_key_index = settings.hash_key_index()
++    except ValueError:
++        hash_key_index = None
++    if hash_key_index is None:
++        raise PiiUnavailable(f"{settings.ENV_ENCRYPTION}=uid-security needs "
++                             f"{settings.ENV_HASH_KEY_INDEX}, a key_index")
++    hsm = None
++    if settings.key_hsm() == settings.HSM_ON:
++        from src.pii.keys import Hsm
++
++        try:
++            hsm = Hsm(settings.hsm_config())
++        except ValueError as error:
++            raise PiiUnavailable(f"PII_KEY_HSM=on: {error}") from None
++    elif settings.key_hsm() != settings.HSM_OFF:
++        raise PiiUnavailable(f"{settings.ENV_ENCRYPTION}=uid-security needs "
++                             f"{settings.ENV_KEY_HSM} set to on or off")
++    keys = KeyStore.from_database(settings.key_db_uri(), settings.key_pool(), hsm)
++    return SecurityKeyCodec(keys, hash_key_index)
++
++
+ def vault():
+-    """The vault PII_VAULT names, made on first use and kept."""
++    """The vault PII_VAULT names, with the codec PII_ENCRYPTION names, made
++    on first use and kept."""
+     global _vault
+     with _vault_lock:
+         if _vault is None:
+@@ -85,13 +127,14 @@ def vault():
+                 if settings.in_kubernetes():
+                     raise PiiUnavailable("PII_VAULT=memory refuses to run in a pod: a "
+                                          "restart would lose the values of packets in flight")
+-                _vault = MemoryVault(writer=settings.writer_name())
++                _vault = MemoryVault(codec=_codec(), writer=settings.writer_name())
+             elif mode == settings.VAULT_MYSQL:
+                 from src.pii.vault import SqlVault, make_engine
+ 
+                 if not settings.vault_uri():
+                     raise PiiUnavailable(f"PII_VAULT=mysql needs {settings.ENV_VAULT_DB_URI}")
+-                _vault = SqlVault(make_engine(settings.vault_uri()))
++                codec = _codec()
++                _vault = SqlVault(make_engine(settings.vault_uri()), codec=codec)
+             else:
+                 raise PiiUnavailable(f"no vault: PII_VAULT is {mode!r}")
+         return _vault
+@@ -198,9 +241,15 @@ def validate() -> tuple:
+     if mode not in settings.VAULT_MODES:
+         errors.append(f"{settings.ENV_VAULT}={mode!r} is not one of {list(settings.VAULT_MODES)}.")
+     encryption = settings.encryption()
+-    if encryption != settings.ENCRYPTION_OFF:
+-        errors.append(f"{settings.ENV_ENCRYPTION}={encryption!r}: encryption is Phase 5 of "
+-                      f"PII_VAULT_PLAN.md and is not built; only 'off' is accepted.")
++    if encryption not in settings.ENCRYPTION_MODES:
++        errors.append(f"{settings.ENV_ENCRYPTION}={encryption!r} is not one of "
++                      f"{list(settings.ENCRYPTION_MODES)}.")
++    if mode == settings.VAULT_MYSQL and not settings.encryption_set():
++        errors.append(f"{settings.ENV_VAULT}=mysql requires {settings.ENV_ENCRYPTION} to be "
++                      f"set: uid-security, or off where values may be stored unencrypted "
++                      f"(stage only).")
++    if encryption == settings.ENCRYPTION_UID_SECURITY:
++        errors += _key_setting_errors()
+     field_list, field_errors = fields.read(settings.fields_file())
+     errors += field_errors
+     if mode == settings.VAULT_MYSQL and not settings.vault_uri():
+@@ -227,12 +276,15 @@ def validate() -> tuple:
+             warnings.append(f"{name} is opted in to tokens, but {settings.ENV_VAULT} is off: "
+                             f"its packets are analysed without tokens.")
+ 
+-    if mode == settings.VAULT_MYSQL and settings.vault_uri() and not errors:
+-        if encryption == settings.ENCRYPTION_OFF:
++    if mode in (settings.VAULT_MEMORY, settings.VAULT_MYSQL) and not errors:
++        if mode == settings.VAULT_MYSQL and encryption == settings.ENCRYPTION_OFF:
+             warnings.append("The PII vault stores values unencrypted (PII_ENCRYPTION=off): "
+-                            "stage only, until Phase 5.")
++                            "stage only.")
+         try:
+-            vault().check()
++            # Reads the key pool when the vault encrypts.
++            made = vault()
++            if mode == settings.VAULT_MYSQL:
++                made.check()
+         except PiiIntegrityError as error:
+             errors.append(f"The PII vault cannot be used: {error}")
+         except PiiError as error:
+@@ -241,6 +293,41 @@ def validate() -> tuple:
+     return errors, warnings
+ 
+ 
++def _key_setting_errors() -> list:
++    """What PII_ENCRYPTION=uid-security lacks."""
++    errors = []
++    if not settings.key_db_uri():
++        errors.append(f"{settings.ENV_ENCRYPTION}=uid-security requires "
++                      f"{settings.ENV_KEY_DB_URI}, the key database.")
++    try:
++        index = settings.hash_key_index()
++    except ValueError as error:
++        errors.append(f"{settings.ENV_HASH_KEY_INDEX}={error.args[0]!r} is not a key_index "
++                      f"(a whole number).")
++    else:
++        if index is None:
++            errors.append(f"{settings.ENV_ENCRYPTION}=uid-security requires "
++                          f"{settings.ENV_HASH_KEY_INDEX}, the key_index that value_hash's "
++                          f"key is derived from.")
++    if not re.fullmatch(r"[A-Z0-9_]{1,64}", settings.key_pool()):
++        errors.append(f"{settings.ENV_KEY_POOL}={settings.key_pool()!r} is not a pool name.")
++    hsm = settings.key_hsm()
++    if hsm not in settings.HSM_MODES:
++        errors.append(f"{settings.ENV_ENCRYPTION}=uid-security requires {settings.ENV_KEY_HSM}: "
++                      f"on when the key database keeps the keys for the HSM, off when it "
++                      f"keeps them as they are.")
++    elif hsm == settings.HSM_ON:
++        try:
++            settings.hsm_config()
++        except ValueError as error:
++            errors.append(f"{settings.ENV_KEY_HSM}=on: {error}.")
++        try:
++            import PyKCS11  # noqa: F401
++        except ImportError:
++            errors.append(f"{settings.ENV_KEY_HSM}=on needs the PyKCS11 package.")
++    return errors
++
++
+ def reset() -> None:
+     """Forget the vault and every cached ledger and field list. For tests."""
+     global _vault
+diff --git a/src/pii/codec.py b/src/pii/codec.py
+index a1a0160..3a5181a 100644
+--- a/src/pii/codec.py
++++ b/src/pii/codec.py
+@@ -8,27 +8,61 @@ spaces, in UTF-8 and without escaping:
+ 
+     json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+ 
+-Phases 1 to 4 (stage only) store that form unencrypted. `enc_value` is
+-`plain::<canonical JSON>`, so a Hindi name reads as it is, and `value_hash`
+-is the upper-case hex SHA-256 of the ref_id, a zero byte and the canonical
+-JSON. The hash finds a value the packet already holds, and the unique key on
+-(ref_id, value_hash) makes concurrent inserts of one value end with one
+-token; it needs no key while the value sits in the same row.
+-
+-Phase 5 adds a codec that encrypts (`<key id>::<base64>`) and a keyed hash.
+-Readers go by the prefix: `plain` is reserved, so rows written before the
+-switch stay readable.
++A codec makes three columns of a row: `enc_value`, `value_hash` and
++`integrity`, and reads the value back from a row.
++
++- `PlainCodec` (PII_ENCRYPTION=off; stage only, Phases 1 to 4):
++  `enc_value` is `plain::<canonical JSON>`, `value_hash` the upper-case hex
++  SHA-256 of the ref_id, a zero byte and the canonical JSON, and `integrity`
++  NULL.
++- `SecurityKeyCodec` (PII_ENCRYPTION=uid-security, Phase 5): the
++  organisation's own routine, as its Go library uid-security-go and its
++  `uid_master` table use it (crypto.py, keys.py).
++  - `enc_value` is the canonical JSON encrypted with an active key of the
++    pool, chosen at random: `<key index>::<base64>`.
++  - `integrity` is `1::<SHA-256 hex>` of the row's fields joined by `|`,
++    encrypted with the same key, as `uid_master.integrity` is. Version 1
++    covers, in this order: token, ref_id, sid, field_name, tool_field_name,
++    the value's canonical JSON, value_hash; a NULL sid is `null`. AES in
++    ECB or CBC with a zero IV has no tamper check of its own, so this is
++    what refuses a changed byte, a ciphertext copied from another row, or a
++    row whose other columns were changed.
++  - `value_hash` is HMAC-SHA256 of the same input as the plain hash, in
++    upper-case hex, under a key derived (HKDF-SHA256, info
++    `evidence_pii value_hash 1`) from the key PII_HASH_KEY_INDEX names. An
++    unkeyed hash of an encrypted value would give it away: a mobile number
++    or a date of birth can be found by hashing every possible one.
++
++Readers go by the prefix: `plain::` is read as JSON whatever the setting,
++so rows written before encryption was switched on stay readable; any other
++prefix is a key index, and only `SecurityKeyCodec` reads it. Every error is
++PiiIntegrityError, naming the token and never the value.
+ """
+ import hashlib
++import hmac
+ import json
++from typing import Mapping, Optional
+ 
++from src.pii import crypto
+ from src.pii.errors import PiiIntegrityError
+ 
+-#: The prefix of an unencrypted `enc_value`. Reserved: no key may be named so.
++#: The prefix of an unencrypted `enc_value`. Reserved: a key index is a number.
+ PLAIN_PREFIX = "plain::"
+ 
+ #: What `enc_value` holds at most, in characters (the column's width).
+ MAX_ENC_VALUE_CHARS = 4000
++#: What `integrity` holds at most (the column's width).
++MAX_INTEGRITY_CHARS = 224
++
++#: The integrity version this build writes, and the fields each version
++#: covers, in order. `value` is the value's canonical JSON.
++INTEGRITY_VERSION = "1"
++INTEGRITY_FIELDS = {
++    "1": ("token", "ref_id", "sid", "field_name", "tool_field_name", "value", "value_hash"),
++}
++
++#: HKDF's info for the key that makes `value_hash`.
++HASH_KEY_INFO = b"evidence_pii value_hash 1"
+ 
+ 
+ def canonical(value) -> str:
+@@ -36,9 +70,28 @@ def canonical(value) -> str:
+     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+ 
+ 
++def _hash_input(ref_id: str, value) -> bytes:
++    return ref_id.encode("utf-8") + b"\x00" + canonical(value).encode("utf-8")
++
++
++def _too_long(enc_value: str) -> PiiIntegrityError:
++    return PiiIntegrityError(
++        f"a value of {len(enc_value)} characters stored does not fit enc_value "
++        f"({MAX_ENC_VALUE_CHARS})")
++
++
++def _read_plain(enc_value: str, token: str):
++    try:
++        return json.loads(enc_value[len(PLAIN_PREFIX):])
++    except ValueError:
++        raise PiiIntegrityError(
++            f"the vault row of token {token or '?'} holds plain:: text that is "
++            f"not JSON") from None
++
++
+ class PlainCodec:
+     """Values stored unencrypted, as `plain::<canonical JSON>`, with an
+-    unkeyed SHA-256 to find them by. Stage only, until Phase 5."""
++    unkeyed SHA-256 to find them by. Stage only, before encryption."""
+ 
+     name = "plain"
+     encrypts = False
+@@ -46,29 +99,120 @@ class PlainCodec:
+     def encode(self, value) -> str:
+         encoded = PLAIN_PREFIX + canonical(value)
+         if len(encoded) > MAX_ENC_VALUE_CHARS:
+-            raise PiiIntegrityError(
+-                f"a value of {len(encoded)} characters does not fit enc_value "
+-                f"({MAX_ENC_VALUE_CHARS})")
++            raise _too_long(encoded)
+         return encoded
+ 
+     def decode(self, enc_value: str, token: str = ""):
+-        """The value a row holds. Raises PiiIntegrityError, naming the token
+-        and never the value, for a row this codec cannot read."""
++        """The value an `enc_value` holds. Raises PiiIntegrityError, naming
++        the token and never the value, for one this codec cannot read."""
+         if not isinstance(enc_value, str) or not enc_value.startswith(PLAIN_PREFIX):
+             prefix = enc_value.split("::", 1)[0] if isinstance(enc_value, str) else None
+             raise PiiIntegrityError(
+                 f"the vault row of token {token or '?'} is not plain:: JSON "
+-                f"(prefix {prefix!r}); this build reads no encrypted rows")
+-        try:
+-            return json.loads(enc_value[len(PLAIN_PREFIX):])
+-        except ValueError:
++                f"(prefix {prefix!r}); reading an encrypted row needs "
++                f"PII_ENCRYPTION=uid-security and its keys")
++        return _read_plain(enc_value, token)
++
++    def value_hash(self, ref_id: str, value) -> str:
++        return hashlib.sha256(_hash_input(ref_id, value)).hexdigest().upper()
++
++    def seal(self, row: Mapping, value) -> tuple:
++        """(enc_value, integrity) of a new row."""
++        return self.encode(value), None
++
++    def open(self, row: Mapping):
++        """The value of a row as the table holds it."""
++        return self.decode(row["enc_value"], row.get("token") or "")
++
++
++class SecurityKeyCodec:
++    """Values encrypted with the organisation's keys, as uid-security-go
++    writes them, each row with its encrypted integrity."""
++
++    name = "uid-security"
++    encrypts = True
++
++    def __init__(self, keys, hash_key_index: int):
++        """`keys` is a keys.KeyStore. Reads the keys now, so a pool that
++        cannot be used fails at boot rather than on a packet."""
++        from cryptography.hazmat.primitives import hashes
++        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++
++        self.keys = keys
++        self.hash_key_index = hash_key_index
++        source = keys.ring().key(hash_key_index)
++        if source is None:
+             raise PiiIntegrityError(
+-                f"the vault row of token {token or '?'} holds plain:: text that is "
+-                f"not JSON") from None
++                f"PII_HASH_KEY_INDEX {hash_key_index} is not a key of pool {keys.pool}")
++        self._hash_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
++                              info=HASH_KEY_INFO).derive(source.value)
+ 
+     def value_hash(self, ref_id: str, value) -> str:
+-        digest = hashlib.sha256()
+-        digest.update(ref_id.encode("utf-8"))
+-        digest.update(b"\x00")
+-        digest.update(canonical(value).encode("utf-8"))
+-        return digest.hexdigest().upper()
++        return hmac.new(self._hash_key, _hash_input(ref_id, value),
++                        hashlib.sha256).hexdigest().upper()
++
++    def seal(self, row: Mapping, value) -> tuple:
++        """(enc_value, integrity) of a new row: `row` holds its other
++        columns."""
++        key = self.keys.for_encryption()
++        text = canonical(value)
++        enc_value = crypto.seal(key, text.encode("utf-8"))
++        if len(enc_value) > MAX_ENC_VALUE_CHARS:
++            raise _too_long(enc_value)
++        integrity = crypto.seal(key, crypto.integrity_text(
++            INTEGRITY_VERSION, _covered(INTEGRITY_VERSION, row, text)).encode("ascii"))
++        if len(integrity) > MAX_INTEGRITY_CHARS:
++            raise PiiIntegrityError(f"an integrity of {len(integrity)} characters does not "
++                                    f"fit the column ({MAX_INTEGRITY_CHARS})")
++        return enc_value, integrity
++
++    def open(self, row: Mapping):
++        """The value of a row: decrypted, then checked against the row's
++        integrity. A `plain::` row, written before the switch, is read as
++        JSON."""
++        enc_value = row["enc_value"]
++        token = row.get("token") or "?"
++        if isinstance(enc_value, str) and enc_value.startswith(PLAIN_PREFIX):
++            return _read_plain(enc_value, token)
++        try:
++            text = self._decrypted(enc_value, "enc_value")
++            try:
++                value = json.loads(text)
++            except ValueError:
++                raise PiiIntegrityError("its enc_value does not decrypt to JSON") from None
++            self._verify(row, text)
++        except PiiIntegrityError as error:
++            raise PiiIntegrityError(f"the vault row of token {token}: {error}") from None
++        return value
++
++    def _decrypted(self, field: Optional[str], column: str) -> str:
++        if not isinstance(field, str) or not field:
++            raise PiiIntegrityError(f"its {column} is empty")
++        parsed = crypto.parse(field)
++        if parsed is None:
++            raise PiiIntegrityError(
++                f"its {column} is neither plain:: JSON nor <key index>::<base64>")
++        index, data = parsed
++        try:
++            return crypto.decrypt(self.keys.key(index), data).decode("utf-8")
++        except UnicodeDecodeError:
++            raise PiiIntegrityError(f"its {column} does not decrypt to UTF-8") from None
++        except PiiIntegrityError as error:
++            raise PiiIntegrityError(f"its {column} does not decrypt: {error}") from None
++
++    def _verify(self, row: Mapping, text: str) -> None:
++        version, digest = crypto.split_integrity(self._decrypted(row.get("integrity"),
++                                                                 "integrity"))
++        if version not in INTEGRITY_FIELDS:
++            raise PiiIntegrityError(f"its integrity has version {version!r}, which this "
++                                    f"build does not know")
++        _version, expected = crypto.split_integrity(
++            crypto.integrity_text(version, _covered(version, row, text)))
++        if not hmac.compare_digest(digest, expected):
++            raise PiiIntegrityError("its integrity does not match the row")
++
++
++def _covered(version: str, row: Mapping, text: str) -> list:
++    """The fields an integrity of `version` covers, with the value's
++    canonical JSON as `value`."""
++    return [text if name == "value" else row.get(name) for name in INTEGRITY_FIELDS[version]]
+diff --git a/src/pii/crypto.py b/src/pii/crypto.py
+new file mode 100644
+index 0000000..b30acd5
+--- /dev/null
++++ b/src/pii/crypto.py
+@@ -0,0 +1,167 @@
++"""
++The organisation's field encryption, as its Go library uid-security-go does
++it (`aes.go`, `decrypter.go`), so that a service holding the same keys reads
++what this one writes, and the other way round (PII_VAULT_PLAN.md D14).
++
++An encrypted field is text: `<key index>::<base64>`.
++
++- The key index names a key of the organisation's key database
++  (`security_keys.key_index`, keys.py).
++- The base64 is the standard alphabet, padded.
++- The bytes are the value's bytes, PKCS#7-padded to whole 16-byte blocks (a
++  value already of whole blocks gains a block), encrypted with AES under that
++  key. The key's size picks AES-128, -192 or -256, and its `key_algo_index`
++  the mode: 1 is ECB, 2 is CBC with an all-zero IV.
++
++The same key and value always give the same field, and a field carries no
++tamper check of its own: the row's `integrity` (codec.py) is that check, as
++in the organisation's `uid_master` table.
++
++Text with no `::` is not encrypted (uid-security-go's parser copies it as it
++is); text with more than one is not a field.
++
++Errors are PiiIntegrityError and never name a value or a key's bytes.
++"""
++import base64
++import binascii
++import hashlib
++import re
++from dataclasses import dataclass, field
++from typing import Optional
++
++from src.pii.errors import PiiIntegrityError
++
++#: `key_algo_index`: the AES mode a key encrypts with.
++AES_ECB = 1
++AES_CBC = 2
++ALGORITHMS = {AES_ECB: "AES/ECB", AES_CBC: "AES/CBC"}
++
++#: `key_state` of a key that new values may be encrypted with. Any other
++#: state still decrypts what was written with it.
++ACTIVE = 1
++
++BLOCK_SIZE = 16
++#: The IV of CBC: all zero, uid-security-go's NullIv.
++NULL_IV = bytes(BLOCK_SIZE)
++KEY_SIZES = (16, 24, 32)
++
++#: Between a field's key index and its base64.
++SEPARATOR = "::"
++
++_INDEX = re.compile(r"[0-9]{1,9}")
++
++
++@dataclass(frozen=True)
++class SecurityKey:
++    """One row of the key database, its value decoded."""
++
++    index: int
++    value: bytes = field(repr=False)
++    algo: int
++    state: int
++    pool: str
++
++    @property
++    def active(self) -> bool:
++        return self.state == ACTIVE
++
++    @property
++    def supported(self) -> bool:
++        """Whether this build can encrypt and decrypt with it."""
++        return self.algo in ALGORITHMS
++
++    def validate(self) -> None:
++        """uid-security-go's check when its keys load: an AES key's size."""
++        if len(self.value) not in KEY_SIZES:
++            raise PiiIntegrityError(
++                f"key {self.index} of pool {self.pool} is {len(self.value)} bytes, not an "
++                f"AES key (16, 24 or 32)")
++
++
++def _cipher(key: SecurityKey):
++    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
++
++    if key.algo == AES_ECB:
++        mode = modes.ECB()  # noqa: S305 -- the organisation's format, read and written as is
++    elif key.algo == AES_CBC:
++        mode = modes.CBC(NULL_IV)
++    else:
++        raise PiiIntegrityError(
++            f"key {key.index} has key_algo_index {key.algo}, which this build does not "
++            f"know (1 is AES/ECB, 2 is AES/CBC)")
++    return Cipher(algorithms.AES(key.value), mode)
++
++
++def encrypt(key: SecurityKey, data: bytes) -> bytes:
++    """`data` PKCS#7-padded and encrypted with `key`: uid-security-go's
++    Encrypt."""
++    pad = BLOCK_SIZE - len(data) % BLOCK_SIZE
++    encryptor = _cipher(key).encryptor()
++    return encryptor.update(data + bytes([pad]) * pad) + encryptor.finalize()
++
++
++def decrypt(key: SecurityKey, data: bytes) -> bytes:
++    """What `encrypt` was given: uid-security-go's Decrypt. A ciphertext that
++    is not whole blocks, or whose padding is wrong (another key's, or a
++    changed byte), raises."""
++    if not data or len(data) % BLOCK_SIZE:
++        raise PiiIntegrityError("the ciphertext is not a whole number of AES blocks")
++    decryptor = _cipher(key).decryptor()
++    plain = decryptor.update(data) + decryptor.finalize()
++    pad = plain[-1]
++    if not 1 <= pad <= BLOCK_SIZE or plain[-pad:] != bytes([pad]) * pad:
++        raise PiiIntegrityError("the padding is wrong: another key, or a changed byte")
++    return plain[:-pad]
++
++
++def seal(key: SecurityKey, data: bytes) -> str:
++    """`<key index>::<base64>` of `data` encrypted with `key`."""
++    return f"{key.index}{SEPARATOR}{base64.b64encode(encrypt(key, data)).decode('ascii')}"
++
++
++def is_field(text: str) -> bool:
++    """Whether `text` has the shape of an encrypted field."""
++    return parse(text) is not None
++
++
++def parse(text: str) -> Optional[tuple]:
++    """(key index, ciphertext) of a field, or None for text with no `::`,
++    which is not encrypted. Raises for text with `::` that is not a field."""
++    if not isinstance(text, str) or SEPARATOR not in text:
++        return None
++    parts = text.split(SEPARATOR)
++    if len(parts) != 2 or not _INDEX.fullmatch(parts[0]):
++        raise PiiIntegrityError("the text is not <key index>::<base64>")
++    try:
++        data = base64.b64decode(parts[1], validate=True)
++    except (binascii.Error, ValueError):
++        raise PiiIntegrityError("the text after the key index is not base64") from None
++    return int(parts[0]), data
++
++
++# ---------------------------------------------------------------------------
++# Integrity, as the organisation's tables keep it
++# ---------------------------------------------------------------------------
++
++#: Joins the fields an integrity hash covers (uid-v2master-persistence-go's
++#: PipeDelimiter).
++INTEGRITY_DELIMITER = "|"
++#: How a missing field is written into the joined text.
++INTEGRITY_NULL = "null"
++
++
++def integrity_text(version: str, fields: list) -> str:
++    """`<version>::<lower-case hex SHA-256>` of `fields` joined by `|`, a
++    None as `null`: what an organisation table's `integrity` holds before it
++    is encrypted."""
++    joined = INTEGRITY_DELIMITER.join(INTEGRITY_NULL if part is None else str(part)
++                                      for part in fields)
++    return f"{version}{SEPARATOR}{hashlib.sha256(joined.encode('utf-8')).hexdigest()}"
++
++
++def split_integrity(text: str) -> tuple:
++    """(version, hex digest) of a decrypted integrity."""
++    parts = text.split(SEPARATOR)
++    if len(parts) != 2 or not parts[0] or not re.fullmatch(r"[0-9a-f]{64}", parts[1]):
++        raise PiiIntegrityError("the integrity is not <version>::<SHA-256 hex>")
++    return parts[0], parts[1]
+diff --git a/src/pii/keys.py b/src/pii/keys.py
+new file mode 100644
+index 0000000..cc985e2
+--- /dev/null
++++ b/src/pii/keys.py
+@@ -0,0 +1,330 @@
++"""
++The organisation's keys, read from its key database as uid-security-go reads
++them (PII_VAULT_PLAN.md D14, Q4).
++
++The table is `security_keys`:
++
++    key_index       int    the key's number; an encrypted field names it
++    key_value       text   the key's bytes, in hex
++    key_algo_index  int    1 AES/ECB, 2 AES/CBC with a zero IV (crypto.py)
++    key_state       int    1 is active: new values may be encrypted with it
++    key_pool_name   text   the pool, such as DEMO or BIO
++
++Only one pool is read (PII_KEY_POOL, DEMO by default), by a read-only user,
++once, and the connection is closed: the keys are then held in memory only.
++New rows are encrypted with an active key of the pool chosen at random, as
++uid-security-go's GetFrom does; a row is decrypted with the key its field
++names, whatever that key's state, so keys can be rotated.
++
++A field naming a key this process has not loaded -- one added after it
++started, by another pod's newer read -- makes it read the pool again, at most
++once a minute; until it may, the read is PiiUnavailable, which the caller
++retries.
++
++The HSM (PII_KEY_HSM). Where the organisation keeps its keys for the HSM
++(uid-security-go's HsmEnabled, its default), `key_value` is the key
++encrypted by a key that never leaves the HSM. Each read then does what
++uid-security-go does with the organisation's hsm-go: open a session on the
++slot (serial, read-write), log in as the user with the slot's PIN, take the
++first object labelled PII_HSM_KEY_LABEL (the pool's alias), decrypt every
++`key_value` with it in CKM_AES_CBC_PAD with an all-zero IV, and log out and
++close the session. Python reaches the HSM's PKCS#11 library through PyKCS11.
++A PIN the HSM refuses is not tried again by this process: repeated logins
++with a wrong PIN can lock the slot.
++
++With PII_KEY_HSM=off, `key_value` is the key itself (HsmEnabled=false). Say
++which in every environment: a wrapped AES-256 key is 48 bytes and is refused
++as no AES key, but a wrapped AES-128 key is 32 bytes and would be taken for
++an AES-256 key.
++
++Every key of the pool must be 16, 24 or 32 bytes, or none is used, as in
++uid-security-go. Errors never name a key's bytes or the PIN.
++"""
++import binascii
++import secrets
++import threading
++import time
++from dataclasses import dataclass, field
++from typing import Callable, Iterable, Optional
++
++from src.pii.crypto import NULL_IV, SecurityKey
++from src.pii.errors import PiiIntegrityError, PiiUnavailable
++
++#: The key database's table, as uid-security-go names it.
++KEY_TABLE = "security_keys"
++
++#: Seconds between two reads of the pool prompted by a key it lacked.
++RELOAD_AFTER_SECONDS = 60.0
++
++
++class KeyRing:
++    """One read of a pool: every key by its index, and the active ones."""
++
++    def __init__(self, keys: Iterable[SecurityKey], pool: str):
++        self.pool = pool
++        self._by_index: dict = {}
++        for key in keys:
++            key.validate()
++            if key.index in self._by_index:
++                raise PiiIntegrityError(f"key index {key.index} appears twice in pool {pool}")
++            self._by_index[key.index] = key
++        #: The keys new values may be encrypted with: active, of the pool, and
++        #: of a mode this build knows.
++        self.active = [key for key in self._by_index.values()
++                       if key.active and key.pool == pool and key.supported]
++
++    def __len__(self) -> int:
++        return len(self._by_index)
++
++    def key(self, index: int) -> Optional[SecurityKey]:
++        return self._by_index.get(index)
++
++
++# ---------------------------------------------------------------------------
++# The HSM
++# ---------------------------------------------------------------------------
++
++#: PKCS#11 return values that mean the slot refused the PIN.
++PIN_REFUSED = {0xA0: "CKR_PIN_INCORRECT", 0xA1: "CKR_PIN_INVALID",
++               0xA2: "CKR_PIN_LEN_RANGE", 0xA3: "CKR_PIN_EXPIRED", 0xA4: "CKR_PIN_LOCKED"}
++
++
++@dataclass(frozen=True)
++class HsmConfig:
++    """Where the key that unwraps the pool's keys lives: hsm-go's
++    SessionConfig (LibPath, SlotId, SlotPin) and the pool's alias."""
++
++    lib_path: str
++    slot_id: int
++    label: str
++    pin: str = field(repr=False)
++
++
++def _ckr(error) -> str:
++    """A PKCS#11 error as its code's name, never more."""
++    value = getattr(error, "value", None)
++    return PIN_REFUSED.get(value) or (f"0x{value:08X}" if isinstance(value, int) and value >= 0
++                                      else "the library did not load")
++
++
++class Hsm:
++    """Unwraps a pool's keys, one session per read, as uid-security-go does
++    through hsm-go."""
++
++    def __init__(self, config: HsmConfig, pkcs11=None):
++        self.config = config
++        #: The PyKCS11 module, or a stand-in for tests.
++        self._pkcs11 = pkcs11
++        #: Why the slot refused the PIN, once it has.
++        self._refused: Optional[str] = None
++
++    def _module(self):
++        if self._pkcs11 is None:
++            try:
++                import PyKCS11
++            except ImportError:
++                raise PiiIntegrityError("PII_KEY_HSM=on needs the PyKCS11 package") from None
++            self._pkcs11 = PyKCS11
++        return self._pkcs11
++
++    def unwrap(self, wrapped: dict) -> dict:
++        """{key index: key} for {key index: key_value as stored}."""
++        if self._refused:
++            raise PiiIntegrityError(
++                f"the HSM refused PII_HSM_SLOT_PIN ({self._refused}); this process does not "
++                f"try it again, as more failed logins can lock the slot. Correct it and "
++                f"restart.")
++        pk = self._module()
++        lib = pk.PyKCS11Lib()
++        try:
++            lib.load(self.config.lib_path)
++        except pk.PyKCS11Error as error:
++            raise PiiIntegrityError(
++                f"the PKCS#11 library PII_HSM_LIB_PATH could not be loaded ({_ckr(error)})"
++            ) from None
++        try:
++            return self._unwrap(pk, lib, wrapped)
++        finally:
++            _quietly(lib.unload)
++
++    def _unwrap(self, pk, lib, wrapped: dict) -> dict:
++        slot = self.config.slot_id
++        try:
++            session = lib.openSession(slot, pk.CKF_SERIAL_SESSION | pk.CKF_RW_SESSION)
++        except pk.PyKCS11Error as error:
++            raise PiiUnavailable(
++                f"the HSM opened no session on slot {slot} ({_ckr(error)})") from None
++        try:
++            try:
++                session.login(self.config.pin, pk.CKU_USER)
++            except pk.PyKCS11Error as error:
++                if getattr(error, "value", None) in PIN_REFUSED:
++                    self._refused = _ckr(error)
++                    raise PiiIntegrityError(
++                        f"the HSM refused PII_HSM_SLOT_PIN on slot {slot} ({self._refused}); "
++                        f"it is not tried again until a restart") from None
++                raise PiiUnavailable(
++                    f"the HSM did not log in on slot {slot} ({_ckr(error)})") from None
++            try:
++                return self._decrypt_all(pk, session, wrapped)
++            finally:
++                _quietly(session.logout)
++        finally:
++            _quietly(session.closeSession)
++
++    def _decrypt_all(self, pk, session, wrapped: dict) -> dict:
++        label = self.config.label
++        try:
++            handles = session.findObjects([(pk.CKA_LABEL, label)])
++        except pk.PyKCS11Error as error:
++            raise PiiUnavailable(f"the HSM could not be searched ({_ckr(error)})") from None
++        if not handles:
++            raise PiiIntegrityError(f"the HSM has no object labelled {label!r} "
++                                    f"(PII_HSM_KEY_LABEL)")
++        mechanism = pk.Mechanism(pk.CKM_AES_CBC_PAD, NULL_IV)
++        unwrapped = {}
++        for index, value in wrapped.items():
++            try:
++                unwrapped[index] = bytes(session.decrypt(handles[0], value, mechanism))
++            except pk.PyKCS11Error as error:
++                raise PiiIntegrityError(
++                    f"the HSM could not unwrap key {index} with {label!r} ({_ckr(error)})"
++                ) from None
++        return unwrapped
++
++
++def _quietly(close) -> None:
++    """Close what was opened; a failure to close changes nothing read."""
++    try:
++        close()
++    except Exception:  # noqa: BLE001 -- a close's failure is not the read's
++        pass
++
++
++# ---------------------------------------------------------------------------
++# The key database
++# ---------------------------------------------------------------------------
++
++def _decoded(row, pool: str) -> SecurityKey:
++    index = int(row.key_index)
++    raw = row.key_value
++    if isinstance(raw, (bytes, bytearray)):
++        raw = bytes(raw).decode("ascii", "replace")
++    try:
++        # Strict, as Go's hex.DecodeString: no spaces, an even length.
++        value = binascii.unhexlify(raw or "")
++    except (binascii.Error, ValueError):
++        raise PiiIntegrityError(f"key {index} of pool {pool}: key_value is not hex") from None
++    return SecurityKey(index=index, value=value, algo=int(row.key_algo_index),
++                       state=int(row.key_state), pool=str(row.key_pool_name or "").upper())
++
++
++def read_pool(uri: str, pool: str, hsm: Optional[Hsm] = None) -> KeyRing:
++    """Every key of `pool` in the key database `uri` (a SQLAlchemy URL),
++    unwrapped by `hsm` when the keys are stored for the HSM. The connection
++    and the HSM session are closed before this returns."""
++    from sqlalchemy import create_engine, exc, text
++    from sqlalchemy.engine import make_url
++    from sqlalchemy.pool import NullPool
++
++    try:
++        url = make_url(uri)
++    except Exception:
++        raise PiiIntegrityError("PII_KEY_DB_URI is not a database URL") from None
++    options = {"poolclass": NullPool}
++    if url.get_backend_name() == "mysql":
++        options["connect_args"] = {"connect_timeout": 5, "read_timeout": 15}
++    engine = create_engine(url, **options)
++    try:
++        with engine.connect() as connection:
++            rows = connection.execute(text(
++                "SELECT key_index, key_value, key_algo_index, key_state, key_pool_name "
++                f"FROM {KEY_TABLE} WHERE UPPER(key_pool_name) = :pool"), {"pool": pool}).all()
++    except exc.SQLAlchemyError as error:
++        cause = getattr(error, "orig", None) or error
++        raise PiiUnavailable(
++            f"the key database could not be read ({type(cause).__name__}: "
++            f"{_error_code(cause)})") from None
++    finally:
++        engine.dispose()
++    keys = [_decoded(row, pool) for row in rows]
++    if hsm is not None and keys:
++        values = hsm.unwrap({key.index: key.value for key in keys})
++        keys = [SecurityKey(index=key.index, value=values[key.index], algo=key.algo,
++                            state=key.state, pool=key.pool) for key in keys]
++    return KeyRing(keys, pool)
++
++
++def _error_code(error) -> str:
++    """A driver error's code, never its message."""
++    args = getattr(error, "args", ())
++    if args and isinstance(args[0], int):
++        return str(args[0])
++    return getattr(error, "sqlstate", None) or "no code"
++
++
++class KeyStore:
++    """The keys of one pool, read on first use and kept. Thread-safe."""
++
++    def __init__(self, load: Callable[[], KeyRing], pool: str,
++                 reload_after: float = RELOAD_AFTER_SECONDS,
++                 clock: Callable[[], float] = time.monotonic):
++        self._load = load
++        self.pool = pool
++        self._reload_after = reload_after
++        self._clock = clock
++        self._lock = threading.Lock()
++        self._ring: Optional[KeyRing] = None
++        self._read_at = 0.0
++
++    @classmethod
++    def from_database(cls, uri: str, pool: str, hsm: Optional[Hsm] = None) -> "KeyStore":
++        return cls(lambda: read_pool(uri, pool, hsm), pool)
++
++    @classmethod
++    def of(cls, keys: Iterable[SecurityKey], pool: str) -> "KeyStore":
++        """Fixed keys: for tests."""
++        ring = KeyRing(list(keys), pool)
++        return cls(lambda: ring, pool)
++
++    def ring(self) -> KeyRing:
++        with self._lock:
++            if self._ring is None:
++                self._read()
++            return self._ring
++
++    def _read(self) -> None:
++        ring = self._load()
++        if not ring.active:
++            raise PiiIntegrityError(
++                f"pool {self.pool} has no active key of a mode this build knows "
++                f"({len(ring)} key(s) read)")
++        self._ring = ring
++        self._read_at = self._clock()
++
++    def for_encryption(self) -> SecurityKey:
++        """An active key of the pool, chosen at random."""
++        return secrets.choice(self.ring().active)
++
++    def key(self, index: int) -> SecurityKey:
++        """The key a field names. One this process has not loaded makes it
++        read the pool again, at most once a minute."""
++        found = self.ring().key(index)
++        if found is not None:
++            return found
++        with self._lock:
++            found = self._ring.key(index)
++            if found is not None:
++                return found
++            now = self._clock()
++            if now - self._read_at < self._reload_after:
++                raise PiiUnavailable(
++                    f"key {index} is not among pool {self.pool}'s keys read by this process; "
++                    f"they are read again within a minute")
++            # Whatever the read's outcome, the next one waits its minute.
++            self._read_at = now
++            self._read()
++            found = self._ring.key(index)
++        if found is None:
++            raise PiiIntegrityError(f"key {index} is not a key of pool {self.pool}")
++        return found
+diff --git a/src/pii/settings.py b/src/pii/settings.py
+index c54ba80..8fab329 100644
+--- a/src/pii/settings.py
++++ b/src/pii/settings.py
+@@ -8,17 +8,46 @@ PII_VAULT         off (default), memory or mysql. `off` is today's behaviour
+ PII_VAULT_DB_URI  The vault database, e.g.
+                   mysql+pymysql://<user>:<password>@<host>/evidence_store.
+                   The engine adds charset=utf8mb4.
+-PII_ENCRYPTION    off (default): rows are written as `plain::<JSON>`, the
+-                  unencrypted form of Phases 1 to 4, on stage only.
+-                  Encryption is Phase 5, and is not built yet.
++PII_ENCRYPTION    off: rows are written as `plain::<JSON>`, the unencrypted
++                  form of Phases 1 to 4, on stage only. uid-security: rows
++                  are encrypted as the organisation's uid-security-go does
++                  it (codec.py). Unset reads as off, but the mysql vault
++                  needs it set, so prod cannot start unencrypted by
++                  accident.
++PII_KEY_DB_URI    uid-security: the organisation's key database, whose
++                  security_keys table holds the keys, e.g.
++                  mysql+pymysql://<read-only user>:<password>@<host>/uid_security.
++PII_KEY_POOL      uid-security: the pool whose keys are read, DEMO by default.
++PII_HASH_KEY_INDEX
++                  uid-security: the key_index of the pool's key that
++                  value_hash's key is derived from. Keep it unchanged: a new
++                  one gives a value already stored a second token.
++PII_KEY_HSM       uid-security, no default: `on` when the key database keeps
++                  the keys for the HSM (encrypted by an HSM key, the
++                  organisation's HsmEnabled), `off` when it keeps them as
++                  they are. With `on`:
++PII_HSM_LIB_PATH    the HSM's PKCS#11 library (hsm-go's LibPath);
++PII_HSM_SLOT_ID     the slot (SlotId);
++PII_HSM_SLOT_PIN    the slot's PIN (SlotPin), from a secret;
++PII_HSM_KEY_LABEL   the label of the HSM key that unwraps the pool's keys
++                    (the pool's alias in the organisation's KeyPool).
+ PII_FIELDS_FILE   The field list, src/pii/personal_fields.toml by default.
+ """
+ import os
++import re
+ from pathlib import Path
+ 
+ ENV_VAULT = "PII_VAULT"
+ ENV_VAULT_DB_URI = "PII_VAULT_DB_URI"
+ ENV_ENCRYPTION = "PII_ENCRYPTION"
++ENV_KEY_DB_URI = "PII_KEY_DB_URI"
++ENV_KEY_POOL = "PII_KEY_POOL"
++ENV_HASH_KEY_INDEX = "PII_HASH_KEY_INDEX"
++ENV_KEY_HSM = "PII_KEY_HSM"
++ENV_HSM_LIB_PATH = "PII_HSM_LIB_PATH"
++ENV_HSM_SLOT_ID = "PII_HSM_SLOT_ID"
++ENV_HSM_SLOT_PIN = "PII_HSM_SLOT_PIN"
++ENV_HSM_KEY_LABEL = "PII_HSM_KEY_LABEL"
+ ENV_FIELDS_FILE = "PII_FIELDS_FILE"
+ 
+ VAULT_OFF = "off"
+@@ -27,9 +56,14 @@ VAULT_MYSQL = "mysql"
+ VAULT_MODES = (VAULT_OFF, VAULT_MEMORY, VAULT_MYSQL)
+ 
+ ENCRYPTION_OFF = "off"
+-#: The values PII_ENCRYPTION will take once Phase 5 is built. Only `off` is
+-#: accepted until then.
+-ENCRYPTION_PLANNED = ("aes-gcm",)
++ENCRYPTION_UID_SECURITY = "uid-security"
++ENCRYPTION_MODES = (ENCRYPTION_OFF, ENCRYPTION_UID_SECURITY)
++
++DEFAULT_KEY_POOL = "DEMO"
++
++HSM_ON = "on"
++HSM_OFF = "off"
++HSM_MODES = (HSM_ON, HSM_OFF)
+ 
+ DEFAULT_FIELDS_FILE = Path(__file__).resolve().parent / "personal_fields.toml"
+ 
+@@ -54,6 +88,53 @@ def encryption() -> str:
+     return (os.environ.get(ENV_ENCRYPTION) or "").strip().lower() or ENCRYPTION_OFF
+ 
+ 
++def encryption_set() -> bool:
++    """Whether PII_ENCRYPTION is set at all, rather than read as off."""
++    return bool((os.environ.get(ENV_ENCRYPTION) or "").strip())
++
++
++def key_db_uri() -> str:
++    return (os.environ.get(ENV_KEY_DB_URI) or "").strip()
++
++
++def key_pool() -> str:
++    return (os.environ.get(ENV_KEY_POOL) or "").strip().upper() or DEFAULT_KEY_POOL
++
++
++def key_hsm() -> str:
++    """PII_KEY_HSM, lower case; empty when unset (it has no default)."""
++    return (os.environ.get(ENV_KEY_HSM) or "").strip().lower()
++
++
++def hsm_config():
++    """The HSM's settings as keys.HsmConfig. Raises ValueError naming the
++    first setting missing or wrong, never a value."""
++    from src.pii.keys import HsmConfig
++
++    lib_path = (os.environ.get(ENV_HSM_LIB_PATH) or "").strip()
++    slot = (os.environ.get(ENV_HSM_SLOT_ID) or "").strip()
++    pin = os.environ.get(ENV_HSM_SLOT_PIN) or ""
++    label = (os.environ.get(ENV_HSM_KEY_LABEL) or "").strip()
++    for name, given in ((ENV_HSM_LIB_PATH, lib_path), (ENV_HSM_SLOT_ID, slot),
++                        (ENV_HSM_SLOT_PIN, pin), (ENV_HSM_KEY_LABEL, label)):
++        if not given:
++            raise ValueError(f"{name} is not set")
++    if not re.fullmatch(r"[0-9]{1,9}", slot):
++        raise ValueError(f"{ENV_HSM_SLOT_ID} is not a slot number")
++    return HsmConfig(lib_path=lib_path, slot_id=int(slot), label=label, pin=pin)
++
++
++def hash_key_index():
++    """PII_HASH_KEY_INDEX as a number, or None when unset. Raises ValueError
++    for one that is not a whole number."""
++    raw = (os.environ.get(ENV_HASH_KEY_INDEX) or "").strip()
++    if not raw:
++        return None
++    if not re.fullmatch(r"[0-9]{1,9}", raw):
++        raise ValueError(raw)
++    return int(raw)
++
++
+ def fields_file() -> Path:
+     raw = (os.environ.get(ENV_FIELDS_FILE) or "").strip()
+     return Path(raw) if raw else DEFAULT_FIELDS_FILE
+diff --git a/src/pii/vault.py b/src/pii/vault.py
+index bafd0f7..3e8a729 100644
+--- a/src/pii/vault.py
++++ b/src/pii/vault.py
+@@ -25,6 +25,11 @@ such row the token clashed, so a new one is drawn. Never INSERT IGNORE,
+ which also turns "data too long" into a warning and stores a cut value, and
+ never ON DUPLICATE KEY UPDATE, which needs the UPDATE grant.
+ 
++The codec (codec.py) makes a row's `enc_value`, `value_hash` and
++`integrity`, and reads its value back: unencrypted on stage before Phase 5,
++then encrypted with the organisation's keys, each row with an integrity
++that covers its other columns.
++
+ A vault that cannot be reached raises PiiUnavailable; a row that cannot be
+ read raises PiiIntegrityError. Neither message names a value.
+ """
+@@ -176,17 +181,17 @@ class MemoryVault:
+         existing = self._by_value.get((ref_id, value_hash))
+         if existing is not None:
+             return self._entry(existing)
+-        enc_value = self.codec.encode(item.value)
+         for _attempt in range(MAX_TOKEN_ATTEMPTS):
+             token = self.new_token()
+             if token in self.rows:
+                 continue
+-            self.rows[token] = {
++            row = {
+                 "token": token, "ref_id": ref_id, "sid": sid,
+                 "field_name": item.field_name, "tool_field_name": item.tool_field_name,
+-                "enc_value": enc_value, "value_hash": value_hash,
+-                "created_by": self.writer, "creation_date": _now(), "integrity": None,
++                "value_hash": value_hash, "created_by": self.writer, "creation_date": _now(),
+             }
++            row["enc_value"], row["integrity"] = self.codec.seal(row, item.value)
++            self.rows[token] = row
+             self._by_value[(ref_id, value_hash)] = token
+             return self._entry(token)
+         raise PiiIntegrityError(f"no free token after {MAX_TOKEN_ATTEMPTS} attempts")
+@@ -195,8 +200,7 @@ class MemoryVault:
+         row = self.rows[token]
+         return Entry(token=token, ref_id=row["ref_id"], sid=row["sid"],
+                      field_name=row["field_name"], tool_field_name=row["tool_field_name"],
+-                     value=self.codec.decode(row["enc_value"], token),
+-                     value_hash=row["value_hash"])
++                     value=self.codec.open(row), value_hash=row["value_hash"])
+ 
+     def get(self, ref_id: str, tokens) -> dict:
+         with _measured("get"), self._lock:
+@@ -360,8 +364,7 @@ class SqlVault:
+     def _entry(self, row) -> Entry:
+         return Entry(token=row.token, ref_id=row.ref_id, sid=row.sid,
+                      field_name=row.field_name, tool_field_name=row.tool_field_name,
+-                     value=self.codec.decode(row.enc_value, row.token),
+-                     value_hash=row.value_hash)
++                     value=self.codec.open(row._mapping), value_hash=row.value_hash)
+ 
+     def put(self, ref_id: str, sid: Optional[str], items: list) -> list:
+         _bounded(ref_id, MAX_REF_ID, "a refId")
+@@ -375,16 +378,16 @@ class SqlVault:
+ 
+         _check_item(item)
+         value_hash = self.codec.value_hash(ref_id, item.value)
+-        enc_value = self.codec.encode(item.value)
+         for _attempt in range(MAX_TOKEN_ATTEMPTS):
+             token = self.new_token()
++            row = {"token": token, "ref_id": ref_id, "sid": sid, "field_name": item.field_name,
++                   "tool_field_name": item.tool_field_name, "value_hash": value_hash,
++                   "created_by": self.writer, "creation_date": _now()}
++            # The integrity covers the token, so each attempt seals anew.
++            row["enc_value"], row["integrity"] = self.codec.seal(row, item.value)
+             try:
+                 with self.engine.begin() as connection:
+-                    connection.execute(insert(self.table).values(
+-                        token=token, ref_id=ref_id, sid=sid, field_name=item.field_name,
+-                        tool_field_name=item.tool_field_name, enc_value=enc_value,
+-                        value_hash=value_hash, created_by=self.writer,
+-                        creation_date=_now(), integrity=None))
++                    connection.execute(insert(self.table).values(**row))
+             except exc.IntegrityError:
+                 # Another writer stored this value first, or the token clashed.
+                 found = self._by_value(ref_id, value_hash)
+diff --git a/tests/conftest.py b/tests/conftest.py
+index ee8f111..83ad691 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -198,6 +198,14 @@ ISOLATED_ENV_VARS = (
+     "PII_VAULT",
+     "PII_VAULT_DB_URI",
+     "PII_ENCRYPTION",
++    "PII_KEY_DB_URI",
++    "PII_KEY_POOL",
++    "PII_HASH_KEY_INDEX",
++    "PII_KEY_HSM",
++    "PII_HSM_LIB_PATH",
++    "PII_HSM_SLOT_ID",
++    "PII_HSM_SLOT_PIN",
++    "PII_HSM_KEY_LABEL",
+     "PII_FIELDS_FILE",
+     # Where the agents' prompts come from (utils/prompt_store). `langfuse`
+     # would have every test fetch its prompts from a real project, and fail
+diff --git a/tests/pii_fixtures.py b/tests/pii_fixtures.py
+index 79e5a71..87a42ad 100644
+--- a/tests/pii_fixtures.py
++++ b/tests/pii_fixtures.py
+@@ -206,3 +206,37 @@ PERSONAL = (UID, NAME, NAME_LOCAL, GUARDIAN, GUARDIAN_LOCAL, GUARDIAN_UID, GUARD
+ #: own SID and its enrolment number.
+ PLAIN = (REF, SID, ENROLMENT_NUMBER, "AADHAAR_VALID", "Husband", "PAN", "Passport",
+          "OPR1234567", "MACHINE-0042", "RESIDENT_POI_INVALID_MAJOR", "LEFT_IRIS", "UC")
++
++
++# ---------------------------------------------------------------------------
++# Keys for the encrypting codec (src/pii/crypto.py, keys.py, codec.py)
++# ---------------------------------------------------------------------------
++
++def _key(index: int, first: int, size: int, algo: int, state: int = 1):
++    from src.pii.crypto import SecurityKey
++
++    return SecurityKey(index=index, value=bytes(range(first, first + size)), algo=algo,
++                       state=state, pool="DEMO")
++
++
++#: A pool as the organisation's key database would hold it, made up: AES-128
++#: ECB, AES-192 CBC, AES-256 ECB and CBC, and a retired AES-256 CBC key that
++#: still decrypts but encrypts nothing new. Never a real key.
++TEST_KEYS = (
++    _key(101, 0, 16, 1),
++    _key(102, 16, 24, 2),
++    _key(103, 32, 32, 1),
++    _key(104, 64, 32, 2),
++    _key(105, 96, 32, 2, state=2),
++)
++#: The key value_hash's key is derived from.
++HASH_KEY_INDEX = 103
++
++
++def encrypting_codec(keys=TEST_KEYS, hash_key_index: int = HASH_KEY_INDEX):
++    """A SecurityKeyCodec over fixed keys, as PII_ENCRYPTION=uid-security
++    makes one over the key database."""
++    from src.pii.codec import SecurityKeyCodec
++    from src.pii.keys import KeyStore
++
++    return SecurityKeyCodec(KeyStore.of(keys, "DEMO"), hash_key_index)
+diff --git a/tests/test_pii_encryption.py b/tests/test_pii_encryption.py
+new file mode 100644
+index 0000000..546c0bc
+--- /dev/null
++++ b/tests/test_pii_encryption.py
+@@ -0,0 +1,605 @@
++"""
++The vault's encryption (src/pii/crypto.py, keys.py, codec.py;
++PII_VAULT_PLAN.md D14): the organisation's own routine, as its Go library
++uid-security-go encrypts a field and decrypts it, its hsm-go unwraps the
++keys, and uid-v2master-persistence-go checks a row's integrity.
++
++The known answers below were made by that Go code itself -- aes.go's
++Encrypt and integrity.go's computeIntegrityHash, run on the made-up keys of
++tests/pii_fixtures.py -- so a row this build writes is one the
++organisation's Decrypter reads and ValidateIntegrity accepts, and the other
++way round.
++"""
++import base64
++import hashlib
++import hmac
++import re
++from types import SimpleNamespace
++
++import pytest
++from sqlalchemy import create_engine, text
++
++from src import pii
++from src.pii import crypto
++from src.pii.codec import PlainCodec, SecurityKeyCodec, canonical
++from src.pii.crypto import AES_CBC, AES_ECB, SecurityKey
++from src.pii.errors import PiiIntegrityError, PiiUnavailable
++from src.pii.keys import Hsm, HsmConfig, KeyRing, KeyStore, read_pool
++from src.pii.vault import Item, MemoryVault
++from tests import pii_fixtures as F
++
++KEYS = {key.index: key for key in F.TEST_KEYS}
++DOB = {"dob_day": 17, "dob_month": 11, "dob_year": 1987, "dob_type": "VERIFIED"}
++
++#: (key index, plaintext, field), as uid-security-go's Encrypt wrote them:
++#: AES-128 ECB, AES-192 CBC, AES-256 ECB and CBC; a value of exactly one
++#: block, which gains a block of padding, under ECB and CBC; and the empty
++#: string.
++GO_FIELDS = [
++    (101, '"Asha Devi"', "101::HDXL33oe8EnOaVeKGgbqTg=="),
++    (102, '"रमेश कुमार"', "102::Se2Cmqu4fcsUF/bBQFDJt59wC3yyEcG/DLmtWW39g3U="),
++    (103, '{"dob_day":17,"dob_month":11,"dob_type":"VERIFIED","dob_year":1987}',
++     "103::hYsNl9BJXdfFKJLL6Vex0ioSFRdutMduo1MGxcwKeIWuHBm15RryJyov3BpQ2rO9RDxgnVnRYlJen08F"
++     "/sgpgl8D7wqP2522ow+5kLo6oEI="),
++    (104, '"0123456789abcd"', "104::GsyWbkaAV7meFBcmNRVQjX5BCDF2WotA//qAkwzv99c="),
++    (101, '"0123456789abcd"', "101::xa+Mfe0GVc/Rn0hitxdw15VPZPLk6G6e7oLSAhZoSJk="),
++    (102, '""', "102::9ZCVDnj87l2/adgFmx3jMQ=="),
++]
++
++#: A whole row as the Go code wrote it, with key 104: enc_value by Encrypt,
++#: and integrity by Encrypt of "1::" + computeIntegrityHash over the fields
++#: Token, RefID, Sid, FieldName, ToolFieldName, EncValue (decrypted) and
++#: ValueHash.
++GO_ROW = {
++    "token": "3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab",
++    "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++    "sid": "S000111222333420260101101010",
++    "field_name": "name",
++    "tool_field_name": "demo_get_uid_status:name_local",
++    "value_hash": "6B2C0E4A9D1F3B5C7E9A0B2D4F6A8C0E1B3D5F7A9C0E2B4D6F8A0C2E4B6D8F0A",
++    "enc_value": "104::MUZoW+kbneJyQROnJrUTprn28OVYsA16u9IXe8Dvio4=",
++    "integrity": "104::JkVIczzhxLcCAMBwcH8U6eKusl2I+NsJUNXVGEPqExluj+MPN8/NO2WlzVsVmyJ6JCvNi"
++                 "ExCDzPPQ5UhbIDACXSMgM6M0cO3aaCoc95fdz0=",
++}
++GO_ROW_VALUE = "रमेश कुमार"
++GO_ROW_HASH = "9e24a0655234c3f71a6e6d825025eb7f0a8092cb38345e36acdc8a466f339062"
++
++FIELD = re.compile(r"^([0-9]+)::[A-Za-z0-9+/]+={0,2}$")
++
++
++# ======================================================================
++# The Go code's own answers
++# ======================================================================
++
++@pytest.mark.parametrize("index, plaintext, field", GO_FIELDS)
++def test_a_field_is_what_uid_security_go_writes(index, plaintext, field):
++    assert crypto.seal(KEYS[index], plaintext.encode("utf-8")) == field
++    parsed_index, data = crypto.parse(field)
++    assert parsed_index == index
++    assert crypto.decrypt(KEYS[index], data).decode("utf-8") == plaintext
++
++
++def test_the_integrity_is_what_the_go_code_computes():
++    covered = [GO_ROW["token"], GO_ROW["ref_id"], GO_ROW["sid"], GO_ROW["field_name"],
++               GO_ROW["tool_field_name"], canonical(GO_ROW_VALUE), GO_ROW["value_hash"]]
++    assert crypto.integrity_text("1", covered) == f"1::{GO_ROW_HASH}"
++
++
++def test_the_codec_seals_a_row_as_the_go_code_does():
++    codec = SecurityKeyCodec(KeyStore.of([KEYS[104]], "DEMO"), 104)
++    row = {name: GO_ROW[name] for name in
++           ("token", "ref_id", "sid", "field_name", "tool_field_name", "value_hash")}
++    assert codec.seal(row, GO_ROW_VALUE) == (GO_ROW["enc_value"], GO_ROW["integrity"])
++
++
++def test_a_row_the_go_code_wrote_is_read_and_its_integrity_accepted():
++    assert F.encrypting_codec().open(GO_ROW) == GO_ROW_VALUE
++
++
++# ======================================================================
++# The routine
++# ======================================================================
++
++def test_padding_always_adds_to_the_value():
++    key = KEYS[101]
++    assert [len(crypto.encrypt(key, b"x" * size)) for size in (0, 1, 15, 16, 17, 32)] == \
++        [16, 16, 16, 32, 32, 48]
++
++
++def test_cbc_starts_from_a_zero_iv():
++    """CBC's first block with an all-zero IV is ECB's first block."""
++    ecb = SecurityKey(index=1, value=bytes(range(32)), algo=AES_ECB, state=1, pool="DEMO")
++    cbc = SecurityKey(index=1, value=bytes(range(32)), algo=AES_CBC, state=1, pool="DEMO")
++    data = b"one block of 16." * 3
++    assert crypto.encrypt(ecb, data)[:16] == crypto.encrypt(cbc, data)[:16]
++    assert crypto.encrypt(ecb, data)[16:] != crypto.encrypt(cbc, data)[16:]
++
++
++def test_the_same_value_under_the_same_key_is_the_same_field():
++    """The organisation's routine is deterministic: the row's integrity, not
++    the field, is the tamper check."""
++    assert crypto.seal(KEYS[104], b'"Asha Devi"') == crypto.seal(KEYS[104], b'"Asha Devi"')
++
++
++def test_another_keys_ciphertext_is_refused():
++    _index, data = crypto.parse(crypto.seal(KEYS[101], b'"Asha Devi"'))
++    with pytest.raises(PiiIntegrityError, match="padding"):
++        crypto.decrypt(KEYS[103], data)
++
++
++@pytest.mark.parametrize("data", [b"", b"x" * 15, b"x" * 17])
++def test_a_ciphertext_of_part_blocks_is_refused(data):
++    with pytest.raises(PiiIntegrityError, match="whole number"):
++        crypto.decrypt(KEYS[101], data)
++
++
++def test_a_key_of_a_mode_this_build_does_not_know_is_refused():
++    gcm = SecurityKey(index=9, value=bytes(32), algo=3, state=1, pool="DEMO")
++    with pytest.raises(PiiIntegrityError, match="key_algo_index 3"):
++        crypto.encrypt(gcm, b"x")
++
++
++def test_a_key_that_is_not_an_aes_key_is_refused_without_its_bytes():
++    wrapped = SecurityKey(index=9, value=bytes(range(48)), algo=AES_CBC, state=1, pool="DEMO")
++    with pytest.raises(PiiIntegrityError, match="48 bytes") as raised:
++        wrapped.validate()
++    assert bytes(range(48)).hex() not in str(raised.value)
++    assert "value" not in repr(wrapped)
++
++
++@pytest.mark.parametrize("field", ["k1::c2VjcmV0", "1::not base64!", "1::YQ==::YQ==",
++                                   "::YQ==", "-1::YQ==", "1234567890::YQ=="])
++def test_text_that_is_not_a_field_is_refused(field):
++    with pytest.raises(PiiIntegrityError):
++        crypto.parse(field)
++
++
++def test_text_without_the_separator_is_not_encrypted():
++    assert crypto.parse("Asha Devi") is None and not crypto.is_field("Asha Devi")
++    assert crypto.is_field("101::HDXL33oe8EnOaVeKGgbqTg==")
++
++
++@pytest.mark.parametrize("value", ["1::" + "A" * 64, "1:" + "a" * 64, "::" + "a" * 64,
++                                   "1::" + "a" * 63])
++def test_an_integrity_that_is_not_version_and_digest_is_refused(value):
++    with pytest.raises(PiiIntegrityError):
++        crypto.split_integrity(value)
++
++
++# ======================================================================
++# The key database
++# ======================================================================
++
++def _key_db(tmp_path, keys, pool: str = "DEMO", wrap=None) -> str:
++    """A key database with the organisation's security_keys columns."""
++    path = tmp_path / "keys.db"
++    engine = create_engine(f"sqlite:///{path}")
++    with engine.begin() as connection:
++        connection.execute(text(
++            "CREATE TABLE IF NOT EXISTS security_keys (key_index INTEGER PRIMARY KEY, "
++            "key_value TEXT NOT NULL, key_algo_index INTEGER NOT NULL, "
++            "key_state INTEGER NOT NULL, key_pool_name TEXT NOT NULL, created_by TEXT)"))
++        for key in keys:
++            value = wrap(key.value) if wrap else key.value
++            connection.execute(text(
++                "INSERT INTO security_keys VALUES (:index, :value, :algo, :state, :pool, 'ops')"),
++                {"index": key.index, "value": value.hex(), "algo": key.algo,
++                 "state": key.state, "pool": pool})
++    engine.dispose()
++    return f"sqlite:///{path}"
++
++
++def test_the_pool_is_read_from_security_keys(tmp_path):
++    uri = _key_db(tmp_path, F.TEST_KEYS)
++    _key_db(tmp_path, [F._key(201, 0, 32, AES_CBC)], pool="BIO")
++    _key_db(tmp_path, [F._key(301, 0, 32, AES_CBC)], pool="demo")
++
++    ring = read_pool(uri, "DEMO")
++
++    assert {index for index in KEYS if ring.key(index)} == set(KEYS)
++    assert ring.key(201) is None, "another pool's keys are not read"
++    assert ring.key(301) is not None, "the pool's name is read in any case"
++    assert sorted(key.index for key in ring.active) == [101, 102, 103, 104, 301]
++    assert ring.key(105).value == KEYS[105].value
++
++
++def test_a_key_value_that_is_not_hex_refuses_the_pool(tmp_path):
++    uri = _key_db(tmp_path, F.TEST_KEYS)
++    engine = create_engine(uri)
++    with engine.begin() as connection:
++        connection.execute(text("UPDATE security_keys SET key_value = 'zz' || key_value "
++                                "WHERE key_index = 104"))
++    engine.dispose()
++    with pytest.raises(PiiIntegrityError, match="key 104 .* not hex") as raised:
++        read_pool(uri, "DEMO")
++    assert KEYS[104].value.hex() not in str(raised.value)
++
++
++def test_a_key_of_the_wrong_size_refuses_the_pool(tmp_path):
++    uri = _key_db(tmp_path, [*F.TEST_KEYS, F._key(106, 0, 20, AES_CBC, state=2)])
++    with pytest.raises(PiiIntegrityError, match="key 106 .* 20 bytes"):
++        read_pool(uri, "DEMO")
++
++
++def test_a_pool_without_an_active_key_cannot_be_used(tmp_path):
++    store = KeyStore.from_database(_key_db(tmp_path, [KEYS[105]]), "DEMO")
++    with pytest.raises(PiiIntegrityError, match="no active key"):
++        store.ring()
++
++
++def test_a_key_database_out_of_reach_is_unavailable(tmp_path):
++    with pytest.raises(PiiUnavailable, match="key database"):
++        read_pool(f"sqlite:///{tmp_path}/no/such/keys.db", "DEMO")
++
++
++def test_new_values_use_every_active_key_and_never_a_retired_one():
++    store = KeyStore.of(F.TEST_KEYS, "DEMO")
++    used = {store.for_encryption().index for _ in range(400)}
++    assert used == {101, 102, 103, 104}
++
++
++def test_a_key_added_since_the_pool_was_read_is_found_on_a_second_read():
++    rings = iter([KeyRing(F.TEST_KEYS[:4], "DEMO"), KeyRing(F.TEST_KEYS, "DEMO")])
++    now = [1000.0]
++    store = KeyStore(lambda: next(rings), "DEMO", clock=lambda: now[0])
++    store.ring()
++
++    with pytest.raises(PiiUnavailable, match="read again within a minute"):
++        store.key(105)
++    now[0] += 61
++    assert store.key(105).value == KEYS[105].value
++
++
++def test_a_key_the_pool_does_not_have_is_an_integrity_error():
++    now = [1000.0]
++    store = KeyStore(lambda: KeyRing(F.TEST_KEYS, "DEMO"), "DEMO", clock=lambda: now[0])
++    store.ring()
++    now[0] += 61
++
++    with pytest.raises(PiiIntegrityError, match="key 999 is not a key of pool DEMO"):
++        store.key(999)
++    with pytest.raises(PiiUnavailable):
++        store.key(999)
++
++
++# ======================================================================
++# The HSM, through a stand-in for PyKCS11
++# ======================================================================
++
++KEK = bytes(range(200, 232))
++LABEL = "POOL_KEK"
++PIN = "1234-5678"
++
++
++def _wrap(value: bytes) -> bytes:
++    """What the key database holds for the HSM: the key encrypted with the
++    HSM's key in CKM_AES_CBC_PAD, zero IV."""
++    return crypto.encrypt(SecurityKey(index=0, value=KEK, algo=AES_CBC, state=1, pool=""),
++                          value)
++
++
++def _pkcs11(fail=None, label=LABEL):
++    """PyKCS11's surface, recording each call. `fail` maps a step to the
++    PKCS#11 return value it fails with."""
++    calls = []
++    fail = fail or {}
++
++    class PyKCS11Error(Exception):
++        def __init__(self, value, text=""):
++            super().__init__(value, text)
++            self.value = value
++
++    def step(name, *args):
++        calls.append((name, *args))
++        if name in fail:
++            raise PyKCS11Error(fail[name])
++
++    class Mechanism:
++        def __init__(self, mechanism, param=None):
++            self.mechanism, self.param = mechanism, param
++
++    class Session:
++        def login(self, pin, user_type=1):
++            step("login", pin, user_type)
++
++        def logout(self):
++            step("logout")
++
++        def closeSession(self):
++            step("closeSession")
++
++        def findObjects(self, template=()):
++            step("findObjects", list(template))
++            return ["handle"] if dict(template).get(3) == label else []
++
++        def decrypt(self, key, data, mecha):
++            step("decrypt", key, mecha.mechanism, mecha.param)
++            unwrap = SecurityKey(index=0, value=KEK, algo=AES_CBC, state=1, pool="")
++            return list(crypto.decrypt(unwrap, bytes(data)))
++
++    class PyKCS11Lib:
++        def load(self, path):
++            step("load", path)
++
++        def unload(self):
++            step("unload")
++
++        def openSession(self, slot, flags=0):
++            step("openSession", slot, flags)
++            return Session()
++
++    return SimpleNamespace(PyKCS11Lib=PyKCS11Lib, PyKCS11Error=PyKCS11Error,
++                           Mechanism=Mechanism, CKF_SERIAL_SESSION=0x4, CKF_RW_SESSION=0x2,
++                           CKU_USER=1, CKA_LABEL=0x3, CKM_AES_CBC_PAD=0x1085, calls=calls)
++
++
++def _hsm(module) -> Hsm:
++    return Hsm(HsmConfig(lib_path="/opt/hsm/lib/libpkcs11.so", slot_id=2, label=LABEL, pin=PIN),
++               pkcs11=module)
++
++
++def test_keys_kept_for_the_hsm_are_unwrapped_as_uid_security_go_does(tmp_path):
++    module = _pkcs11()
++    uri = _key_db(tmp_path, F.TEST_KEYS, wrap=_wrap)
++
++    ring = read_pool(uri, "DEMO", _hsm(module))
++
++    assert all(ring.key(index).value == key.value for index, key in KEYS.items())
++    names = [call[0] for call in module.calls]
++    assert names == ["load", "openSession", "login", "findObjects"] + ["decrypt"] * 5 + \
++        ["logout", "closeSession", "unload"]
++    assert module.calls[0] == ("load", "/opt/hsm/lib/libpkcs11.so")
++    assert module.calls[1] == ("openSession", 2, 0x4 | 0x2)
++    assert module.calls[2] == ("login", PIN, 1)
++    assert module.calls[3] == ("findObjects", [(0x3, LABEL)])
++    assert {call[1:] for call in module.calls if call[0] == "decrypt"} == \
++        {("handle", 0x1085, bytes(16))}
++
++
++def test_a_codec_over_unwrapped_keys_reads_what_it_wrote(tmp_path):
++    store = KeyStore.from_database(_key_db(tmp_path, F.TEST_KEYS, wrap=_wrap), "DEMO",
++                                   _hsm(_pkcs11()))
++    vault = MemoryVault(codec=SecurityKeyCodec(store, F.HASH_KEY_INDEX))
++    [entry] = vault.put(F.REF, F.SID, [Item(DOB, "date", "demo_get_uid_status:dob")])
++    assert vault.entries(F.REF)[0].value == DOB and entry.value == DOB
++
++
++def test_a_pin_the_hsm_refuses_is_not_tried_again():
++    module = _pkcs11(fail={"login": 0xA0})
++    hsm = _hsm(module)
++    with pytest.raises(PiiIntegrityError, match="CKR_PIN_INCORRECT") as raised:
++        hsm.unwrap({101: _wrap(KEYS[101].value)})
++    assert PIN not in str(raised.value)
++    assert [call[0] for call in module.calls][-2:] == ["closeSession", "unload"]
++
++    calls = len(module.calls)
++    with pytest.raises(PiiIntegrityError, match="not try it again"):
++        hsm.unwrap({101: _wrap(KEYS[101].value)})
++    assert len(module.calls) == calls, "no second login"
++
++
++def test_an_hsm_without_the_label_refuses_and_closes_its_session():
++    module = _pkcs11(label="ANOTHER")
++    with pytest.raises(PiiIntegrityError, match="no object labelled 'POOL_KEK'"):
++        _hsm(module).unwrap({101: _wrap(KEYS[101].value)})
++    assert [call[0] for call in module.calls][-3:] == ["logout", "closeSession", "unload"]
++
++
++def test_an_hsm_out_of_reach_is_unavailable():
++    module = _pkcs11(fail={"openSession": 0x30})
++    with pytest.raises(PiiUnavailable, match="0x00000030"):
++        _hsm(module).unwrap({101: _wrap(KEYS[101].value)})
++    assert module.calls[-1] == ("unload",)
++
++
++def test_a_key_the_hsm_cannot_unwrap_refuses_the_pool():
++    module = _pkcs11(fail={"decrypt": 0x40})
++    with pytest.raises(PiiIntegrityError, match="could not unwrap key 101"):
++        _hsm(module).unwrap({101: b"x" * 16})
++    assert [call[0] for call in module.calls][-3:] == ["logout", "closeSession", "unload"]
++
++
++def test_a_pkcs11_library_that_does_not_load_refuses(tmp_path):
++    pytest.importorskip("PyKCS11")
++    hsm = Hsm(HsmConfig(lib_path=str(tmp_path / "missing.so"), slot_id=0, label=LABEL, pin=PIN))
++    with pytest.raises(PiiIntegrityError, match="PII_HSM_LIB_PATH could not be loaded"):
++        hsm.unwrap({101: b"x" * 16})
++
++
++# ======================================================================
++# The codec
++# ======================================================================
++
++def _row(codec, value, **columns) -> dict:
++    row = {"token": "3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab", "ref_id": F.REF, "sid": F.SID,
++           "field_name": "name", "tool_field_name": "text",
++           "value_hash": codec.value_hash(F.REF, value), **columns}
++    row["enc_value"], row["integrity"] = codec.seal(row, value)
++    return row
++
++
++@pytest.mark.parametrize("value", ["Asha Devi", "रमेश कुमार", "ஆஷா தேவி", DOB, 1987, "",
++                                   ["DOC3001", "DOC3002"], "x" * 2000])
++def test_values_round_trip(value):
++    codec = F.encrypting_codec()
++    assert codec.open(_row(codec, value)) == value
++
++
++def test_enc_value_and_integrity_are_fields_of_one_active_key():
++    codec = F.encrypting_codec()
++    row = _row(codec, "Asha Devi", sid=None)
++    value_key = FIELD.match(row["enc_value"]).group(1)
++    integrity_key = FIELD.match(row["integrity"]).group(1)
++    assert value_key == integrity_key and int(value_key) in {101, 102, 103, 104}
++    assert len(row["integrity"]) <= 224
++    assert "Asha" not in row["enc_value"] + row["integrity"]
++
++
++def test_the_value_hash_is_keyed():
++    from cryptography.hazmat.primitives import hashes
++    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++
++    codec = F.encrypting_codec()
++    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
++               info=b"evidence_pii value_hash 1").derive(KEYS[103].value)
++    expected = hmac.new(key, F.REF.encode() + b"\x00" + '"9876543210"'.encode(),
++                        hashlib.sha256).hexdigest().upper()
++
++    assert codec.value_hash(F.REF, "9876543210") == expected
++    assert codec.value_hash(F.REF, "9876543210") != PlainCodec().value_hash(F.REF, "9876543210")
++    assert codec.value_hash("another-ref", "9876543210") != expected
++    assert F.encrypting_codec(hash_key_index=104).value_hash(F.REF, "9876543210") != expected
++
++
++def _another_version(row: dict) -> str:
++    index = int(row["integrity"].split("::")[0])
++    return crypto.seal(KEYS[index], ("2::" + "0" * 64).encode())
++
++
++def _flip(field: str) -> str:
++    index, data = field.split("::")
++    raw = bytearray(base64.b64decode(data))
++    raw[3] ^= 0x01
++    return f"{index}::{base64.b64encode(bytes(raw)).decode()}"
++
++
++CHANGES = {
++    "enc_value copied from another row": lambda row, other: {"enc_value": other["enc_value"]},
++    "integrity copied from another row": lambda row, other: {"integrity": other["integrity"]},
++    "both copied from another row": lambda row, other: {"enc_value": other["enc_value"],
++                                                        "integrity": other["integrity"]},
++    "a changed byte in enc_value": lambda row, other: {"enc_value": _flip(row["enc_value"])},
++    "a changed byte in integrity": lambda row, other: {"integrity": _flip(row["integrity"])},
++    "another tool_field_name": lambda row, other: {"tool_field_name": "text-2"},
++    "another field_name": lambda row, other: {"field_name": "unknown"},
++    "no sid": lambda row, other: {"sid": None},
++    "another ref_id": lambda row, other: {"ref_id": "another-ref"},
++    "another token": lambda row, other: {"token": "0d6e5a52-3c1f-4c8e-9a51-2d0b7f3c9e41"},
++    "another value_hash": lambda row, other: {"value_hash": other["value_hash"]},
++    "no integrity": lambda row, other: {"integrity": None},
++    "an integrity of another version": lambda row, other: {"integrity": _another_version(row)},
++    "an integrity in plain": lambda row, other: {"integrity": "1::" + GO_ROW_HASH},
++}
++
++
++@pytest.mark.parametrize("change", sorted(CHANGES))
++def test_a_changed_row_is_refused_and_names_no_value(change):
++    # A store that reads the pool again at once, so a key it lacks -- an
++    # integrity in plain reads as key 1 -- is refused rather than retried.
++    store = KeyStore(lambda: KeyRing(F.TEST_KEYS, "DEMO"), "DEMO", reload_after=0)
++    codec = SecurityKeyCodec(store, F.HASH_KEY_INDEX)
++    row = _row(codec, "Asha Devi")
++    other = _row(codec, "Ravi Kumar", token="0d6e5a52-3c1f-4c8e-9a51-2d0b7f3c9e41",
++                 tool_field_name="demo_get_uid_status:guardian_name")
++    changed = {**row, **CHANGES[change](row, other)}
++
++    with pytest.raises(PiiIntegrityError) as raised:
++        codec.open(changed)
++    message = str(raised.value)
++    assert changed["token"] in message
++    assert "Asha" not in message and "Ravi" not in message
++
++
++def test_a_row_of_a_key_not_yet_read_is_retried_not_refused():
++    codec = F.encrypting_codec()
++    row = _row(codec, "Asha Devi")
++    row["enc_value"] = "999::" + row["enc_value"].split("::")[1]
++    with pytest.raises(PiiUnavailable, match="key 999"):
++        codec.open(row)
++
++
++def test_a_row_written_before_the_switch_is_still_read():
++    plain = PlainCodec()
++    row = {"token": "t", "enc_value": plain.encode(DOB), "integrity": None}
++    assert F.encrypting_codec().open(row) == DOB
++
++
++def test_the_plain_codec_does_not_read_an_encrypted_row():
++    with pytest.raises(PiiIntegrityError, match="PII_ENCRYPTION=uid-security"):
++        PlainCodec().open(dict(GO_ROW))
++
++
++def test_a_value_that_fits_in_plain_but_not_encrypted_is_refused():
++    value = "x" * 3000
++    assert len(PlainCodec().encode(value)) <= 4000
++    codec = F.encrypting_codec()
++    with pytest.raises(PiiIntegrityError, match="does not fit enc_value"):
++        _row(codec, value)
++
++
++def test_the_hash_key_must_be_a_key_of_the_pool():
++    with pytest.raises(PiiIntegrityError, match="PII_HASH_KEY_INDEX 999"):
++        F.encrypting_codec(hash_key_index=999)
++
++
++# ======================================================================
++# The settings
++# ======================================================================
++
++def _encrypting(monkeypatch, tmp_path, keys=F.TEST_KEYS, **settings) -> None:
++    monkeypatch.setenv("PII_VAULT", "memory")
++    monkeypatch.setenv("PII_ENCRYPTION", "uid-security")
++    monkeypatch.setenv("PII_KEY_DB_URI", _key_db(tmp_path, keys))
++    monkeypatch.setenv("PII_HASH_KEY_INDEX", str(F.HASH_KEY_INDEX))
++    monkeypatch.setenv("PII_KEY_HSM", "off")
++    for name, value in settings.items():
++        monkeypatch.setenv(name, value)
++
++
++def test_uid_security_reads_the_pool_and_encrypts_the_rows(monkeypatch, tmp_path):
++    _encrypting(monkeypatch, tmp_path)
++    errors, _warnings = pii.validate()
++    assert errors == []
++
++    vault = pii.vault()
++    assert isinstance(vault.codec, SecurityKeyCodec)
++    [entry] = vault.put(F.REF, F.SID, [Item(F.NAME_LOCAL, "name", "text")])
++    stored = vault.rows[entry.token]
++    assert FIELD.match(stored["enc_value"]) and FIELD.match(stored["integrity"])
++    assert vault.get(F.REF, [entry.token])[entry.token].value == F.NAME_LOCAL
++    assert pii.health()["encryption"] == "uid-security"
++
++
++@pytest.mark.parametrize("settings, message", [
++    ({"PII_KEY_DB_URI": ""}, "requires PII_KEY_DB_URI"),
++    ({"PII_HASH_KEY_INDEX": ""}, "requires PII_HASH_KEY_INDEX"),
++    ({"PII_HASH_KEY_INDEX": "१०३"}, "is not a key_index"),
++    ({"PII_KEY_HSM": ""}, "requires PII_KEY_HSM"),
++    ({"PII_KEY_HSM": "yes"}, "requires PII_KEY_HSM"),
++    ({"PII_KEY_POOL": "DEMO;BIO"}, "is not a pool name"),
++    ({"PII_KEY_HSM": "on"}, "PII_HSM_LIB_PATH is not set"),
++    ({"PII_KEY_HSM": "on", "PII_HSM_LIB_PATH": "/lib.so", "PII_HSM_SLOT_ID": "two",
++      "PII_HSM_SLOT_PIN": PIN, "PII_HSM_KEY_LABEL": LABEL}, "PII_HSM_SLOT_ID is not a slot"),
++    ({"PII_KEY_HSM": "on", "PII_HSM_LIB_PATH": "/lib.so", "PII_HSM_SLOT_ID": "2",
++      "PII_HSM_KEY_LABEL": LABEL}, "PII_HSM_SLOT_PIN is not set"),
++    ({"PII_HASH_KEY_INDEX": "999"}, "PII_HASH_KEY_INDEX 999 is not a key of pool DEMO"),
++])
++def test_uid_security_without_what_it_needs_refuses_the_boot(monkeypatch, tmp_path, settings,
++                                                             message):
++    _encrypting(monkeypatch, tmp_path, **settings)
++    errors, _warnings = pii.validate()
++    assert any(message in error for error in errors), errors
++    assert not any(PIN in error for error in errors)
++
++
++def test_a_pool_that_cannot_be_used_refuses_the_boot(monkeypatch, tmp_path):
++    _encrypting(monkeypatch, tmp_path, keys=[KEYS[103], F._key(106, 0, 20, AES_CBC)])
++    errors, _warnings = pii.validate()
++    assert any("key 106 of pool DEMO is 20 bytes" in error for error in errors), errors
++
++
++def test_a_key_database_out_of_reach_at_boot_is_a_warning(monkeypatch, tmp_path):
++    _encrypting(monkeypatch, tmp_path,
++                PII_KEY_DB_URI=f"sqlite:///{tmp_path}/no/such/keys.db")
++    errors, warnings = pii.validate()
++    assert errors == []
++    assert any("key database could not be read" in warning for warning in warnings)
++    with pytest.raises(PiiUnavailable):
++        pii.vault()
++
++
++def test_the_mysql_vault_needs_the_encryption_said(monkeypatch, tmp_path):
++    monkeypatch.setenv("PII_VAULT", "mysql")
++    monkeypatch.setenv("PII_VAULT_DB_URI", f"sqlite:///{tmp_path}/vault.db")
++    errors, _warnings = pii.validate()
++    assert any("requires PII_ENCRYPTION to be set" in error for error in errors), errors
+diff --git a/tests/test_pii_vault.py b/tests/test_pii_vault.py
+index 1bb332a..ff42335 100644
+--- a/tests/test_pii_vault.py
++++ b/tests/test_pii_vault.py
+@@ -9,8 +9,10 @@ Appendix B), run against every vault:
+   mysql+pymysql://root:<password>@127.0.0.1:3306/evidence_store_test.
+   Skipped otherwise.
+ 
+-Phases 1 to 4 store values unencrypted: `plain::<canonical JSON>` and an
+-unkeyed SHA-256.
++and each with both codecs: `plain` (PII_ENCRYPTION=off: `plain::<canonical
++JSON>` and an unkeyed SHA-256) and `uid-security` (the organisation's
++encryption, with the made-up keys of tests/pii_fixtures.py;
++test_pii_encryption.py tests the routine itself).
+ """
+ import hashlib
+ import json
+@@ -22,6 +24,7 @@ import pytest
+ from src.pii.codec import PlainCodec, canonical
+ from src.pii.errors import PiiIntegrityError, PiiUnavailable
+ from src.pii.vault import Item, MemoryVault, SqlVault, make_engine
++from tests import pii_fixtures as F
+ 
+ REF = "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
+ OTHER = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+@@ -76,7 +79,8 @@ BACKENDS = ["memory", "sqlite", pytest.param("mysql", marks=pytest.mark.skipif(
+     not MYSQL_URI, reason="PII_TEST_MYSQL_URI is not set"))]
+ 
+ 
+-def _vault(backend: str, **options):
++def _vault(backend: str, codec=None, **options):
++    options["codec"] = codec or PlainCodec()
+     if backend == "memory":
+         return MemoryVault(**options)
+     if backend == "sqlite":
+@@ -89,6 +93,11 @@ def backend(request):
+     return request.param
+ 
+ 
++@pytest.fixture(params=["plain", "uid-security"])
++def codec(request):
++    return PlainCodec() if request.param == "plain" else F.encrypting_codec()
++
++
+ def _raw_rows(vault) -> list:
+     """The rows as the table holds them."""
+     if isinstance(vault, MemoryVault):
+@@ -114,8 +123,8 @@ def _tamper(vault, token: str, enc_value: str) -> None:
+ # The contract
+ # ======================================================================
+ 
+-def test_the_same_value_gets_the_same_token(backend):
+-    vault = _vault(backend)
++def test_the_same_value_gets_the_same_token(backend, codec):
++    vault = _vault(backend, codec)
+     [first] = vault.put(REF, SID, [Item("Asha Devi", "name", "demo_get_uid_status:name")])
+     [again] = vault.put(REF, SID, [Item("Asha Devi", "name", "text")])
+     [other] = vault.put(REF, SID, [Item("ASHA DEVI", "name", "text")])
+@@ -125,8 +134,8 @@ def test_the_same_value_gets_the_same_token(backend):
+     assert len(_raw_rows(vault)) == 2
+ 
+ 
+-def test_packets_are_isolated(backend):
+-    vault = _vault(backend)
++def test_packets_are_isolated(backend, codec):
++    vault = _vault(backend, codec)
+     [mine] = vault.put(REF, SID, [Item("Asha Devi", "name", "text")])
+     [theirs] = vault.put(OTHER, None, [Item("Asha Devi", "name", "text")])
+ 
+@@ -138,8 +147,8 @@ def test_packets_are_isolated(backend):
+     assert vault.exists([mine.token, theirs.token, "not-a-token"]) == {mine.token, theirs.token}
+ 
+ 
+-def test_refids_that_differ_only_in_case_stay_apart(backend):
+-    vault = _vault(backend)
++def test_refids_that_differ_only_in_case_stay_apart(backend, codec):
++    vault = _vault(backend, codec)
+     [upper] = vault.put("REF-1", None, [Item("Asha Devi", "name", "text")])
+     [lower] = vault.put("ref-1", None, [Item("Asha Devi", "name", "text")])
+ 
+@@ -147,8 +156,8 @@ def test_refids_that_differ_only_in_case_stay_apart(backend):
+     assert [entry.token for entry in vault.entries("REF-1")] == [upper.token]
+ 
+ 
+-def test_a_packets_rows_are_found_by_refid_and_by_sid(backend):
+-    vault = _vault(backend)
++def test_a_packets_rows_are_found_by_refid_and_by_sid(backend, codec):
++    vault = _vault(backend, codec)
+     stored = vault.put(REF, SID, [Item("Asha Devi", "name", "text"),
+                                   Item({"dob_day": 17, "dob_month": 11, "dob_year": 1987},
+                                        "date", "demo_get_uid_status:dob")])
+@@ -181,8 +190,8 @@ def test_a_row_is_plain_json_and_a_hindi_name_comes_back_unchanged(backend):
+     assert read == {name.token: HINDI, date.token: dob}
+ 
+ 
+-def test_a_row_that_is_not_plain_json_raises_and_names_no_value(backend):
+-    vault = _vault(backend)
++def test_a_row_that_is_not_plain_json_raises_and_names_no_value(backend, codec):
++    vault = _vault(backend, codec)
+     [entry] = vault.put(REF, SID, [Item("Asha Devi", "name", "text")])
+     _tamper(vault, entry.token, "k1::c2VjcmV0")
+ 
+@@ -191,24 +200,24 @@ def test_a_row_that_is_not_plain_json_raises_and_names_no_value(backend):
+     assert entry.token in str(raised.value) and "Asha" not in str(raised.value)
+ 
+ 
+-def test_a_token_clash_draws_a_new_token(backend):
++def test_a_token_clash_draws_a_new_token(backend, codec):
+     taken = "3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab"
+     fresh = "0d6e5a52-3c1f-4c8e-9a51-2d0b7f3c9e41"
+     drawn = iter([taken, taken, fresh])
+-    vault = _vault(backend, new_token=lambda: next(drawn))
++    vault = _vault(backend, codec, new_token=lambda: next(drawn))
+     [first] = vault.put(REF, SID, [Item("one", "name", "text")])
+     [second] = vault.put(REF, SID, [Item("two", "name", "text")])
+ 
+     assert (first.token, second.token) == (taken, fresh)
+ 
+ 
+-def test_a_value_another_writer_stored_first_gets_its_token(backend):
++def test_a_value_another_writer_stored_first_gets_its_token(backend, codec):
+     """Two pods, or a ledger that is behind: the INSERT meets the unique key
+     on (ref_id, value_hash), and the row is read back."""
+     if backend == "memory":
+         pytest.skip("one memory vault has one writer")
+-    first = _vault(backend)
+-    second = SqlVault(first.engine, writer="another-pod")
++    first = _vault(backend, codec)
++    second = SqlVault(first.engine, codec=codec, writer="another-pod")
+     [stored] = first.put(REF, SID, [Item("Asha Devi", "name", "text")])
+     [found] = second.put(REF, SID, [Item("Asha Devi", "name", "text")])
+ 
+@@ -216,12 +225,12 @@ def test_a_value_another_writer_stored_first_gets_its_token(backend):
+     assert len(_raw_rows(first)) == 1
+ 
+ 
+-def test_two_threads_storing_one_value_get_one_token(backend):
++def test_two_threads_storing_one_value_get_one_token(backend, codec):
+     if backend == "sqlite":
+         pytest.skip("one SQLite connection; the duplicate-key path is tested above")
+-    vault = _vault(backend)
+-    others = [vault] if backend == "memory" else [SqlVault(vault.engine, writer=f"pod-{i}")
+-                                                 for i in range(4)]
++    vault = _vault(backend, codec)
++    others = [vault] if backend == "memory" else [
++        SqlVault(vault.engine, codec=codec, writer=f"pod-{i}") for i in range(4)]
+     barrier = threading.Barrier(len(others))
+     tokens = []
+ 
+@@ -237,16 +246,16 @@ def test_two_threads_storing_one_value_get_one_token(backend):
+     assert len(set(tokens)) == 1 and len(_raw_rows(vault)) == 1
+ 
+ 
+-def test_a_value_too_long_for_the_column_is_refused(backend):
+-    vault = _vault(backend)
++def test_a_value_too_long_for_the_column_is_refused(backend, codec):
++    vault = _vault(backend, codec)
+     with pytest.raises(PiiIntegrityError):
+         vault.put(REF, SID, [Item("x" * 4000, "name", "text")])
+     assert _raw_rows(vault) == []
+ 
+ 
+-def test_an_unknown_field_name_is_refused(backend):
++def test_an_unknown_field_name_is_refused(backend, codec):
+     with pytest.raises(PiiIntegrityError):
+-        _vault(backend).put(REF, SID, [Item("x", "surname", "text")])
++        _vault(backend, codec).put(REF, SID, [Item("x", "surname", "text")])
+ 
+ 
+ def test_a_vault_that_cannot_be_reached_is_unavailable(tmp_path):
+diff --git a/tests/test_pii_wiring.py b/tests/test_pii_wiring.py
+index df610f9..c665c5e 100644
+--- a/tests/test_pii_wiring.py
++++ b/tests/test_pii_wiring.py
+@@ -489,7 +489,8 @@ def test_off_is_valid_and_warns_of_the_pack_opted_in(monkeypatch):
+     ({"PII_VAULT": "mysql"}, "requires PII_VAULT_DB_URI"),
+     ({"PII_VAULT": "memory", "KUBERNETES_SERVICE_HOST": "10.0.0.1"}, "refuses to run in a pod"),
+     ({"PII_VAULT": "vault"}, "is not one of"),
+-    ({"PII_ENCRYPTION": "aes-gcm"}, "Phase 5"),
++    ({"PII_ENCRYPTION": "aes-gcm"}, "is not one of"),
++    ({"PII_VAULT": "mysql", "PII_VAULT_DB_URI": "sqlite://"}, "requires PII_ENCRYPTION"),
+ ])
+ def test_a_setting_that_cannot_work_refuses_the_boot(monkeypatch, settings, message):
+     errors, _warnings = _errors(monkeypatch, **settings)
+@@ -535,14 +536,14 @@ def test_the_mysql_vault_is_checked_at_boot(monkeypatch, tmp_path):
+     path = tmp_path / "vault.db"
+     engine = make_engine(f"sqlite:///{path}")
+     SqlVault(engine).table.metadata.create_all(engine)
+-    errors, warnings = _errors(monkeypatch, PII_VAULT="mysql",
++    errors, warnings = _errors(monkeypatch, PII_VAULT="mysql", PII_ENCRYPTION="off",
+                                PII_VAULT_DB_URI=f"sqlite:///{path}")
+     assert errors == []
+     assert any("unencrypted" in warning for warning in warnings)
+ 
+ 
+ def test_a_vault_out_of_reach_at_boot_is_a_warning(monkeypatch, tmp_path):
+-    errors, warnings = _errors(monkeypatch, PII_VAULT="mysql",
++    errors, warnings = _errors(monkeypatch, PII_VAULT="mysql", PII_ENCRYPTION="off",
+                                PII_VAULT_DB_URI=f"sqlite:///{tmp_path}/no/such/vault.db")
+     assert errors == []
+     assert any("could not be checked at boot" in warning for warning in warnings)
