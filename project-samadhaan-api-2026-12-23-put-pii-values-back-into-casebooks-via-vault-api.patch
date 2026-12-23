@@ -1,0 +1,4517 @@
+diff --git a/README.md b/README.md
+index f2e7490..e409936 100644
+--- a/README.md
++++ b/README.md
+@@ -19,7 +19,8 @@ caller ──POST /operator/raise-ticket──▶ Samadhaan ──▶ MySQL   (t
+ caller ──POST /operator/ticket-details──▶ Samadhaan ──▶ MySQL (the row as agentic-CRM left it)
+ 
+ caller ──GET /resident/reports?refid|sid──▶ Samadhaan ──▶ SQL Server (sid → refid)
+-   ◀── the casebook JSON                               └──▶ S3 (the casebook)
++   ◀── the casebook JSON                               ├──▶ S3 (the casebook)
++                                                       └──▶ MySQL (the PII vault: a tokenized casebook's values)
+ ```
+ 
+ > **The integration contract is [docs/API-CONTRACT.md](docs/API-CONTRACT.md).**
+@@ -61,6 +62,40 @@ the casebook directly; a `sid` is first resolved to one by querying
+ empty and that lookup reports it is unavailable while `refid` keeps working —
+ which is what local development does.
+ 
++### Tokenized casebooks
++
++agentic-resident-crm can replace the resident's values in a casebook (names,
++dates of birth, UIDs, the mobile number, the address) with tokens such as
++`[[pii:name:3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab]]`, and keep each value in the
++PII vault, under the packet's refid. Such a casebook says so:
++`"pii": {"tokenized": true, "token_format": 1}` (schema 2.2).
++
++The report and synthesis endpoints put the values back before answering: in the
++JSON, the logs, the PDF and the synthesis. They follow agentic-resident-crm's
++own rules (`internal/pii`), so the text reads as the agents wrote it. The
++casebook's `pii` block is left as stored.
++
++- A casebook that is not tokenized (every one from before schema 2.2, and any
++  that says `tokenized: false`) is served exactly as stored, and the vault is
++  not read.
++- With `piiVaultConfig.url` empty, a tokenized casebook is served with its
++  tokens.
++- The vault is read through samadhaan-db-mcp's vault API (its
++  `VAULT_API_PLAN.md` and `docs/vault_api.openapi.yaml`): `POST
++  /vault/v1/read` with the packet's refid, and `GET /vault/v1/status` at
++  start. samadhaan-db-mcp alone holds the table, the keys and the HSM, and
++  decrypts; each row comes back as the value's JSON, or with an error.
++  Samadhaan has no grant on the table. Plain JSON over HTTP, never through a
++  proxy, following no redirect, with its own token
++  (`Authorization: Bearer <piiVaultConfig.token>`), which has `read` access in
++  the vault's callers file.
++- A token with no row for the packet, or whose row the vault could not read
++  (`"error": "unreadable"`), is left as it is, and logged by its token, never
++  by a value.
++- A vault that does not answer, refuses the token (401, 403) or answers what
++  its API does not send is answered `503 UPSTREAM_UNAVAILABLE` for tokenized
++  casebooks only. It does not stop the service from starting.
++
+ ## Metrics
+ 
+ `GET /metrics`, in the Prometheus text format. Every name starts `samadhan_` --
+@@ -72,9 +107,10 @@ registry, not written into each name.
+ | `http_requests_total` | `handler`, `method`, `status` | `status` is the class: `2xx`, `4xx`, `5xx` |
+ | `http_request_duration_seconds` | `handler`, `method`, `status` | histogram |
+ | `http_request_errors_total` | `handler`, `code` | the `code` from the error body |
+-| `dependency_duration_seconds` | `dependency`, `operation`, `outcome` | histogram; every call to MySQL, S3, Kafka and SQL Server |
++| `dependency_duration_seconds` | `dependency`, `operation`, `outcome` | histogram; every call to MySQL, S3, Kafka, SQL Server and the PII vault API (`vault_api`, `read_pii_rows`) |
+ | `issues_accepted_total` | `entity_type`, `source`, `kind` | `kind` is `new` or `update` |
+ | `casebook_requests_total` | `outcome`, `lane` | every resident casebook request (JSON, PDF or synthesis), counted once. `outcome`: `served`, `no_request` (SID not in the request tracker), `no_casebook`, `incomplete` (analysis never finished), `invalid_request`, `failed`. `lane`: `rejected`, `onhold`, or `none` when no casebook was found |
++| `pii_tokens_total` | `outcome` | each different token of a tokenized casebook served, once a request. `outcome`: `resolved` (given its value), or left as it is: `missing` (no vault row for the packet), `unreadable` (the row could not be read), `not_configured` (no vault) |
+ | `kafka_writer_batch_seconds` | | how long batches wait before sending; near the writer's `BatchTimeout` means messages are waiting to be batched |
+ | `kafka_writer_write_seconds` | | broker round trip |
+ | `kafka_writer_{messages,errors,retries}_total` | | |
+@@ -101,6 +137,12 @@ on different data:
+ | `mysqlConfig.database` | `mysql.tickets_db`, the shared tickets schema; DDL is agentic-CRM's `sql/schema.sql` |
+ | `kafkaConfig.intakeTopic` | `kafka.topics.stg0` |
+ 
++`piiVaultConfig.url` is samadhaan-db-mcp's base URL (the Service its `/mcp` is
++served on), and `piiVaultConfig.token` Samadhaan's own token in samadhaan-db-mcp's
++vault callers file, `samadhaan_api` with `read` access. The deployment must
++let Samadhaan's pods reach that Service, and samadhaan-db-mcp's NetworkPolicy
++must admit them.
++
+ Partition counts matter and **cannot be changed later** without breaking
+ per-ticket ordering: 16 on each ticket topic.
+ 
+@@ -136,6 +178,7 @@ cmd/api/main.go              wiring and graceful shutdown
+ internal/
+   config/                    config.yml, defaults and validation
+   domain/                    request, response and message shapes
++  pii/                       a tokenized casebook's values put back in place of its tokens
+   httpapi/
+     issue_handler.go             POST /<type>/raise-ticket
+     ticket_query_handler.go      POST /<type>/ticket-details, /<type>/tickets
+@@ -150,5 +193,6 @@ internal/
+     request_tracker_repository.go  sid -> refid, on SQL Server
+     image_repository.go            screenshots to S3
+     s3_casebook_repository.go      casebooks from S3
++    pii_vault_client.go            the PII vault, read through samadhaan-db-mcp's vault API
+ config.example.yml           every setting; copy to config.yml
+ ```
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 781a1f0..0b4add1 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"samadhaan/internal/httpapi"
+ 	"samadhaan/internal/messaging"
+ 	"samadhaan/internal/metrics"
++	"samadhaan/internal/pii"
+ 	"samadhaan/internal/repository"
+ )
+ 
+@@ -66,7 +67,30 @@ func main() {
+ 	}
+ 	defer func() { _ = tracker.Close() }()
+ 
+-	reportHandler := httpapi.NewReportHandler(casebooks, tracker, cfg.RequestTimeout(), cfg.ReportConfig.InvalidStatuses)
++	// Optional: without it, a tokenized casebook is served with its tokens. A
++	// vault that does not answer here does not stop the service, unlike the
++	// databases above: it holds back only tokenized casebooks, answered 503
++	// until it does. The vault is samadhaan-db-mcp's vault API.
++	piiVault, err := repository.NewPIIVaultClient(cfg.PIIVault)
++	if err != nil {
++		logger.Fatal("open pii vault", zap.Error(err))
++	}
++	defer func() { _ = piiVault.Close() }()
++	// An interface holding a nil *PIIVaultClient is not nil, so it is set
++	// only when there is a vault.
++	var vault pii.Vault
++	if piiVault == nil {
++		logger.Warn("pii vault not configured: tokenized casebooks are served with their tokens")
++	} else {
++		vault = piiVault
++		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 5*time.Second)
++		if err := piiVault.Check(checkCtx); err != nil {
++			logger.Error("pii vault not answering: tokenized casebooks are answered 503 until it does", zap.Error(err))
++		}
++		cancelCheck()
++	}
++
++	reportHandler := httpapi.NewReportHandler(casebooks, tracker, vault, cfg.RequestTimeout(), cfg.ReportConfig.InvalidStatuses)
+ 
+ 	gin.SetMode(gin.ReleaseMode)
+ 	engine := gin.New()
+diff --git a/config.example.yml b/config.example.yml
+index 43e79e9..c28f781 100644
+--- a/config.example.yml
++++ b/config.example.yml
+@@ -34,6 +34,23 @@ casebooks:
+   rejectedKeyPrefix: "agentic-resident-crm"
+   onholdKeyPrefix: "agentic-resident-crm/dlt_cases"
+ 
++# The PII vault: samadhaan-db-mcp's vault API, which keeps the resident's values
++# agentic-resident-crm stores. A tokenized casebook (schema 2.2,
++# "pii": {"tokenized": true}) holds tokens such as [[pii:name:<uuid>]] in place of
++# those values; with this set, the report and synthesis endpoints put the values
++# back before answering. Leave url empty and such a casebook is served with its
++# tokens. A casebook that is not tokenized, every one from before schema 2.2
++# included, is served as stored either way.
++#   url:   samadhaan-db-mcp's base URL, e.g. http://samadhaan-db-mcp.<namespace>:8080;
++#          the client adds /vault/v1. Never through a proxy.
++#   token: Samadhaan's token in samadhaan-db-mcp's vault callers file
++#          (samadhaan_api, read access). Not a token of its /mcp callers file.
++#   timeoutSeconds: the deadline of one call to the vault.
++piiVaultConfig:
++  url: ""
++  token: ""
++  timeoutSeconds: 10
++
+ reportConfig:
+   requestTimeoutSeconds: 60
+   # A casebook with one of these packet_status values is answered 404
+diff --git a/docs/API-CONTRACT.md b/docs/API-CONTRACT.md
+index 2daa41d..b0e8679 100644
+--- a/docs/API-CONTRACT.md
++++ b/docs/API-CONTRACT.md
+@@ -233,12 +233,20 @@ GET /resident/reports?refid=<refid>&pdf=true
+ |---|---|---|
+ | `refid` | string | The refid the casebook is filed under, resolved from `sid` if that is what you sent. |
+ | `type` | string | `rejected` or `onhold`. |
+-| `casebook` | object | The casebook in the unified `schema_version: "2.0"` shape, passed through verbatim. `lane` inside it agrees with `type`. See the CRM's casebook schema for its fields. |
++| `casebook` | object | The casebook in the unified shape (`schema_version` `"2.0"` to `"2.2"`), passed through verbatim, except that a tokenized casebook comes with the resident's personal details in place of its tokens (below). `lane` inside it agrees with `type`. See the CRM's casebook schema for its fields. |
+ | `logs` | string | *Optional.* Only with `logs=true`, on a rejected casebook that has logs. |
+ 
+ A casebook whose analysis never finished is answered `404 REPORT_NOT_FOUND`,
+ the same as no casebook, so every casebook you receive is complete.
+ 
++**Personal details.** A casebook can be stored with tokens such as
++`[[pii:name:3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab]]` in place of the resident's
++personal details; its `pii` block says so (`"tokenized": true`, schema 2.2).
++We put the details back before answering, in the casebook, the logs and the
++PDF, so you do not handle tokens. The `pii` block is returned as stored. A
++token we cannot resolve is left as it is: if a token must never reach a
++person, look for `[[pii:` before showing the text.
++
+ ---
+ 
+ ## 5 · Resident synthesis — `GET /resident/synthesis`
+@@ -269,7 +277,7 @@ GET /resident/synthesis?sid=<sid>
+ | Field | Type | Notes |
+ |---|---|---|
+ | `sid` | string | The packet's Session ID, read from `packet_metadata.sid`. |
+-| `synthesis` | string | `resolution.synthesis` for `rejected`, `resolution.narrative` for `onhold`. Empty when the casebook has none. |
++| `synthesis` | string | `resolution.synthesis` for `rejected`, `resolution.narrative` for `onhold`, with personal details in place of tokens as in §4. Empty when the casebook has none. |
+ 
+ ---
+ 
+@@ -296,7 +304,7 @@ and may be reworded at any time.
+ | `REPORT_UNREADABLE` | 502 | The stored report could not be parsed. | No — tell us. |
+ | `REPORT_FAILED` | 500 | The report could not be retrieved. | Once. |
+ | `TIMEOUT` | 504 | The report or ticket fetch took too long. | Yes |
+-| `UPSTREAM_UNAVAILABLE` | 503 | A dependency is unavailable. **The request was not accepted.** | Yes |
++| `UPSTREAM_UNAVAILABLE` | 503 | A dependency is unavailable. **The request was not accepted.** On a report or synthesis: the personal details of a tokenized casebook could not be read. | Yes |
+ 
+ **Retries.** For 503 and 504: exponential backoff from ~1s, at most 5 attempts,
+ request unchanged (including `ticket_id`). A 503 means the request was not
+diff --git a/docs/API-JSON-CONTRACT.json b/docs/API-JSON-CONTRACT.json
+index d300ff7..096e505 100644
+--- a/docs/API-JSON-CONTRACT.json
++++ b/docs/API-JSON-CONTRACT.json
+@@ -201,7 +201,7 @@
+     "REPORT_UNREADABLE":    { "http": 502, "retry": false, "description": "The stored report could not be parsed." },
+     "REPORT_FAILED":        { "http": 500, "retry": true,  "description": "The report could not be retrieved." },
+     "TIMEOUT":              { "http": 504, "retry": true,  "description": "The report or ticket fetch took too long." },
+-    "UPSTREAM_UNAVAILABLE": { "http": 503, "retry": true,  "description": "A dependency is unavailable. The request was not accepted." }
++    "UPSTREAM_UNAVAILABLE": { "http": 503, "retry": true,  "description": "A dependency is unavailable. The request was not accepted. On a report or synthesis: the personal details of a tokenized casebook could not be read." }
+   },
+ 
+   "retryPolicy": {
+@@ -335,7 +335,7 @@
+       "properties": {
+         "refid":    { "type": "string", "description": "The refid the casebook is filed under, resolved from sid if that is what you sent." },
+         "type":     { "type": "string", "enum": ["rejected", "onhold"], "description": "The lane the casebook was filed under; the casebook's own lane field agrees with it." },
+-        "casebook": { "type": "object", "additionalProperties": true, "description": "The casebook in the unified schema_version 2.0 shape, passed through verbatim. See the CRM's casebook schema for its fields." },
++        "casebook": { "type": "object", "additionalProperties": true, "description": "The casebook in the unified shape (schema_version 2.0 to 2.2), passed through verbatim, except that a tokenized casebook (pii.tokenized true) comes with the resident's personal details in place of its tokens ([[pii:<kind>:<uuid>]]); a token that cannot be resolved is left as it is. See the CRM's casebook schema for its fields." },
+         "logs":     { "type": "string", "description": "Optional. Only with logs=true, on a rejected casebook that has logs." }
+       }
+     },
+@@ -344,7 +344,7 @@
+       "required": ["sid", "synthesis"],
+       "properties": {
+         "sid":       { "type": "string", "description": "The packet's Session ID, read from packet_metadata.sid." },
+-        "synthesis": { "type": "string", "description": "resolution.synthesis for rejected, resolution.narrative for onhold. Empty when the casebook has none." }
++        "synthesis": { "type": "string", "description": "resolution.synthesis for rejected, resolution.narrative for onhold, with personal details in place of tokens. Empty when the casebook has none." }
+       },
+       "example": { "sid": "S1372159127500", "synthesis": "The packet was rejected because the biometric capture timed out…" }
+     },
+diff --git a/docs/grafana.md b/docs/grafana.md
+index 7b542b8..61511e0 100644
+--- a/docs/grafana.md
++++ b/docs/grafana.md
+@@ -60,9 +60,9 @@ their lines with `instance`, which Prometheus adds to every target.
+ |-----|-------|
+ | Overview | Uptime, tickets opened, request rate, raise-ticket p95 (yellow from 250 ms, red from 1 s), 5xx ratio (red from 1%), requests refused because a dependency failed |
+ | Ticket intake | `POST /operator/raise-ticket`: p50 / p95 / p99 of accepted submissions, new vs. update rate, rejections by error code, totals by entity type and source in the selected range |
+-| Resident casebooks | `GET /resident/reports` and `/resident/synthesis`: casebooks requested and served, found rate, requests by outcome, served by lane, and why the rest were not served, all over the selected range |
++| Resident casebooks | `GET /resident/reports` and `/resident/synthesis`: casebooks requested and served, found rate, tokens served without the resident's value (orange from 1), requests by outcome, served by lane, and why the rest were not served, all over the selected range |
+ | HTTP | Every route except `/metrics`: rate by status class, p95, errors by code |
+-| Dependencies | Every call to MySQL, S3, Kafka and SQL Server: rate, p95 and failures, by operation |
++| Dependencies | Every call to MySQL, S3, Kafka, SQL Server and the PII vault API: rate, p95 and failures, by operation |
+ | Kafka producer | Messages, errors and retries; how long batches are held open vs. the broker round trip; messages per batch |
+ | Connection pools | `tickets` (MySQL) and `uidprocess` (SQL Server): connections in use, idle and max; waits for a connection |
+ | System | CPU, resident memory and Go heap, goroutines, GC pause, open file descriptors |
+@@ -76,4 +76,5 @@ broker itself is slow.
+ Counters start from zero when an instance restarts, which Prometheus's `rate`
+ and `increase` account for. A dependency or error code only appears once it has
+ been seen since the instance started: `uidprocess` and `sqlserver`, for
+-example, only when SQL Server is configured.
++example, only when SQL Server is configured, and `vault_api` only when the PII
++vault is.
+diff --git a/docs/grafana/samadhaan-dashboard.json b/docs/grafana/samadhaan-dashboard.json
+index 5b026b2..251b5ac 100644
+--- a/docs/grafana/samadhaan-dashboard.json
++++ b/docs/grafana/samadhaan-dashboard.json
+@@ -799,7 +799,7 @@
+       "gridPos": {
+         "x": 0,
+         "y": 22,
+-        "w": 8,
++        "w": 6,
+         "h": 4
+       },
+       "targets": [
+@@ -856,9 +856,9 @@
+         "uid": "${datasource}"
+       },
+       "gridPos": {
+-        "x": 8,
++        "x": 6,
+         "y": 22,
+-        "w": 8,
++        "w": 6,
+         "h": 4
+       },
+       "targets": [
+@@ -915,9 +915,9 @@
+         "uid": "${datasource}"
+       },
+       "gridPos": {
+-        "x": 16,
++        "x": 12,
+         "y": 22,
+-        "w": 8,
++        "w": 6,
+         "h": 4
+       },
+       "targets": [
+@@ -965,6 +965,69 @@
+         }
+       }
+     },
++    {
++      "id": 43,
++      "type": "stat",
++      "title": "Tokens left (range)",
++      "datasource": {
++        "type": "prometheus",
++        "uid": "${datasource}"
++      },
++      "gridPos": {
++        "x": 18,
++        "y": 22,
++        "w": 6,
++        "h": 4
++      },
++      "targets": [
++        {
++          "datasource": {
++            "type": "prometheus",
++            "uid": "${datasource}"
++          },
++          "expr": "round(sum(increase(samadhan_pii_tokens_total{namespace=\"$namespace\", service=\"$service\", outcome!=\"resolved\"}[$__range])) or vector(0))",
++          "legendFormat": "",
++          "refId": "A",
++          "instant": true,
++          "range": false
++        }
++      ],
++      "fieldConfig": {
++        "defaults": {
++          "unit": "short",
++          "thresholds": {
++            "mode": "absolute",
++            "steps": [
++              {
++                "color": "green",
++                "value": null
++              },
++              {
++                "color": "orange",
++                "value": 1
++              }
++            ]
++          },
++          "mappings": []
++        },
++        "overrides": []
++      },
++      "description": "Tokens in tokenized casebooks served without the resident's value, each different token once a request: no vault row for the packet (missing), a row this build cannot read (unreadable), or no vault configured (not_configured). Zero when every token was resolved.",
++      "options": {
++        "colorMode": "background",
++        "graphMode": "none",
++        "justifyMode": "auto",
++        "orientation": "auto",
++        "textMode": "auto",
++        "reduceOptions": {
++          "calcs": [
++            "lastNotNull"
++          ],
++          "fields": "",
++          "values": false
++        }
++      }
++    },
+     {
+       "id": 40,
+       "type": "timeseries",
+diff --git a/internal/config/config.go b/internal/config/config.go
+index d32454e..7764808 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -4,6 +4,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"net/url"
+ 	"os"
+ 	"slices"
+ 	"strings"
+@@ -23,6 +24,7 @@ type Config struct {
+ 	ReportConfig ReportConfig     `yaml:"reportConfig"`
+ 	MySQLConfig  MySQLConfig      `yaml:"mysqlConfig"`
+ 	UIDProcess   UIDProcessConfig `yaml:"uidProcessConfig"`
++	PIIVault     PIIVaultConfig   `yaml:"piiVaultConfig"`
+ 	KafkaConfig  KafkaConfig      `yaml:"kafkaConfig"`
+ 	IssueConfig  IssueConfig      `yaml:"issueConfig"`
+ }
+@@ -129,6 +131,49 @@ func (u UIDProcessConfig) DSN() string {
+ 	)
+ }
+ 
++// PIIVaultConfig points at the PII vault: samadhaan-db-mcp's vault API, which
++// keeps the resident's values agentic-resident-crm stores, one row per value,
++// under the packet's refid and keyed by its token, and alone holds the table
++// and the keys. A tokenized casebook (schema 2.2, pii.tokenized) holds tokens
++// in place of those values, and is served with the values only when this is
++// set. Leave url empty and such a casebook is served with its tokens; a
++// casebook that is not tokenized, every one from before schema 2.2 included,
++// is served as stored either way.
++type PIIVaultConfig struct {
++	// samadhaan-db-mcp's base URL, e.g. http://samadhaan-db-mcp:8080: the
++	// Service its /mcp is served on. The client adds /vault/v1.
++	URL string `yaml:"url"`
++	// Samadhaan's vault token: its entry, with read access, in the vault's
++	// callers file. Sent as Authorization: Bearer <token>.
++	Token string `yaml:"token"`
++	// The deadline of one call to the vault; 10 by default.
++	TimeoutSeconds int `yaml:"timeoutSeconds"`
++}
++
++func (p PIIVaultConfig) Configured() bool {
++	return strings.TrimSpace(p.URL) != ""
++}
++
++// Timeout is the deadline of one call to the vault.
++func (p PIIVaultConfig) Timeout() time.Duration {
++	return time.Duration(p.TimeoutSeconds) * time.Second
++}
++
++// urlProblem says why the vault's base URL cannot be used, or "".
++func (p PIIVaultConfig) urlProblem() string {
++	parsed, err := url.Parse(strings.TrimSpace(p.URL))
++	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
++		return "not an http or https URL"
++	}
++	if parsed.RawQuery != "" || parsed.Fragment != "" {
++		return "it has a query or a fragment"
++	}
++	path := strings.TrimRight(parsed.Path, "/")
++	if strings.HasSuffix(path, "/vault") || strings.HasSuffix(path, "/vault/v1") {
++		return "it names the API path: give samadhaan-db-mcp's base URL; the client adds /vault/v1"
++	}
++	return ""
++}
+ 
+ type KafkaConfig struct {
+ 	Brokers []string `yaml:"brokers"`
+@@ -228,6 +273,11 @@ func (c *Config) applyDefaults() {
+ 	if strings.TrimSpace(c.UIDProcess.RequestTrackerTable) == "" {
+ 		c.UIDProcess.RequestTrackerTable = "request_tracker"
+ 	}
++	c.PIIVault.URL = strings.TrimSpace(c.PIIVault.URL)
++	c.PIIVault.Token = strings.TrimSpace(c.PIIVault.Token)
++	if c.PIIVault.TimeoutSeconds <= 0 {
++		c.PIIVault.TimeoutSeconds = 10
++	}
+ 	if strings.TrimSpace(c.KafkaConfig.IntakeTopic) == "" {
+ 		c.KafkaConfig.IntakeTopic = "samadhaan.tickets.stg0"
+ 	}
+@@ -288,5 +338,13 @@ func (c Config) validate() error {
+ 			return fmt.Errorf("issueConfig.allowedEntityTypes: unknown entity type %q", entityType)
+ 		}
+ 	}
++	if c.PIIVault.Configured() {
++		if problem := c.PIIVault.urlProblem(); problem != "" {
++			return fmt.Errorf("piiVaultConfig.url: %s", problem)
++		}
++		if c.PIIVault.Token == "" {
++			return fmt.Errorf("piiVaultConfig.token: required when piiVaultConfig.url is set")
++		}
++	}
+ 	return nil
+ }
+diff --git a/internal/config/config_test.go b/internal/config/config_test.go
+index ff36dba..2a257fa 100644
+--- a/internal/config/config_test.go
++++ b/internal/config/config_test.go
+@@ -3,6 +3,7 @@ package config
+ import (
+ 	"strings"
+ 	"testing"
++	"time"
+ )
+ 
+ func TestBothBucketsAreRequired(t *testing.T) {
+@@ -35,3 +36,40 @@ func TestTicketTimesAreReadAsIST(t *testing.T) {
+ 		t.Fatalf("DSN %q does not read times as IST", dsn)
+ 	}
+ }
++
++func TestThePIIVaultIsOptional(t *testing.T) {
++	cfg := Config{
++		S3Config:     S3Config{Endpoint: "minio:9000", AccessKey: "a", SecretKey: "s"},
++		TicketImages: TicketImages{Bucket: "crm-images"},
++		Casebooks:    Casebooks{Bucket: "casebooks"},
++		MySQLConfig:  MySQLConfig{Host: "db", Username: "u", Database: "d"},
++		KafkaConfig:  KafkaConfig{Brokers: []string{"kafka:9092"}},
++	}
++	cfg.applyDefaults()
++	if cfg.PIIVault.Configured() {
++		t.Fatal("a vault without a url is configured")
++	}
++	if err := cfg.validate(); err != nil {
++		t.Fatalf("validate refused a config without a vault: %v", err)
++	}
++
++	cfg.PIIVault.URL = "http://samadhaan-db-mcp:8080"
++	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "piiVaultConfig.token") {
++		t.Errorf("a vault without a token: got %v", err)
++	}
++	cfg.PIIVault.Token = "a-token-of-samadhaan"
++	if err := cfg.validate(); err != nil {
++		t.Fatalf("validate refused a vault: %v", err)
++	}
++	if cfg.PIIVault.Timeout() != 10*time.Second {
++		t.Errorf("default timeout %v", cfg.PIIVault.Timeout())
++	}
++
++	for _, bad := range []string{"samadhaan-db-mcp:8080", "ftp://samadhaan-db-mcp",
++		"http://samadhaan-db-mcp:8080/vault/v1", "http://samadhaan-db-mcp:8080?x=1"} {
++		cfg.PIIVault.URL = bad
++		if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "piiVaultConfig.url") {
++			t.Errorf("url %q: got %v", bad, err)
++		}
++	}
++}
+diff --git a/internal/domain/casebook.go b/internal/domain/casebook.go
+index c2692d7..823878a 100644
+--- a/internal/domain/casebook.go
++++ b/internal/domain/casebook.go
+@@ -77,6 +77,30 @@ func CasebookSynthesis(raw []byte, lane string) (string, error) {
+ 	return *field, nil
+ }
+ 
++// CasebookPIIMarker is a casebook's pii block (schema 2.2): whether its text
++// holds tokens such as [[pii:name:<uuid>]] in place of the resident's values,
++// and in which format.
++type CasebookPIIMarker struct {
++	Tokenized bool `json:"tokenized"`
++	// 0 when null, as it is when nothing is tokenized.
++	TokenFormat int `json:"token_format"`
++}
++
++// CasebookPII reads the pii block. A casebook from before schema 2.2 has none
++// and reads as not tokenized; so does a short record, whose block is null.
++func CasebookPII(raw []byte) (CasebookPIIMarker, error) {
++	var head struct {
++		PII *CasebookPIIMarker `json:"pii"`
++	}
++	if err := json.Unmarshal(raw, &head); err != nil {
++		return CasebookPIIMarker{}, fmt.Errorf("%w: %v", ErrInvalidCasebook, err)
++	}
++	if head.PII == nil {
++		return CasebookPIIMarker{}, nil
++	}
++	return *head.PII, nil
++}
++
+ const (
+ 	CasebookLaneRejection = "rejected"
+ 	CasebookLaneDLT       = "onhold"
+diff --git a/internal/domain/casebook_test.go b/internal/domain/casebook_test.go
+new file mode 100644
+index 0000000..a250a8d
+--- /dev/null
++++ b/internal/domain/casebook_test.go
+@@ -0,0 +1,27 @@
++package domain
++
++import (
++	"errors"
++	"testing"
++)
++
++func TestThePIIBlockSaysWhetherACasebookIsTokenized(t *testing.T) {
++	cases := map[string]struct {
++		raw  string
++		want CasebookPIIMarker
++	}{
++		"before schema 2.2": {`{"schema_version": "2.1"}`, CasebookPIIMarker{}},
++		"short record":      {`{"pii": null}`, CasebookPIIMarker{}},
++		"not tokenized":     {`{"pii": {"tokenized": false, "token_format": null}}`, CasebookPIIMarker{}},
++		"tokenized":         {`{"pii": {"tokenized": true, "token_format": 1}}`, CasebookPIIMarker{Tokenized: true, TokenFormat: 1}},
++	}
++	for name, tc := range cases {
++		got, err := CasebookPII([]byte(tc.raw))
++		if err != nil || got != tc.want {
++			t.Errorf("%s: got %+v, %v; want %+v", name, got, err, tc.want)
++		}
++	}
++	if _, err := CasebookPII([]byte(`{"pii": {"tokenized": "yes"}}`)); !errors.Is(err, ErrInvalidCasebook) {
++		t.Errorf("an unreadable block: got %v, want ErrInvalidCasebook", err)
++	}
++}
+diff --git a/internal/domain/errors.go b/internal/domain/errors.go
+index 967902a..7808232 100644
+--- a/internal/domain/errors.go
++++ b/internal/domain/errors.go
+@@ -14,4 +14,7 @@ var (
+ 	ErrRefIDNotFound = errors.New("no reference id for that identifier")
+ 	// UIDProcess is not configured, so a SID cannot be resolved at all.
+ 	ErrLookupUnavailable = errors.New("identifier lookup is not configured")
++	// The PII vault could not be read, so a tokenized casebook cannot be given
++	// its values.
++	ErrPIIVaultUnavailable = errors.New("pii vault unavailable")
+ )
+diff --git a/internal/httpapi/resident_report_handler.go b/internal/httpapi/resident_report_handler.go
+index b583e38..8641d74 100644
+--- a/internal/httpapi/resident_report_handler.go
++++ b/internal/httpapi/resident_report_handler.go
+@@ -16,6 +16,7 @@ import (
+ 
+ 	"samadhaan/internal/domain"
+ 	"samadhaan/internal/metrics"
++	"samadhaan/internal/pii"
+ 	"samadhaan/internal/report"
+ 	"samadhaan/internal/repository"
+ )
+@@ -23,8 +24,11 @@ import (
+ var unsafeFilenameChars = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+ 
+ type ReportHandler struct {
+-	casebooks      *repository.S3CasebookRepository
+-	tracker        *repository.RequestTrackerRepository
++	casebooks *repository.S3CasebookRepository
++	tracker   *repository.RequestTrackerRepository
++	// The resident's values of tokenized casebooks. nil when piiVaultConfig is
++	// not set: those casebooks are then served with their tokens.
++	vault          pii.Vault
+ 	requestTimeout time.Duration
+ 	// Casebook statuses answered as not found: reportConfig.invalidStatuses.
+ 	invalidStatuses []string
+@@ -50,12 +54,14 @@ type SynthesisResponse struct {
+ func NewReportHandler(
+ 	casebooks *repository.S3CasebookRepository,
+ 	tracker *repository.RequestTrackerRepository,
++	vault pii.Vault,
+ 	requestTimeout time.Duration,
+ 	invalidStatuses []string,
+ ) *ReportHandler {
+ 	return &ReportHandler{
+ 		casebooks:       casebooks,
+ 		tracker:         tracker,
++		vault:           vault,
+ 		requestTimeout:  requestTimeout,
+ 		invalidStatuses: invalidStatuses,
+ 	}
+@@ -82,24 +88,34 @@ func (h *ReportHandler) GetReport(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	response := ReportResponse{RefID: refID, Type: object.CasebookType, Casebook: json.RawMessage(object.Raw)}
++	casebook, values, err := h.withValues(ctx, logger, refID, object.Raw)
++	if err != nil {
++		h.fail(c, logger, object.CasebookType, err)
++		return
++	}
++
++	response := ReportResponse{RefID: refID, Type: object.CasebookType, Casebook: casebook}
+ 
+ 	if parseTruthy(c.Query("logs")) {
+-		logsPath, err := domain.CasebookLogPath(object.Raw)
++		logsPath, err := domain.CasebookLogPath(casebook)
+ 		if err != nil {
+ 			h.fail(c, logger,object.CasebookType, err)
+ 			return
+ 		}
+ 		logs, err := h.casebooks.FetchSupportingLogs(ctx, object.Prefix, object.Folder, logsPath)
++		if err == nil && values != nil {
++			logs, err = values.Text(logs)
++		}
+ 		if err != nil {
+ 			// The casebook is still worth returning without them.
+ 			logger.Warn("supporting logs unavailable", zap.String("path", logsPath), zap.Error(err))
+ 		}
+ 		response.Logs = logs
+ 	}
++	noteTokens(logger, values)
+ 
+ 	if parseTruthy(c.Query("pdf")) {
+-		body, err := report.Render(refID, object.CasebookType, object.Raw, response.Logs)
++		body, err := report.Render(refID, object.CasebookType, casebook, response.Logs)
+ 		if err != nil {
+ 			h.fail(c, logger,object.CasebookType, err)
+ 			return
+@@ -137,13 +153,20 @@ func (h *ReportHandler) GetSynthesis(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	synthesis, err := domain.CasebookSynthesis(object.Raw, object.CasebookType)
++	casebook, values, err := h.withValues(ctx, logger, refID, object.Raw)
++	if err != nil {
++		h.fail(c, logger, object.CasebookType, err)
++		return
++	}
++	noteTokens(logger, values)
++
++	synthesis, err := domain.CasebookSynthesis(casebook, object.CasebookType)
+ 	if err != nil {
+ 		h.fail(c, logger,object.CasebookType, err)
+ 		return
+ 	}
+ 
+-	sid, err := domain.CasebookSID(object.Raw)
++	sid, err := domain.CasebookSID(casebook)
+ 	if err != nil {
+ 		h.fail(c, logger,object.CasebookType, err)
+ 		return
+@@ -184,6 +207,56 @@ func (h *ReportHandler) fetchCasebook(ctx context.Context, logger *zap.Logger, r
+ 	return object, nil
+ }
+ 
++// withValues returns the casebook with the resident's values in place of its
++// tokens, and the resolver that put them there, to read the logs with. A
++// casebook that is not tokenized -- every one from before schema 2.2, a short
++// record, any lane's that says tokenized false -- comes back exactly as stored,
++// with no resolver. So does a tokenized one when no vault is configured, or
++// when its tokens are in a format this service does not read.
++func (h *ReportHandler) withValues(
++	ctx context.Context, logger *zap.Logger, refID string, raw json.RawMessage,
++) (json.RawMessage, *pii.Resolver, error) {
++	marker, err := domain.CasebookPII(raw)
++	if err != nil {
++		return nil, nil, err
++	}
++	if !marker.Tokenized {
++		return raw, nil, nil
++	}
++	if marker.TokenFormat != pii.TokenFormat {
++		logger.Warn("casebook tokens are in a format this service does not read; served as stored",
++			zap.Int("token_format", marker.TokenFormat))
++		return raw, nil, nil
++	}
++	if h.vault == nil {
++		count := pii.Count(raw)
++		metrics.PIITokens(metrics.PIINotConfigured, count)
++		if count > 0 {
++			logger.Warn("pii vault not configured: casebook served with its tokens", zap.Int("tokens", count))
++		}
++		return raw, nil, nil
++	}
++	values := pii.NewResolver(ctx, h.vault, refID)
++	casebook, err := values.JSON(raw)
++	if err != nil {
++		return nil, nil, err
++	}
++	return casebook, values, nil
++}
++
++// noteTokens logs the tokens left as they are, by token and why. Never a value.
++func noteTokens(logger *zap.Logger, values *pii.Resolver) {
++	if values == nil {
++		return
++	}
++	if left := values.Left(); len(left) > 0 {
++		logger.Warn("tokens left as they are", zap.Strings("tokens", left),
++			zap.Int("resolved", values.ResolvedCount()))
++		return
++	}
++	logger.Debug("tokens resolved", zap.Int("resolved", values.ResolvedCount()))
++}
++
+ var errNoIdentifier = errors.New("no identifier supplied")
+ 
+ // fail answers err and counts the request under the outcome err stands for.
+@@ -233,6 +306,10 @@ func (h *ReportHandler) writeError(c *gin.Context, logger *zap.Logger, err error
+ 		logger.Error("report fetch timed out")
+ 		RespondError(c, http.StatusGatewayTimeout, CodeTimeout,
+ 			"The report took too long to fetch. Retry shortly.")
++	case errors.Is(err, domain.ErrPIIVaultUnavailable):
++		logger.Error("pii vault unavailable", zap.Error(err))
++		RespondError(c, http.StatusServiceUnavailable, CodeUpstreamUnavailable,
++			"The report's personal details could not be read. Retry shortly.")
+ 	default:
+ 		logger.Error("report fetch failed", zap.Error(err))
+ 		RespondError(c, http.StatusInternalServerError, CodeReportFailed,
+diff --git a/internal/httpapi/resident_report_handler_test.go b/internal/httpapi/resident_report_handler_test.go
+index 9e7dbf9..b3ca8c7 100644
+--- a/internal/httpapi/resident_report_handler_test.go
++++ b/internal/httpapi/resident_report_handler_test.go
+@@ -2,12 +2,20 @@ package httpapi
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
+ 	"testing"
+ 
++	"github.com/gin-gonic/gin"
++	"go.uber.org/zap"
++
+ 	"samadhaan/internal/domain"
+ 	"samadhaan/internal/metrics"
++	"samadhaan/internal/pii"
+ )
+ 
+ func TestCasebookOutcome(t *testing.T) {
+@@ -22,6 +30,7 @@ func TestCasebookOutcome(t *testing.T) {
+ 		"unreadable":          {domain.ErrInvalidCasebook, metrics.CasebookFailed},
+ 		"timeout":             {context.DeadlineExceeded, metrics.CasebookFailed},
+ 		"lookup unavailable":  {domain.ErrLookupUnavailable, metrics.CasebookFailed},
++		"vault unavailable":   {fmt.Errorf("%w: refused", domain.ErrPIIVaultUnavailable), metrics.CasebookFailed},
+ 		"anything else":       {errors.New("boom"), metrics.CasebookFailed},
+ 	}
+ 	for name, tc := range cases {
+@@ -30,3 +39,131 @@ func TestCasebookOutcome(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// fakeVault holds the rows of packet R1, and counts its reads.
++type fakeVault struct {
++	rows  map[string]pii.Row
++	err   error
++	calls int
++}
++
++func (v *fakeVault) Rows(_ context.Context, refID string) (map[string]pii.Row, error) {
++	v.calls++
++	if v.err != nil {
++		return nil, v.err
++	}
++	if refID != "R1" {
++		return map[string]pii.Row{}, nil
++	}
++	return v.rows, nil
++}
++
++const (
++	tokenID = "3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab"
++	token   = "[[pii:name:" + tokenID + "]]"
++)
++
++func vaultWithName() *fakeVault {
++	return &fakeVault{rows: map[string]pii.Row{tokenID: {FieldName: "name", ValueJSON: []byte(`"Ravi Kumar"`)}}}
++}
++
++func TestACasebookThatIsNotTokenizedIsServedExactlyAsStored(t *testing.T) {
++	// Each holds text shaped like a token, which is still not touched.
++	casebooks := map[string]string{
++		"2.0, before tokens": `{"schema_version": "2.0", "resolution": {"synthesis": "` + token + `"}}`,
++		"2.1, before tokens": `{"schema_version": "2.1",  "resolution": {"request": "` + token + `"}}`,
++		"2.2, not tokenized": `{"schema_version": "2.2", "resolution": {"synthesis": "` + token + `"}, "pii": {"tokenized": false, "token_format": null}}`,
++		"2.2, short record":  `{"schema_version": "2.2", "resolution": null, "pii": null}`,
++	}
++	for name, raw := range casebooks {
++		vault := vaultWithName()
++		handler := &ReportHandler{vault: vault}
++		got, values, err := handler.withValues(context.Background(), zap.NewNop(), "R1", json.RawMessage(raw))
++		if err != nil || values != nil || string(got) != raw {
++			t.Errorf("%s: got %s, %v, %v; want it as stored", name, got, values, err)
++		}
++		if vault.calls != 0 {
++			t.Errorf("%s: the vault was read", name)
++		}
++	}
++}
++
++func TestATokenizedCasebookIsServedWithTheValues(t *testing.T) {
++	vault := vaultWithName()
++	handler := &ReportHandler{vault: vault}
++	raw := `{"schema_version": "2.2", "packet_metadata": {"sid": "S1"}, "resolution": {"synthesis": "` + token +
++		` asked to correct the name."}, "pii": {"tokenized": true, "token_format": 1}}`
++	got, values, err := handler.withValues(context.Background(), zap.NewNop(), "R1", json.RawMessage(raw))
++	if err != nil || values == nil {
++		t.Fatalf("got %v, %v", values, err)
++	}
++	synthesis, err := domain.CasebookSynthesis(got, domain.CasebookLaneRejection)
++	if err != nil || synthesis != "Ravi Kumar asked to correct the name." {
++		t.Errorf("synthesis %q, %v", synthesis, err)
++	}
++	if sid, _ := domain.CasebookSID(got); sid != "S1" {
++		t.Errorf("sid %q", sid)
++	}
++	logs, err := values.Text("2026-12-22 INFO resident=" + token)
++	if err != nil || logs != "2026-12-22 INFO resident=Ravi Kumar" {
++		t.Errorf("logs %q, %v", logs, err)
++	}
++	if vault.calls != 1 {
++		t.Errorf("the vault was read %d times, want once", vault.calls)
++	}
++}
++
++func TestATokenizedCasebookKeepsItsTokensWhenNoVaultIsConfigured(t *testing.T) {
++	handler := &ReportHandler{}
++	raw := `{"resolution": {"synthesis": "` + token + `"}, "pii": {"tokenized": true, "token_format": 1}}`
++	got, values, err := handler.withValues(context.Background(), zap.NewNop(), "R1", json.RawMessage(raw))
++	if err != nil || values != nil || string(got) != raw {
++		t.Errorf("got %s, %v, %v; want it as stored", got, values, err)
++	}
++}
++
++func TestTokensOfAnUnknownFormatAreLeftAlone(t *testing.T) {
++	for _, format := range []string{"2", "null"} {
++		vault := vaultWithName()
++		handler := &ReportHandler{vault: vault}
++		raw := `{"resolution": {"synthesis": "` + token + `"}, "pii": {"tokenized": true, "token_format": ` + format + `}}`
++		got, values, err := handler.withValues(context.Background(), zap.NewNop(), "R1", json.RawMessage(raw))
++		if err != nil || values != nil || string(got) != raw || vault.calls != 0 {
++			t.Errorf("format %s: got %s, %v, %v, %d reads; want it as stored", format, got, values, err, vault.calls)
++		}
++	}
++}
++
++func TestAPIIBlockThatCannotBeReadIsAnInvalidCasebook(t *testing.T) {
++	handler := &ReportHandler{vault: vaultWithName()}
++	raw := `{"pii": {"tokenized": "yes"}}`
++	if _, _, err := handler.withValues(context.Background(), zap.NewNop(), "R1", json.RawMessage(raw)); !errors.Is(err, domain.ErrInvalidCasebook) {
++		t.Errorf("got %v, want ErrInvalidCasebook", err)
++	}
++}
++
++func TestAVaultThatCannotBeReadIsAnsweredAsUnavailable(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	cases := map[string]struct {
++		err    error
++		status int
++		code   string
++	}{
++		"refused":   {fmt.Errorf("%w: %w", domain.ErrPIIVaultUnavailable, errors.New("connection refused")), http.StatusServiceUnavailable, CodeUpstreamUnavailable},
++		"timed out": {fmt.Errorf("%w: %w", domain.ErrPIIVaultUnavailable, context.DeadlineExceeded), http.StatusGatewayTimeout, CodeTimeout},
++	}
++	for name, tc := range cases {
++		handler := &ReportHandler{vault: &fakeVault{err: tc.err}}
++		raw := `{"resolution": {"synthesis": "` + token + `"}, "pii": {"tokenized": true, "token_format": 1}}`
++		_, _, err := handler.withValues(context.Background(), zap.NewNop(), "R1", json.RawMessage(raw))
++		if !errors.Is(err, domain.ErrPIIVaultUnavailable) {
++			t.Fatalf("%s: got %v", name, err)
++		}
++		recorder := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(recorder)
++		handler.writeError(c, zap.NewNop(), err)
++		if recorder.Code != tc.status || !strings.Contains(recorder.Body.String(), tc.code) {
++			t.Errorf("%s: answered %d %s, want %d %s", name, recorder.Code, recorder.Body, tc.status, tc.code)
++		}
++	}
++}
+diff --git a/internal/httpapi/resident_report_values_test.go b/internal/httpapi/resident_report_values_test.go
+new file mode 100644
+index 0000000..86fbe42
+--- /dev/null
++++ b/internal/httpapi/resident_report_values_test.go
+@@ -0,0 +1,218 @@
++package httpapi
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/minio/minio-go/v7"
++	"github.com/minio/minio-go/v7/pkg/credentials"
++
++	"samadhaan/internal/domain"
++	"samadhaan/internal/pii"
++	"samadhaan/internal/repository"
++)
++
++// A casebook from before tokens (schema 2.1) and a tokenized one (2.2), served
++// from an object store that answers like S3, through the routes as wired.
++const (
++	olderCasebook = `{
++  "schema_version": "2.1",
++  "packet_metadata": {"sid": "S0000000000000002", "ref_id": "R2"},
++  "packet_status": {"status": "REJECTED"},
++  "evidence": {"log_path": "fetched_logs.txt"},
++  "resolution": {"synthesis": "Rejected for a duplicate. Score 0.86 & <none>.", "confidence": 0.86}
++}`
++	tokenizedCasebook = `{
++  "schema_version": "2.2",
++  "packet_metadata": {"sid": "S0000000000000001", "ref_id": "R1"},
++  "packet_status": {"status": "NEEDS_MANUAL_REVIEW"},
++  "evidence": {"log_path": "fetched_logs.txt"},
++  "resolution": {
++    "synthesis": "Request: ` + token + ` asked to correct the name.\nWhy rejected: it did not match.",
++    "request": "` + token + ` asked to correct the name.",
++    "confidence": 0.71
++  },
++  "provenance": {"tool_calls": [{"tool": "demo_get_uid_status", "args": {"name": "` + token + `"}}]},
++  "pii": {"tokenized": true, "token_format": 1}
++}`
++)
++
++func objectStore(t *testing.T, objects map[string]string) *minio.Client {
++	t.Helper()
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, found := objects[r.URL.Path]
++		if !found {
++			w.Header().Set("Content-Type", "application/xml")
++			w.WriteHeader(http.StatusNotFound)
++			if r.Method != http.MethodHead {
++				fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>none</Message><Key>%s</Key></Error>`, r.URL.Path)
++			}
++			return
++		}
++		w.Header().Set("Content-Type", "application/octet-stream")
++		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
++		w.Header().Set("ETag", `"0123456789abcdef0123456789abcdef"`)
++		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
++		if r.Method != http.MethodHead {
++			_, _ = io.WriteString(w, body)
++		}
++	}))
++	t.Cleanup(server.Close)
++	client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{
++		Creds:  credentials.NewStaticV4("access", "secret", ""),
++		Region: "ap-south-1",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return client
++}
++
++func reportRoutes(t *testing.T, vault pii.Vault) *gin.Engine {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	client := objectStore(t, map[string]string{
++		"/casebooks/crm/casebook_R1/casebook.json":    tokenizedCasebook,
++		"/casebooks/crm/casebook_R1/fetched_logs.txt": "10:00:01 INFO resident=" + token + " matched",
++		"/casebooks/crm/casebook_R2/casebook.json":    olderCasebook,
++		"/casebooks/crm/casebook_R2/fetched_logs.txt": "10:00:02 INFO resident=" + token + " stays",
++	})
++	casebooks := repository.NewS3CasebookRepository(client, "casebooks", "crm", "crm/dlt_cases")
++	handler := NewReportHandler(casebooks, nil, vault, 5*time.Second, nil)
++	engine := gin.New()
++	engine.GET("/resident/reports", handler.GetReport)
++	engine.GET("/resident/synthesis", handler.GetSynthesis)
++	return engine
++}
++
++func get(t *testing.T, engine *gin.Engine, target string) *httptest.ResponseRecorder {
++	t.Helper()
++	recorder := httptest.NewRecorder()
++	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
++	return recorder
++}
++
++func sameJSON(t *testing.T, a, b []byte) bool {
++	t.Helper()
++	var x, y any
++	if err := json.Unmarshal(a, &x); err != nil {
++		t.Fatalf("%v: %s", err, a)
++	}
++	if err := json.Unmarshal(b, &y); err != nil {
++		t.Fatalf("%v: %s", err, b)
++	}
++	left, _ := json.Marshal(x)
++	right, _ := json.Marshal(y)
++	return bytes.Equal(left, right)
++}
++
++func TestAnOlderCasebookIsServedAsBefore(t *testing.T) {
++	vault := vaultWithName()
++	engine := reportRoutes(t, vault)
++
++	response := get(t, engine, "/resident/reports?refid=R2&logs=true")
++	if response.Code != http.StatusOK {
++		t.Fatalf("answered %d %s", response.Code, response.Body)
++	}
++	var body struct {
++		Casebook json.RawMessage `json:"casebook"`
++		Logs     string          `json:"logs"`
++	}
++	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
++		t.Fatal(err)
++	}
++	if !sameJSON(t, body.Casebook, []byte(olderCasebook)) {
++		t.Errorf("casebook %s, want it as stored", body.Casebook)
++	}
++	if !strings.Contains(body.Logs, token) {
++		t.Errorf("the logs of a casebook that is not tokenized changed: %q", body.Logs)
++	}
++
++	synthesis := get(t, engine, "/resident/synthesis?refid=R2")
++	if !strings.Contains(synthesis.Body.String(), `"synthesis":"Rejected for a duplicate. Score 0.86 \u0026 \u003cnone\u003e."`) {
++		t.Errorf("synthesis %s", synthesis.Body)
++	}
++	if pdf := get(t, engine, "/resident/reports?refid=R2&pdf=true"); !bytes.HasPrefix(pdf.Body.Bytes(), []byte("%PDF-")) {
++		t.Errorf("pdf answered %d", pdf.Code)
++	}
++	if vault.calls != 0 {
++		t.Errorf("the vault was read %d times for a casebook that is not tokenized", vault.calls)
++	}
++}
++
++func TestATokenizedCasebookIsServedWithItsValues(t *testing.T) {
++	engine := reportRoutes(t, vaultWithName())
++
++	response := get(t, engine, "/resident/reports?refid=R1&logs=true")
++	if response.Code != http.StatusOK {
++		t.Fatalf("answered %d %s", response.Code, response.Body)
++	}
++	if strings.Contains(response.Body.String(), "[[pii:") {
++		t.Errorf("a token was served: %s", response.Body)
++	}
++	var body struct {
++		RefID    string `json:"refid"`
++		Casebook struct {
++			Resolution struct {
++				Synthesis string `json:"synthesis"`
++				Request   string `json:"request"`
++			} `json:"resolution"`
++			Provenance struct {
++				ToolCalls []struct {
++					Args map[string]any `json:"args"`
++				} `json:"tool_calls"`
++			} `json:"provenance"`
++			PII map[string]any `json:"pii"`
++		} `json:"casebook"`
++		Logs string `json:"logs"`
++	}
++	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
++		t.Fatal(err)
++	}
++	if body.Casebook.Resolution.Request != "Ravi Kumar asked to correct the name." ||
++		body.Casebook.Provenance.ToolCalls[0].Args["name"] != "Ravi Kumar" ||
++		body.Logs != "10:00:01 INFO resident=Ravi Kumar matched" {
++		t.Errorf("values not put back: %s", response.Body)
++	}
++	if body.Casebook.PII["tokenized"] != true {
++		t.Errorf("the pii block changed: %v", body.Casebook.PII)
++	}
++
++	synthesis := get(t, engine, "/resident/synthesis?refid=R1")
++	want := `{"sid":"S0000000000000001","synthesis":"Request: Ravi Kumar asked to correct the name.\nWhy rejected: it did not match."}`
++	if synthesis.Code != http.StatusOK || synthesis.Body.String() != want {
++		t.Errorf("synthesis %d %s, want %s", synthesis.Code, synthesis.Body, want)
++	}
++	if pdf := get(t, engine, "/resident/reports?refid=R1&pdf=true&logs=true"); !bytes.HasPrefix(pdf.Body.Bytes(), []byte("%PDF-")) {
++		t.Errorf("pdf answered %d %s", pdf.Code, pdf.Body)
++	}
++}
++
++func TestATokenizedCasebookIsServedWithItsTokensWithoutAVault(t *testing.T) {
++	engine := reportRoutes(t, nil)
++	synthesis := get(t, engine, "/resident/synthesis?refid=R1")
++	if synthesis.Code != http.StatusOK || !strings.Contains(synthesis.Body.String(), token) {
++		t.Errorf("synthesis %d %s, want it with its token", synthesis.Code, synthesis.Body)
++	}
++}
++
++func TestAVaultDownHoldsBackOnlyTokenizedCasebooks(t *testing.T) {
++	// As the vault repository wraps what the database said.
++	engine := reportRoutes(t, &fakeVault{err: fmt.Errorf("%w: connection refused", domain.ErrPIIVaultUnavailable)})
++
++	if response := get(t, engine, "/resident/synthesis?refid=R1"); response.Code != http.StatusServiceUnavailable ||
++		!strings.Contains(response.Body.String(), CodeUpstreamUnavailable) || strings.Contains(response.Body.String(), "[[pii:") {
++		t.Errorf("tokenized: answered %d %s, want 503 %s", response.Code, response.Body, CodeUpstreamUnavailable)
++	}
++	if response := get(t, engine, "/resident/synthesis?refid=R2"); response.Code != http.StatusOK {
++		t.Errorf("not tokenized: answered %d %s, want 200", response.Code, response.Body)
++	}
++}
+diff --git a/internal/metrics/metrics.go b/internal/metrics/metrics.go
+index 6f8d41a..2b1d708 100644
+--- a/internal/metrics/metrics.go
++++ b/internal/metrics/metrics.go
+@@ -29,6 +29,8 @@ const (
+ 	S3        = "s3"
+ 	Kafka     = "kafka"
+ 	SQLServer = "sqlserver"
++	// samadhaan-db-mcp's PII vault API.
++	VaultAPI = "vault_api"
+ )
+ 
+ // Values of the casebook outcome label.
+@@ -41,6 +43,19 @@ const (
+ 	CasebookFailed         = "failed"
+ )
+ 
++// Values of the pii token outcome label: what became of a token in a tokenized
++// casebook.
++const (
++	// Replaced by the resident's value.
++	PIIResolved = "resolved"
++	// Left as it is: the packet has no vault row for it.
++	PIIMissing = "missing"
++	// Left as it is: its vault row could not be read.
++	PIIUnreadable = "unreadable"
++	// Left as it is: no vault is configured (piiVaultConfig).
++	PIINotConfigured = "not_configured"
++)
++
+ // From a sub-millisecond MySQL insert up to a report that runs into its
+ // 60-second timeout.
+ var durationBuckets = []float64{
+@@ -77,7 +92,7 @@ var (
+ 
+ 	dependencyDuration = factory.NewHistogramVec(prometheus.HistogramOpts{
+ 		Name:    "dependency_duration_seconds",
+-		Help:    "Time spent in calls to MySQL, S3, Kafka and SQL Server, by operation and outcome.",
++		Help:    "Time spent in calls to MySQL, S3, Kafka, SQL Server and the PII vault API, by operation and outcome.",
+ 		Buckets: durationBuckets,
+ 	}, []string{"dependency", "operation", "outcome"})
+ 
+@@ -90,6 +105,11 @@ var (
+ 		Name: "casebook_requests_total",
+ 		Help: "Resident casebook requests (JSON, PDF or synthesis), each counted once: by outcome, and the lane when a casebook was found.",
+ 	}, []string{"outcome", "lane"})
++
++	piiTokens = factory.NewCounterVec(prometheus.CounterOpts{
++		Name: "pii_tokens_total",
++		Help: "Tokens in the tokenized casebooks served, each different token counted once a request: resolved to the resident's value, or left as it is (missing, unreadable, not_configured).",
++	}, []string{"outcome"})
+ )
+ 
+ func init() {
+@@ -142,6 +162,14 @@ func IssueAccepted(entityType, source string, update bool) {
+ 	issuesAccepted.WithLabelValues(entityType, source, kind).Inc()
+ }
+ 
++// PIITokens counts the different tokens of one casebook request that met
++// outcome.
++func PIITokens(outcome string, count int) {
++	if count > 0 {
++		piiTokens.WithLabelValues(outcome).Add(float64(count))
++	}
++}
++
+ // CasebookRequest counts one resident casebook request. lane is empty when no
+ // casebook was found.
+ func CasebookRequest(outcome, lane string) {
+diff --git a/internal/metrics/metrics_test.go b/internal/metrics/metrics_test.go
+index 2f1f9b1..ffaecef 100644
+--- a/internal/metrics/metrics_test.go
++++ b/internal/metrics/metrics_test.go
+@@ -25,6 +25,7 @@ func TestEveryMetricIsPrefixed(t *testing.T) {
+ 	ObserveRequest("/operator/raise-ticket", "POST", 400, time.Millisecond, "VALIDATION_FAILED")
+ 	IssueAccepted("operator", "uc-portal", false)
+ 	CasebookRequest(CasebookServed, "rejected")
++	PIITokens(PIIResolved, 2)
+ 	ObserveDependency(MySQL, "insert_ticket", time.Now(), nil)
+ 
+ 	families, err := registry.Gather()
+@@ -47,6 +48,7 @@ func TestEveryMetricIsPrefixed(t *testing.T) {
+ 		"samadhan_dependency_duration_seconds",
+ 		"samadhan_issues_accepted_total",
+ 		"samadhan_casebook_requests_total",
++		"samadhan_pii_tokens_total",
+ 		"samadhan_kafka_writer_batch_seconds",
+ 		"samadhan_go_goroutines",
+ 		"samadhan_go_sql_open_connections",
+diff --git a/internal/pii/display.go b/internal/pii/display.go
+new file mode 100644
+index 0000000..1807b37
+--- /dev/null
++++ b/internal/pii/display.go
+@@ -0,0 +1,332 @@
++package pii
++
++import (
++	"encoding/json"
++	"fmt"
++	"math"
++	"regexp"
++	"strconv"
++	"strings"
++	"unicode"
++)
++
++// How a value reads in text. These port agentic-resident-crm's display_text, read_date
++// and gender_word (src/pii/ledger.py, src/pii/matching.py) rule for rule, so a
++// token reads here as it read to the agents.
++
++// displayText is how a value reads in text: a string as it is; a date as
++// DD/MM/YYYY, or the parts of it the value holds; a gender as its word;
++// anything else, numbers included, as its JSON.
++func displayText(fieldName string, decoded any, canonical []byte) string {
++	if text, ok := decoded.(string); ok {
++		return text
++	}
++	if fieldName == "date" {
++		if day, month, year, ok := readDate(decoded); ok {
++			var parts []string
++			if day != 0 {
++				parts = append(parts, fmt.Sprintf("%02d", day))
++			}
++			if month != 0 {
++				parts = append(parts, fmt.Sprintf("%02d", month))
++			}
++			if year != 0 {
++				parts = append(parts, strconv.Itoa(year))
++			}
++			return strings.Join(parts, "/")
++		}
++	}
++	if fieldName == "gender" {
++		if word := genderWord(decoded); word != "" {
++			return word
++		}
++	}
++	return string(canonical)
++}
++
++// part is one part of a date as read: ok false where it is not held.
++type part struct {
++	n  int64
++	ok bool
++}
++
++// readDate returns the day, month and year of a date value, 0 for a part it
++// does not hold, and false when no date can be read: a date of birth's parts
++// (day, month, year, or dob_day, dob_month, dob_year), an object holding a date
++// under dod, date, dob or value, a year as a number, or a date written as text.
++func readDate(v any) (int, int, int, bool) {
++	switch t := v.(type) {
++	case map[string]any:
++		var parts [3]part
++		held := false
++		for i, key := range [...]string{"day", "month", "year"} {
++			raw, has := t[key]
++			if !has {
++				raw = t["dob_"+key]
++			}
++			n, ok := number(raw)
++			parts[i] = part{n, ok}
++			held = held || ok
++		}
++		if held {
++			return valid(parts[0], parts[1], parts[2])
++		}
++		for _, key := range [...]string{"dod", "date", "dob", "value"} {
++			if inner, has := t[key]; has {
++				if day, month, year, ok := readDate(inner); ok {
++					return day, month, year, true
++				}
++			}
++		}
++		return 0, 0, 0, false
++	case string:
++		return readDateText(t)
++	}
++	if n, ok := number(v); ok && 1000 <= n && n <= 9999 {
++		return valid(part{}, part{}, part{n, true})
++	}
++	return 0, 0, 0, false
++}
++
++// valid keeps the parts in range: a day 1 to 31, a month 1 to 12, a year 1800
++// to 2200. False when none is.
++func valid(day, month, year part) (int, int, int, bool) {
++	d, m, y := 0, 0, 0
++	if day.ok && 1 <= day.n && day.n <= 31 {
++		d = int(day.n)
++	}
++	if month.ok && 1 <= month.n && month.n <= 12 {
++		m = int(month.n)
++	}
++	if year.ok && 1800 <= year.n && year.n <= 2200 {
++		y = int(year.n)
++	}
++	return d, m, y, d != 0 || m != 0 || y != 0
++}
++
++// Python's \s, as agentic-resident-crm's patterns use it: the Unicode White_Space
++// characters.
++const (
++	spaceChars = `\t\n\v\f\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}`
++	space      = `[` + spaceChars + `]`
++)
++
++// A month's name or abbreviation. Python's [A-Za-z], ignoring case, also takes
++// the long s and the Kelvin sign, which casefold() turns into s and k.
++const monthWord = `([A-Za-z\x{17f}\x{212a}]{3,9})\.?`
++
++const ordinal = `(?i:st|nd|rd|th)?`
++
++// The forms a date written as text is read in, in order, and what each group
++// holds: d a day, m a month, M a month's name, y a year.
++var dateForms = []struct {
++	pattern *regexp.Regexp
++	order   string
++}{
++	{regexp.MustCompile(`^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$`), "ymd"},
++	{regexp.MustCompile(`^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})$`), "dmy"},
++	{regexp.MustCompile(`^(\d{4})[/.](\d{1,2})[/.](\d{1,2})$`), "ymd"},
++	{regexp.MustCompile(`^(\d{2})(\d{2})(\d{4})$`), "dmy"},
++	{regexp.MustCompile(`^(\d{4})$`), "y"},
++	{regexp.MustCompile(`^(\d{1,2})[/.\-](\d{4})$`), "my"},
++	{regexp.MustCompile(`^(\d{1,2})[/.\-](\d{1,2})$`), "dm"},
++	{regexp.MustCompile(`^(\d{1,2})` + ordinal + `(?:` + space + `+(?i:of))?[` + spaceChars + `\-]+` +
++		monthWord + `[` + spaceChars + `,\-]+(\d{4})$`), "dMy"},
++	{regexp.MustCompile(`^` + monthWord + `[` + spaceChars + `\-]+(\d{1,2})` + ordinal + `,?[` + spaceChars +
++		`\-]+(\d{4})$`), "Mdy"},
++	{regexp.MustCompile(`^` + monthWord + `[` + spaceChars + `,\-]+(\d{4})$`), "My"},
++	{regexp.MustCompile(`^(\d{1,2})` + ordinal + `(?:` + space + `+(?i:of))?` + space + `+` + monthWord + `$`), "dM"},
++	{regexp.MustCompile(`^` + monthWord + space + `+(\d{1,2})` + ordinal + `$`), "Md"},
++}
++
++// readDateText reads a date written as text, in the first form that fits it.
++func readDateText(text string) (int, int, int, bool) {
++	text = strings.TrimFunc(normalizeDigits(text), isPythonSpace)
++	for _, form := range dateForms {
++		groups := form.pattern.FindStringSubmatch(text)
++		if groups == nil {
++			continue
++		}
++		var day, month, year part
++		known := true
++		for i, key := range form.order {
++			group := groups[i+1]
++			switch key {
++			case 'M':
++				n := monthNumber(group)
++				if n == 0 {
++					known = false
++				}
++				month = part{int64(n), n != 0}
++			case 'd', 'm', 'y':
++				n, _ := strconv.ParseInt(group, 10, 64)
++				switch key {
++				case 'd':
++					day = part{n, true}
++				case 'm':
++					month = part{n, true}
++				default:
++					year = part{n, true}
++				}
++			}
++			if !known {
++				break
++			}
++		}
++		if !known {
++			// A word that is not a month: the next form may still fit.
++			continue
++		}
++		return valid(day, month, year)
++	}
++	return 0, 0, 0, false
++}
++
++var months = [...]string{"january", "february", "march", "april", "may", "june", "july",
++	"august", "september", "october", "november", "december"}
++
++// monthNumber is the month a name or its first three letters (or "sept")
++// stand for, in any case; 0 for any other word.
++func monthNumber(text string) int {
++	folded := casefold(strings.Trim(text, ". "))
++	for i, name := range months {
++		if folded == name || folded == name[:3] || (i == 8 && folded == "sept") {
++			return i + 1
++		}
++	}
++	return 0
++}
++
++// casefold folds the letters a month's name can hold as Python's casefold()
++// does: ASCII letters, and the long s and the Kelvin sign, which fold to s and
++// k.
++func casefold(text string) string {
++	return strings.Map(func(r rune) rune {
++		switch r {
++		case '\u017f':
++			return 's'
++		case '\u212a':
++			return 'k'
++		}
++		return unicode.ToLower(r)
++	}, text)
++}
++
++// The words a gender value reads as: MALE, FEMALE or TRANSGENDER, or the
++// packet's type number.
++var (
++	genderWords   = map[string]string{"MALE": "male", "FEMALE": "female", "TRANSGENDER": "transgender"}
++	genderNumbers = map[int64]string{1: "male", 2: "female", 3: "transgender"}
++)
++
++// genderWord returns male, female or transgender for a gender value -- a name,
++// a number, or the packet's {"type": n} -- and "" for any other.
++func genderWord(v any) string {
++	if object, ok := v.(map[string]any); ok {
++		v = object["type"]
++	}
++	if text, ok := v.(string); ok {
++		stripped := strings.TrimFunc(text, isPythonSpace)
++		if word, ok := genderWords[strings.ToUpper(stripped)]; ok {
++			return word
++		}
++		if n, ok := number(stripped); ok {
++			return genderNumbers[n]
++		}
++		return ""
++	}
++	if n, ok := number(v); ok {
++		return genderNumbers[n]
++	}
++	return ""
++}
++
++// number reads a whole number: a JSON integer, or a string of decimal digits
++// of any script, as Python's int() reads them. Not a bool, a fraction, or other
++// text. One too large for int64 is held at its limit, which every range check
++// here reads as it would read the number itself.
++func number(v any) (int64, bool) {
++	switch t := v.(type) {
++	case json.Number:
++		literal := string(t)
++		if strings.ContainsAny(literal, ".eE") {
++			return 0, false
++		}
++		return parseWhole(literal)
++	case string:
++		trimmed := strings.TrimFunc(t, isPythonSpace)
++		if trimmed == "" {
++			return 0, false
++		}
++		digits := make([]byte, 0, len(trimmed))
++		for _, r := range trimmed {
++			d, ok := decimalDigit(r)
++			if !ok {
++				return 0, false
++			}
++			digits = append(digits, byte('0'+d))
++		}
++		return parseWhole(string(digits))
++	}
++	return 0, false
++}
++
++func parseWhole(literal string) (int64, bool) {
++	n, err := strconv.ParseInt(literal, 10, 64)
++	if err == nil {
++		return n, true
++	}
++	if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
++		if strings.HasPrefix(literal, "-") {
++			return math.MinInt64, true
++		}
++		return math.MaxInt64, true
++	}
++	return 0, false
++}
++
++// decimalDigit is the value of a decimal digit of any script. Unicode keeps
++// each script's ten digits together, 0 to 9 in order, so a digit's value is
++// its distance from the first of its run, modulo ten.
++func decimalDigit(r rune) (int, bool) {
++	if '0' <= r && r <= '9' {
++		return int(r - '0'), true
++	}
++	if !unicode.Is(unicode.Nd, r) {
++		return 0, false
++	}
++	first := r
++	for unicode.Is(unicode.Nd, first-1) {
++		first--
++	}
++	return int(r-first) % 10, true
++}
++
++// joiners are dropped before a date is read, as agentic-resident-crm's normalize drops
++// them: zero-width non-joiner and joiner, word joiner, byte order mark, soft
++// hyphen.
++var joiners = map[rune]bool{'\u200c': true, '\u200d': true, '\u2060': true, '\ufeff': true, '\u00ad': true}
++
++// normalizeDigits drops the joiners and writes every decimal digit as 0-9.
++// agentic-resident-crm's normalize also decomposes the text (NFD), which never changes
++// whether a date form fits: every form is ASCII digits, ASCII letters,
++// punctuation and spaces.
++func normalizeDigits(text string) string {
++	return strings.Map(func(r rune) rune {
++		if joiners[r] {
++			return -1
++		}
++		if r > unicode.MaxASCII {
++			if d, ok := decimalDigit(r); ok {
++				return rune('0' + d)
++			}
++		}
++		return r
++	}, text)
++}
++
++// isPythonSpace is Python's str.isspace(), which strip() removes: the Unicode
++// White_Space characters and the four ASCII separators U+001C to U+001F.
++func isPythonSpace(r rune) bool {
++	return unicode.IsSpace(r) || ('\x1c' <= r && r <= '\x1f')
++}
+diff --git a/internal/pii/parity_test.go b/internal/pii/parity_test.go
+new file mode 100644
+index 0000000..9dd89de
+--- /dev/null
++++ b/internal/pii/parity_test.go
+@@ -0,0 +1,177 @@
++package pii
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// testdata/parity.json was made by agentic-resident-crm's own src/pii
++// (ledger.detokenize, detokenize_text and display_text) from synthetic values:
++// its rows, a tokenized casebook, texts, and values with how each reads. These
++// tests hold this package to the same results. Its rows are in the table's
++// unencrypted form, plain::<canonical JSON>; the vault API answers the JSON
++// after the prefix as value_json (plainJSON).
++type parityFixture struct {
++	RefID string `json:"ref_id"`
++	Rows  []struct {
++		Token     string `json:"token"`
++		RefID     string `json:"ref_id"`
++		FieldName string `json:"field_name"`
++		EncValue  string `json:"enc_value"`
++	} `json:"rows"`
++	Casebook         string          `json:"casebook"`
++	CasebookExpected json.RawMessage `json:"casebook_expected"`
++	Texts            []struct {
++		Input    string `json:"input"`
++		Expected string `json:"expected"`
++	} `json:"texts"`
++	Display []struct {
++		FieldName string `json:"field_name"`
++		EncValue  string `json:"enc_value"`
++		Expected  string `json:"expected"`
++	} `json:"display"`
++}
++
++func loadParity(t *testing.T) (parityFixture, *fakeVault) {
++	t.Helper()
++	body, err := os.ReadFile(filepath.Join("testdata", "parity.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var fixture parityFixture
++	if err := json.Unmarshal(body, &fixture); err != nil {
++		t.Fatal(err)
++	}
++	vault := &fakeVault{packets: map[string]map[string]Row{}}
++	for _, row := range fixture.Rows {
++		if vault.packets[row.RefID] == nil {
++			vault.packets[row.RefID] = map[string]Row{}
++		}
++		vault.packets[row.RefID][row.Token] = Row{FieldName: row.FieldName, ValueJSON: plainJSON(t, row.EncValue)}
++	}
++	return fixture, vault
++}
++
++func TestACasebookReadsAsAgenticResidentCRMDetokenizesIt(t *testing.T) {
++	fixture, vault := loadParity(t)
++	resolver := NewResolver(context.Background(), vault, fixture.RefID)
++
++	got, err := resolver.JSON([]byte(fixture.Casebook))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if normalized(t, got) != normalized(t, fixture.CasebookExpected) {
++		t.Errorf("casebook\n got %s\nwant %s", normalized(t, got), normalized(t, fixture.CasebookExpected))
++	}
++	if vault.calls != 1 {
++		t.Errorf("the vault was read %d times, want once", vault.calls)
++	}
++	// The stored order, with each resolved object's keys where it stands.
++	if got, want := keys(t, got), keys(t, fixture.CasebookExpected); !equal(got, want) {
++		t.Errorf("keys %v, want %v", got, want)
++	}
++}
++
++func TestTextReadsAsAgenticResidentCRMDetokenizesIt(t *testing.T) {
++	fixture, vault := loadParity(t)
++	resolver := NewResolver(context.Background(), vault, fixture.RefID)
++	for _, text := range fixture.Texts {
++		got, err := resolver.Text(text.Input)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got != text.Expected {
++			t.Errorf("Text(%q)\n got %q\nwant %q", text.Input, got, text.Expected)
++		}
++	}
++}
++
++func TestAValueReadsAsAgenticResidentCRMShowsIt(t *testing.T) {
++	fixture, _ := loadParity(t)
++	for _, entry := range fixture.Display {
++		found, err := decode(Row{FieldName: entry.FieldName, ValueJSON: plainJSON(t, entry.EncValue)})
++		if err != nil {
++			t.Errorf("%s %s: %v", entry.FieldName, entry.EncValue, err)
++			continue
++		}
++		if found.display != entry.Expected {
++			t.Errorf("%s %s reads %q, want %q", entry.FieldName, entry.EncValue, found.display, entry.Expected)
++		}
++	}
++}
++
++// plainJSON is the value_json the vault API answers for a row stored as
++// plain::<canonical JSON>.
++func plainJSON(t *testing.T, encValue string) []byte {
++	t.Helper()
++	if !strings.HasPrefix(encValue, "plain::") {
++		t.Fatalf("the fixture holds a row that is not plain:: JSON")
++	}
++	return []byte(strings.TrimPrefix(encValue, "plain::"))
++}
++
++// normalized is a JSON document with its keys sorted and no spaces, so two
++// documents that differ only in those compare equal.
++func normalized(t *testing.T, raw []byte) string {
++	t.Helper()
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	decoder.UseNumber()
++	var value any
++	if err := decoder.Decode(&value); err != nil {
++		t.Fatalf("%v: %s", err, raw)
++	}
++	out, err := json.Marshal(value)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(out)
++}
++
++// keys lists every object key of a document, depth first, in document order.
++func keys(t *testing.T, raw []byte) []string {
++	t.Helper()
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	var found []string
++	var objects []bool // per open bracket: an object, and so expecting a key
++	expectKey := false
++	for {
++		token, err := decoder.Token()
++		if err != nil {
++			break
++		}
++		if delim, ok := token.(json.Delim); ok {
++			switch delim {
++			case '{', '[':
++				objects = append(objects, delim == '{')
++			default:
++				objects = objects[:len(objects)-1]
++			}
++			expectKey = len(objects) > 0 && objects[len(objects)-1]
++			continue
++		}
++		if expectKey {
++			found = append(found, token.(string))
++			expectKey = false
++			continue
++		}
++		expectKey = len(objects) > 0 && objects[len(objects)-1]
++	}
++	return found
++}
++
++func equal(a, b []string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/internal/pii/pii.go b/internal/pii/pii.go
+new file mode 100644
+index 0000000..2331e58
+--- /dev/null
++++ b/internal/pii/pii.go
+@@ -0,0 +1,371 @@
++// Package pii puts the resident's values back into a casebook that holds
++// tokens in their place.
++//
++// For a tokenized packet, agentic-resident-crm replaces the resident's values
++// -- names, dates of birth, UIDs, the mobile number, the address -- with
++// tokens such as
++//
++//	[[pii:name:3b8f10a0-1bbb-4bca-af6a-6a1ccf7af1ab]]
++//
++// everywhere it stores them, the casebook included. Each value is a row of the
++// PII vault, filed under the packet's refid and keyed by the token's UUID. The
++// vault is served by samadhaan-db-mcp (its VAULT_API_PLAN.md), which alone
++// holds the table and the keys; it answers each row with the value as the
++// canonical JSON that was stored, or, for a row it cannot read, an error. The
++// casebook says it is tokenized in its pii block (schema 2.2):
++// {"tokenized": true, "token_format": 1}. A casebook from before 2.2 has no
++// such block and holds no tokens.
++//
++// A Resolver reads one packet's rows and replaces its tokens by
++// agentic-resident-crm's own rules (src/pii/ledger.py, detokenize), so the
++// text reads as the agents wrote it:
++//
++//   - a JSON string that is exactly one token, by the value itself, whatever
++//     its type (a date of birth can be an object);
++//   - a token in other text, by how the value reads: a string as it is, a date
++//     as DD/MM/YYYY, a gender as its word, anything else as its JSON. In text
++//     that is itself JSON, a token alone in double quotes is replaced, quotes
++//     and all, by the value's JSON.
++//
++// A token the packet has no row for, or whose row cannot be read, is left as
++// it is. A value is never guessed at.
++package pii
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"regexp"
++	"sort"
++	"strconv"
++	"strings"
++
++	"samadhaan/internal/domain"
++	"samadhaan/internal/metrics"
++)
++
++// TokenFormat is the token format this package reads, as a casebook's
++// pii.token_format records it.
++const TokenFormat = 1
++
++// A token of format 1. Group 2 is the UUID: version 4, lower case, made by
++// agentic-resident-crm, and the key of the token's row. Group 1 says what the
++// value is; any lower-case word is accepted, so a field name
++// agentic-resident-crm adds later is read too. The row's own field_name is the
++// one that counts.
++const tokenExpr = `\[\[pii:([a-z]+):([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\]\]`
++
++var (
++	tokenPattern = regexp.MustCompile(tokenExpr)
++	wholeToken   = regexp.MustCompile(`^` + tokenExpr + `$`)
++)
++
++// tokenMark is how every token starts: text without it holds none.
++const tokenMark = "[[pii:"
++
++// Row is one row of the vault as its API answers it: what the value is
++// (field_name), and the value as the canonical JSON text that was stored
++// (value_json), byte for byte. For a row the vault could not read -- one that
++// does not decrypt, fails its integrity check, or is not JSON -- ValueJSON is
++// empty and Problem holds the vault's error code instead.
++type Row struct {
++	FieldName string
++	ValueJSON []byte
++	Problem   string
++}
++
++// Vault reads the rows of one packet.
++type Vault interface {
++	// Rows returns every row filed under refID, by token (the UUID). A packet
++	// with none returns an empty map, not an error.
++	Rows(ctx context.Context, refID string) (map[string]Row, error)
++}
++
++// What became of a token. The outcome label of samadhan_pii_tokens_total.
++const (
++	// Replaced by its value.
++	Resolved = metrics.PIIResolved
++	// Left as it is: the packet has no row for it. Another packet's token, one
++	// whose row was deleted, or one made up.
++	Missing = metrics.PIIMissing
++	// Left as it is: its row could not be read. The vault answered it with an
++	// error, or with a value that is not JSON.
++	Unreadable = metrics.PIIUnreadable
++)
++
++// Count returns how many different tokens text holds.
++func Count(text []byte) int {
++	if !bytes.Contains(text, []byte(tokenMark)) {
++		return 0
++	}
++	seen := map[string]bool{}
++	for _, match := range tokenPattern.FindAllSubmatch(text, -1) {
++		seen[string(match[2])] = true
++	}
++	return len(seen)
++}
++
++// Resolver puts one packet's values back in place of its tokens. It reads the
++// packet's rows from the vault once, when it meets the first token, so a
++// casebook without tokens costs no query. Each different token is counted
++// once, the first time it is met. Not safe for concurrent use.
++type Resolver struct {
++	ctx   context.Context
++	vault Vault
++	refID string
++
++	rows   map[string]Row // nil until read
++	values map[string]value
++	// Every different token met, and what became of it.
++	outcomes map[string]string
++	// Why a row could not be read, by token.
++	problems map[string]string
++}
++
++// NewResolver resolves the tokens of the packet refID, the key its casebook is
++// stored under: the vault files the packet's rows under the same refid.
++func NewResolver(ctx context.Context, vault Vault, refID string) *Resolver {
++	return &Resolver{
++		ctx:      ctx,
++		vault:    vault,
++		refID:    refID,
++		values:   map[string]value{},
++		outcomes: map[string]string{},
++		problems: map[string]string{},
++	}
++}
++
++// Left returns the tokens left as they are, each with its outcome and, for a
++// row that could not be read, why. Never a value.
++func (r *Resolver) Left() []string {
++	var left []string
++	for token, outcome := range r.outcomes {
++		if outcome == Resolved {
++			continue
++		}
++		entry := token + " " + outcome
++		if problem := r.problems[token]; problem != "" {
++			entry += " (" + problem + ")"
++		}
++		left = append(left, entry)
++	}
++	sort.Strings(left)
++	return left
++}
++
++// ResolvedCount returns how many different tokens were replaced by their
++// values.
++func (r *Resolver) ResolvedCount() int {
++	count := 0
++	for _, outcome := range r.outcomes {
++		if outcome == Resolved {
++			count++
++		}
++	}
++	return count
++}
++
++// lookup returns the value of a token, and false when it is left as it is.
++// The error is the vault's.
++func (r *Resolver) lookup(token string) (value, bool, error) {
++	if _, met := r.outcomes[token]; met {
++		found, ok := r.values[token]
++		return found, ok, nil
++	}
++	if r.rows == nil {
++		rows, err := r.vault.Rows(r.ctx, r.refID)
++		if err != nil {
++			return value{}, false, err
++		}
++		if rows == nil {
++			rows = map[string]Row{}
++		}
++		r.rows = rows
++	}
++	row, found := r.rows[token]
++	if !found {
++		r.decide(token, Missing)
++		return value{}, false, nil
++	}
++	decoded, err := decode(row)
++	if err != nil {
++		r.problems[token] = err.Error()
++		r.decide(token, Unreadable)
++		return value{}, false, nil
++	}
++	r.values[token] = decoded
++	r.decide(token, Resolved)
++	return decoded, true, nil
++}
++
++func (r *Resolver) decide(token, outcome string) {
++	r.outcomes[token] = outcome
++	metrics.PIITokens(outcome, 1)
++}
++
++// JSON returns the JSON document raw with the packet's tokens replaced in its
++// string values. Object keys keep their order, and numbers their text. raw
++// itself comes back when it holds no token.
++func (r *Resolver) JSON(raw []byte) ([]byte, error) {
++	if !tokenPattern.Match(raw) {
++		return raw, nil
++	}
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	decoder.UseNumber()
++	var out bytes.Buffer
++	out.Grow(len(raw))
++	if err := r.copyValue(decoder, &out); err != nil {
++		return nil, err
++	}
++	return out.Bytes(), nil
++}
++
++// copyValue copies the decoder's next value to out, string values detokenized.
++func (r *Resolver) copyValue(decoder *json.Decoder, out *bytes.Buffer) error {
++	token, err := decoder.Token()
++	if err != nil {
++		return fmt.Errorf("%w: %v", domain.ErrInvalidCasebook, err)
++	}
++	switch t := token.(type) {
++	case json.Delim:
++		object := t == '{'
++		out.WriteByte(byte(t))
++		for first := true; decoder.More(); first = false {
++			if !first {
++				out.WriteByte(',')
++			}
++			if object {
++				key, err := decoder.Token()
++				if err != nil {
++					return fmt.Errorf("%w: %v", domain.ErrInvalidCasebook, err)
++				}
++				name, _ := key.(string)
++				writeJSONString(out, name)
++				out.WriteByte(':')
++			}
++			if err := r.copyValue(decoder, out); err != nil {
++				return err
++			}
++		}
++		end, err := decoder.Token()
++		if err != nil {
++			return fmt.Errorf("%w: %v", domain.ErrInvalidCasebook, err)
++		}
++		closing, ok := end.(json.Delim)
++		if !ok {
++			return fmt.Errorf("%w: %v where a closing bracket belongs", domain.ErrInvalidCasebook, end)
++		}
++		out.WriteByte(byte(closing))
++	case string:
++		return r.writeString(out, t)
++	case json.Number:
++		out.WriteString(t.String())
++	case bool:
++		out.WriteString(strconv.FormatBool(t))
++	case nil:
++		out.WriteString("null")
++	}
++	return nil
++}
++
++// writeString writes a string value: one that is exactly a token as the value
++// itself, any other with its tokens replaced.
++func (r *Resolver) writeString(out *bytes.Buffer, s string) error {
++	if match := wholeToken.FindStringSubmatch(s); match != nil {
++		found, ok, err := r.lookup(match[2])
++		if err != nil {
++			return err
++		}
++		if ok {
++			out.Write(found.json)
++		} else {
++			writeJSONString(out, s)
++		}
++		return nil
++	}
++	text, err := r.Text(s)
++	if err != nil {
++		return err
++	}
++	writeJSONString(out, text)
++	return nil
++}
++
++// Text returns text with the packet's tokens replaced: a token alone in double
++// quotes, which is how a value sits in text that is itself JSON, by the
++// value's JSON in place of the quotes and the token; any other token by how
++// its value reads.
++func (r *Resolver) Text(text string) (string, error) {
++	if !strings.Contains(text, tokenMark) {
++		return text, nil
++	}
++	matches := tokenPattern.FindAllStringSubmatchIndex(text, -1)
++	if len(matches) == 0 {
++		return text, nil
++	}
++	var b strings.Builder
++	b.Grow(len(text))
++	last := 0
++	for _, match := range matches {
++		start, end := match[0], match[1]
++		found, ok, err := r.lookup(text[match[4]:match[5]])
++		if err != nil {
++			return "", err
++		}
++		if !ok {
++			continue
++		}
++		// Byte offsets: a quote or a backslash is one byte, and never part of
++		// another character, so these read as agentic-resident-crm's character offsets do.
++		quoted := start >= 1 && end < len(text) && text[start-1] == '"' && text[end] == '"' &&
++			!(start >= 2 && text[start-2] == '\\')
++		if quoted {
++			if start-1 > last {
++				b.WriteString(text[last : start-1])
++			}
++			b.Write(found.json)
++			last = end + 1
++		} else {
++			b.WriteString(text[last:start])
++			b.WriteString(found.display)
++			last = end
++		}
++	}
++	b.WriteString(text[last:])
++	return b.String(), nil
++}
++
++// value is a row as read: the value's canonical JSON, and how it reads in text.
++type value struct {
++	json    []byte
++	display string
++}
++
++var errNotJSON = errors.New("not JSON")
++
++// decode reads a row's value. The error names what is wrong, never the value.
++func decode(row Row) (value, error) {
++	if row.Problem != "" {
++		return value{}, fmt.Errorf("the vault answered %s", row.Problem)
++	}
++	canonical := row.ValueJSON
++	// One JSON value and nothing after it, since a resolved token is written
++	// into the casebook as it is.
++	if len(canonical) == 0 || !json.Valid(canonical) {
++		return value{}, errNotJSON
++	}
++	decoder := json.NewDecoder(bytes.NewReader(canonical))
++	decoder.UseNumber()
++	var decoded any
++	if err := decoder.Decode(&decoded); err != nil {
++		return value{}, errNotJSON
++	}
++	return value{json: canonical, display: displayText(row.FieldName, decoded, canonical)}, nil
++}
++
++func writeJSONString(out *bytes.Buffer, s string) {
++	encoded, _ := json.Marshal(s)
++	out.Write(encoded)
++}
+diff --git a/internal/pii/pii_test.go b/internal/pii/pii_test.go
+new file mode 100644
+index 0000000..22b7acc
+--- /dev/null
++++ b/internal/pii/pii_test.go
+@@ -0,0 +1,206 @@
++package pii
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"strings"
++	"testing"
++
++	"samadhaan/internal/domain"
++)
++
++// fakeVault holds rows by refid and token, and counts its reads.
++type fakeVault struct {
++	packets map[string]map[string]Row
++	err     error
++	calls   int
++}
++
++func (v *fakeVault) Rows(_ context.Context, refID string) (map[string]Row, error) {
++	v.calls++
++	if v.err != nil {
++		return nil, v.err
++	}
++	return v.packets[refID], nil
++}
++
++const (
++	nameToken  = "[[pii:name:00000001-0000-4000-8000-000000000001]]"
++	nameID     = "00000001-0000-4000-8000-000000000001"
++	dateToken  = "[[pii:date:00000002-0000-4000-8000-000000000002]]"
++	dateID     = "00000002-0000-4000-8000-000000000002"
++	otherToken = "[[pii:name:00000003-0000-4000-8000-000000000003]]"
++	otherID    = "00000003-0000-4000-8000-000000000003"
++)
++
++func vaultOf(rows map[string]Row) *fakeVault {
++	return &fakeVault{packets: map[string]map[string]Row{"R1": rows}}
++}
++
++func TestADocumentWithoutTokensComesBackAsItIsAndReadsNoVault(t *testing.T) {
++	vault := vaultOf(nil)
++	raw := []byte(`{"b": 1,  "a": "no tokens", "c": [1.50, "x"]}`)
++	got, err := NewResolver(context.Background(), vault, "R1").JSON(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if &got[0] != &raw[0] {
++		t.Errorf("got a copy %s, want raw itself", got)
++	}
++	if vault.calls != 0 {
++		t.Errorf("the vault was read %d times", vault.calls)
++	}
++}
++
++func TestOnlyStringsChangeAndNumbersKeepTheirText(t *testing.T) {
++	vault := vaultOf(map[string]Row{nameID: {FieldName: "name", ValueJSON: []byte(`"Ravi"`)}})
++	raw := []byte(`{"z": 1.50, "y": 1e3, "x": -0, "w": true, "v": null, "u": [` + `"` + nameToken + `"]}`)
++	got, err := NewResolver(context.Background(), vault, "R1").JSON(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := `{"z":1.50,"y":1e3,"x":-0,"w":true,"v":null,"u":["Ravi"]}`; string(got) != want {
++		t.Errorf("got %s, want %s", got, want)
++	}
++}
++
++func TestTokensLeftAsTheyAreAreCountedOnce(t *testing.T) {
++	vault := vaultOf(map[string]Row{
++		nameID: {FieldName: "name", Problem: "unreadable"},
++		dateID: {FieldName: "date", ValueJSON: []byte(`{"day": 1,`)},
++	})
++	resolver := NewResolver(context.Background(), vault, "R1")
++	text := nameToken + " " + dateToken + " " + otherToken + " " + nameToken
++	got, err := resolver.Text(text)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got != text {
++		t.Errorf("got %q, want the text unchanged", got)
++	}
++	want := []string{
++		nameID + " unreadable (the vault answered unreadable)",
++		dateID + " unreadable (not JSON)",
++		otherID + " missing",
++	}
++	left := resolver.Left()
++	for i := range want {
++		if i >= len(left) || left[i] != want[i] {
++			t.Fatalf("left %q, want %q", left, want)
++		}
++	}
++	if resolver.ResolvedCount() != 0 || vault.calls != 1 {
++		t.Errorf("resolved %d, vault reads %d", resolver.ResolvedCount(), vault.calls)
++	}
++}
++
++func TestAnotherPacketsTokenIsLeftAsItIs(t *testing.T) {
++	vault := &fakeVault{packets: map[string]map[string]Row{
++		"R1": {nameID: {FieldName: "name", ValueJSON: []byte(`"Ravi"`)}},
++		"R2": {otherID: {FieldName: "name", ValueJSON: []byte(`"Someone Else"`)}},
++	}}
++	got, err := NewResolver(context.Background(), vault, "R1").Text(nameToken + " and " + otherToken)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := "Ravi and " + otherToken; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestAVaultFailureIsReturnedNeverTheText(t *testing.T) {
++	failure := errors.New("connection refused")
++	vault := &fakeVault{err: failure}
++	resolver := NewResolver(context.Background(), vault, "R1")
++	if _, err := resolver.JSON([]byte(`{"a":"` + nameToken + `"}`)); !errors.Is(err, failure) {
++		t.Errorf("JSON: got %v, want the vault's error", err)
++	}
++	if _, err := resolver.Text("x " + nameToken); !errors.Is(err, failure) {
++		t.Errorf("Text: got %v, want the vault's error", err)
++	}
++}
++
++func TestBrokenJSONIsAnInvalidCasebook(t *testing.T) {
++	vault := vaultOf(map[string]Row{nameID: {FieldName: "name", ValueJSON: []byte(`"Ravi"`)}})
++	_, err := NewResolver(context.Background(), vault, "R1").JSON([]byte(`{"a": "` + nameToken + `",`))
++	if !errors.Is(err, domain.ErrInvalidCasebook) {
++		t.Errorf("got %v, want ErrInvalidCasebook", err)
++	}
++}
++
++func TestAFieldNameAddedLaterIsStillRead(t *testing.T) {
++	vault := vaultOf(map[string]Row{nameID: {FieldName: "relation", ValueJSON: []byte(`"FATHER"`)}})
++	got, err := NewResolver(context.Background(), vault, "R1").Text("[[pii:relation:" + nameID + "]]")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got != "FATHER" {
++		t.Errorf("got %q", got)
++	}
++}
++
++func TestWhatIsNotATokenIsNotLookedUp(t *testing.T) {
++	vault := vaultOf(nil)
++	for _, text := range []string{
++		"[[pii:name:00000001-0000-4000-8000-00000000000A]]", // upper case
++		"[[pii:name:00000001-0000-1000-8000-000000000001]]", // version 1
++		"[[pii:Name:00000001-0000-4000-8000-000000000001]]",
++		"[[pii:name:00000001-0000-4000-8000-000000000001]",
++		"[pii:name:00000001-0000-4000-8000-000000000001]]",
++	} {
++		got, err := NewResolver(context.Background(), vault, "R1").Text(text)
++		if err != nil || got != text {
++			t.Errorf("Text(%q) = %q, %v", text, got, err)
++		}
++	}
++	if vault.calls != 0 {
++		t.Errorf("the vault was read %d times", vault.calls)
++	}
++}
++
++func TestCountCountsDifferentTokens(t *testing.T) {
++	raw := []byte(`{"a":"` + nameToken + ` ` + nameToken + `","b":"\"` + dateToken + `\""}`)
++	if got := Count(raw); got != 2 {
++		t.Errorf("Count = %d, want 2", got)
++	}
++	if got := Count([]byte(`{"a":"none"}`)); got != 0 {
++		t.Errorf("Count = %d, want 0", got)
++	}
++}
++
++func TestAResolvedValueIsWrittenAsValidJSON(t *testing.T) {
++	vault := vaultOf(map[string]Row{
++		nameID: {FieldName: "name", ValueJSON: []byte("\"Line\\nbreak \\\"quoted\\\" \u2028 रवि\"")},
++		dateID: {FieldName: "date", ValueJSON: []byte(`{"day":5,"month":3,"year":1990}`)},
++	})
++	raw := []byte(`{"text":"` + nameToken + ` on ` + dateToken + `","whole":"` + dateToken + `"}`)
++	got, err := NewResolver(context.Background(), vault, "R1").JSON(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := `{"text":"Line\nbreak \"quoted\" \u2028 रवि on 05/03/1990","whole":{"day":5,"month":3,"year":1990}}`
++	if normalized(t, got) != normalized(t, []byte(want)) {
++		t.Errorf("got %s, want %s", got, want)
++	}
++	if !bytes.Contains(got, []byte(`"whole":{"day":5,"month":3,"year":1990}`)) {
++		t.Errorf("the whole token was not replaced by the value itself: %s", got)
++	}
++}
++
++func TestDigitsOfOtherScriptsAreRead(t *testing.T) {
++	for text, want := range map[string]int64{"१९९०": 1990, "০৫": 5, "\U0001D7D7": 9, "٣": 3} {
++		got, ok := number(text)
++		if !ok || got != want {
++			t.Errorf("number(%q) = %d, %v; want %d", text, got, ok, want)
++		}
++	}
++	for _, text := range []string{"²", "1.5", "", " ", "12a"} {
++		if _, ok := number(text); ok {
++			t.Errorf("number(%q) read a number", text)
++		}
++	}
++	if !strings.HasPrefix(normalizeDigits("२०२०\u200d"), "2020") {
++		t.Errorf("normalizeDigits did not write ASCII digits")
++	}
++}
+diff --git a/internal/pii/testdata/parity.json b/internal/pii/testdata/parity.json
+new file mode 100644
+index 0000000..3ad095a
+--- /dev/null
++++ b/internal/pii/testdata/parity.json
+@@ -0,0 +1,507 @@
++{
++ "about": "Made by packet-CRM's src/pii (ledger.detokenize, detokenize_text, display_text). Synthetic values only.",
++ "ref_id": "REF-PARITY-0001",
++ "rows": [
++  {
++   "token": "00000001-0000-4000-8000-000000000001",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "name",
++   "enc_value": "plain::\"Ravi Kumar\""
++  },
++  {
++   "token": "00000002-0000-4000-8000-000000000002",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "name",
++   "enc_value": "plain::\"रवि कुमार\""
++  },
++  {
++   "token": "00000003-0000-4000-8000-000000000003",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "mobile",
++   "enc_value": "plain::\"98765 43210\""
++  },
++  {
++   "token": "00000004-0000-4000-8000-000000000004",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":5,\"month\":3,\"pob\":{\"documentId\":\"DOC1\"},\"type\":\"VERIFIED\",\"year\":1990}"
++  },
++  {
++   "token": "00000005-0000-4000-8000-000000000005",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "date",
++   "enc_value": "plain::\"05/03/1990\""
++  },
++  {
++   "token": "00000006-0000-4000-8000-000000000006",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "gender",
++   "enc_value": "plain::{\"type\":2}"
++  },
++  {
++   "token": "00000007-0000-4000-8000-000000000007",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "gender",
++   "enc_value": "plain::\"FEMALE\""
++  },
++  {
++   "token": "00000008-0000-4000-8000-000000000008",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "address",
++   "enc_value": "plain::\"House 14, \\\"Lake View\\\" Road\""
++  },
++  {
++   "token": "00000009-0000-4000-8000-000000000009",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "address",
++   "enc_value": "plain::\"A & B <C>\""
++  },
++  {
++   "token": "0000000a-0000-4000-8000-00000000000a",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "address",
++   "enc_value": "plain::560001"
++  },
++  {
++   "token": "0000000b-0000-4000-8000-00000000000b",
++   "ref_id": "REF-PARITY-0001",
++   "field_name": "unknown",
++   "enc_value": "plain::\"XYZ-0001-Q\""
++  },
++  {
++   "token": "0000000c-0000-4000-8000-00000000000c",
++   "ref_id": "REF-PARITY-0002",
++   "field_name": "name",
++   "enc_value": "plain::\"Someone Else\""
++  }
++ ],
++ "casebook": "{\n  \"schema_version\": \"2.2\",\n  \"lane\": \"rejection\",\n  \"packet_metadata\": {\n    \"ref_id\": \"REF-PARITY-0001\",\n    \"sid\": \"S0000000000000001\",\n    \"count\": 3,\n    \"score\": 0.86,\n    \"flag\": true,\n    \"none\": null\n  },\n  \"resolution\": {\n    \"synthesis\": \"Request: [[pii:name:00000001-0000-4000-8000-000000000001]] asked to change the date of birth to [[pii:date:00000005-0000-4000-8000-000000000005]].\\nWhy rejected: the record says [[pii:gender:00000007-0000-4000-8000-000000000007]]; mobile [[pii:mobile:00000003-0000-4000-8000-000000000003]].\\nHow to fix: visit with proof. [[pii:name:00000002-0000-4000-8000-000000000002]] लिखा है।\",\n    \"request\": \"[[pii:name:00000001-0000-4000-8000-000000000001]] ([[pii:name:00000002-0000-4000-8000-000000000002]]) asked for an update.\",\n    \"why_rejected\": \"Address [[pii:address:00000008-0000-4000-8000-000000000008]] did not match [[pii:address:00000009-0000-4000-8000-000000000009]].\",\n    \"how_to_fix\": \"Unrecognised: [[pii:unknown:0000000b-0000-4000-8000-00000000000b]]. Another packet: [[pii:name:0000000c-0000-4000-8000-00000000000c]]. Gone: [[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]].\",\n    \"rejection_description\": \"Tool said: {\\\"name\\\": \\\"[[pii:name:00000001-0000-4000-8000-000000000001]]\\\", \\\"dob\\\": \\\"[[pii:date:00000004-0000-4000-8000-000000000004]]\\\", \\\"gender\\\": \\\"[[pii:gender:00000006-0000-4000-8000-000000000006]]\\\", \\\"pin\\\": \\\"[[pii:address:0000000a-0000-4000-8000-00000000000a]]\\\", \\\"note\\\": \\\"care of [[pii:name:00000001-0000-4000-8000-000000000001]]\\\"}\",\n    \"nested_json\": \"{\\\"name\\\": \\\"[[pii:name:00000001-0000-4000-8000-000000000001]]\\\", \\\"dob\\\": \\\"[[pii:date:00000004-0000-4000-8000-000000000004]]\\\", \\\"gender\\\": \\\"[[pii:gender:00000006-0000-4000-8000-000000000006]]\\\", \\\"pin\\\": \\\"[[pii:address:0000000a-0000-4000-8000-00000000000a]]\\\", \\\"note\\\": \\\"care of [[pii:name:00000001-0000-4000-8000-000000000001]]\\\"}\",\n    \"double_escaped\": \"\\\"{\\\\\\\"name\\\\\\\": \\\\\\\"[[pii:name:00000001-0000-4000-8000-000000000001]]\\\\\\\", \\\\\\\"dob\\\\\\\": \\\\\\\"[[pii:date:00000004-0000-4000-8000-000000000004]]\\\\\\\", \\\\\\\"gender\\\\\\\": \\\\\\\"[[pii:gender:00000006-0000-4000-8000-000000000006]]\\\\\\\", \\\\\\\"pin\\\\\\\": \\\\\\\"[[pii:address:0000000a-0000-4000-8000-00000000000a]]\\\\\\\", \\\\\\\"note\\\\\\\": \\\\\\\"care of [[pii:name:00000001-0000-4000-8000-000000000001]]\\\\\\\"}\\\"\",\n    \"whole_name\": \"[[pii:name:00000001-0000-4000-8000-000000000001]]\",\n    \"whole_dob\": \"[[pii:date:00000004-0000-4000-8000-000000000004]]\",\n    \"whole_gender\": \"[[pii:gender:00000006-0000-4000-8000-000000000006]]\",\n    \"whole_number\": \"[[pii:address:0000000a-0000-4000-8000-00000000000a]]\",\n    \"whole_missing\": \"[[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]]\",\n    \"whole_foreign\": \"[[pii:name:0000000c-0000-4000-8000-00000000000c]]\",\n    \"list\": [\n      \"[[pii:name:00000001-0000-4000-8000-000000000001]]\",\n      \"[[pii:date:00000004-0000-4000-8000-000000000004]]\",\n      \"x[[pii:name:00000001-0000-4000-8000-000000000001]]y\",\n      7,\n      null,\n      [\n        \"[[pii:gender:00000006-0000-4000-8000-000000000006]]\"\n      ]\n    ]\n  },\n  \"provenance\": {\n    \"tool_calls\": [\n      {\n        \"tool\": \"demo_get_uid_status\",\n        \"args\": {\n          \"uid\": \"[[pii:name:00000001-0000-4000-8000-000000000001]]\",\n          \"fields\": [\n            \"name\"\n          ]\n        }\n      }\n    ]\n  },\n  \"pii\": {\n    \"tokenized\": true,\n    \"token_format\": 1\n  }\n}",
++ "casebook_expected": {
++  "schema_version": "2.2",
++  "lane": "rejection",
++  "packet_metadata": {
++   "ref_id": "REF-PARITY-0001",
++   "sid": "S0000000000000001",
++   "count": 3,
++   "score": 0.86,
++   "flag": true,
++   "none": null
++  },
++  "resolution": {
++   "synthesis": "Request: Ravi Kumar asked to change the date of birth to 05/03/1990.\nWhy rejected: the record says FEMALE; mobile 98765 43210.\nHow to fix: visit with proof. रवि कुमार लिखा है।",
++   "request": "Ravi Kumar (रवि कुमार) asked for an update.",
++   "why_rejected": "Address House 14, \"Lake View\" Road did not match A & B <C>.",
++   "how_to_fix": "Unrecognised: XYZ-0001-Q. Another packet: [[pii:name:0000000c-0000-4000-8000-00000000000c]]. Gone: [[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]].",
++   "rejection_description": "Tool said: {\"name\": \"Ravi Kumar\", \"dob\": {\"day\":5,\"month\":3,\"pob\":{\"documentId\":\"DOC1\"},\"type\":\"VERIFIED\",\"year\":1990}, \"gender\": {\"type\":2}, \"pin\": 560001, \"note\": \"care of Ravi Kumar\"}",
++   "nested_json": "{\"name\": \"Ravi Kumar\", \"dob\": {\"day\":5,\"month\":3,\"pob\":{\"documentId\":\"DOC1\"},\"type\":\"VERIFIED\",\"year\":1990}, \"gender\": {\"type\":2}, \"pin\": 560001, \"note\": \"care of Ravi Kumar\"}",
++   "double_escaped": "\"{\\\"name\\\": \\\"Ravi Kumar\\\", \\\"dob\\\": \\\"05/03/1990\\\", \\\"gender\\\": \\\"female\\\", \\\"pin\\\": \\\"560001\\\", \\\"note\\\": \\\"care of Ravi Kumar\\\"}\"",
++   "whole_name": "Ravi Kumar",
++   "whole_dob": {
++    "day": 5,
++    "month": 3,
++    "pob": {
++     "documentId": "DOC1"
++    },
++    "type": "VERIFIED",
++    "year": 1990
++   },
++   "whole_gender": {
++    "type": 2
++   },
++   "whole_number": 560001,
++   "whole_missing": "[[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]]",
++   "whole_foreign": "[[pii:name:0000000c-0000-4000-8000-00000000000c]]",
++   "list": [
++    "Ravi Kumar",
++    {
++     "day": 5,
++     "month": 3,
++     "pob": {
++      "documentId": "DOC1"
++     },
++     "type": "VERIFIED",
++     "year": 1990
++    },
++    "xRavi Kumary",
++    7,
++    null,
++    [
++     {
++      "type": 2
++     }
++    ]
++   ]
++  },
++  "provenance": {
++   "tool_calls": [
++    {
++     "tool": "demo_get_uid_status",
++     "args": {
++      "uid": "Ravi Kumar",
++      "fields": [
++       "name"
++      ]
++     }
++    }
++   ]
++  },
++  "pii": {
++   "tokenized": true,
++   "token_format": 1
++  }
++ },
++ "texts": [
++  {
++   "input": "[[pii:name:00000001-0000-4000-8000-000000000001]]",
++   "expected": "Ravi Kumar"
++  },
++  {
++   "input": "\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"",
++   "expected": "\"Ravi Kumar\""
++  },
++  {
++   "input": "x\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"",
++   "expected": "x\"Ravi Kumar\""
++  },
++  {
++   "input": "\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"y",
++   "expected": "\"Ravi Kumar\"y"
++  },
++  {
++   "input": "\\\"[[pii:name:00000001-0000-4000-8000-000000000001]]\\\"",
++   "expected": "\\\"Ravi Kumar\\\""
++  },
++  {
++   "input": "\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"\"[[pii:date:00000004-0000-4000-8000-000000000004]]\"",
++   "expected": "\"Ravi Kumar\"{\"day\":5,\"month\":3,\"pob\":{\"documentId\":\"DOC1\"},\"type\":\"VERIFIED\",\"year\":1990}"
++  },
++  {
++   "input": "\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"[[pii:date:00000004-0000-4000-8000-000000000004]]\"",
++   "expected": "\"Ravi Kumar\"{\"day\":5,\"month\":3,\"pob\":{\"documentId\":\"DOC1\"},\"type\":\"VERIFIED\",\"year\":1990}"
++  },
++  {
++   "input": "\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"[[pii:name:00000001-0000-4000-8000-000000000001]]\"",
++   "expected": "\"Ravi Kumar\"\"Ravi Kumar\""
++  },
++  {
++   "input": "[[pii:name:00000001-0000-4000-8000-000000000001]][[pii:name:00000001-0000-4000-8000-000000000001]]",
++   "expected": "Ravi KumarRavi Kumar"
++  },
++  {
++   "input": "\"[[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]]\" and [[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]]",
++   "expected": "\"[[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]]\" and [[pii:name:ffffffff-ffff-4fff-bfff-ffffffffffff]]"
++  },
++  {
++   "input": "\"[[pii:date:00000004-0000-4000-8000-000000000004]]\" vs [[pii:date:00000004-0000-4000-8000-000000000004]]",
++   "expected": "{\"day\":5,\"month\":3,\"pob\":{\"documentId\":\"DOC1\"},\"type\":\"VERIFIED\",\"year\":1990} vs 05/03/1990"
++  },
++  {
++   "input": "{\"a\": \"[[pii:gender:00000006-0000-4000-8000-000000000006]]\", \"b\": [[[pii:address:0000000a-0000-4000-8000-00000000000a]], \"[[pii:address:0000000a-0000-4000-8000-00000000000a]]\"]}",
++   "expected": "{\"a\": {\"type\":2}, \"b\": [560001, 560001]}"
++  },
++  {
++   "input": "नाम \"[[pii:name:00000002-0000-4000-8000-000000000002]]\" है, [[pii:name:00000002-0000-4000-8000-000000000002]]।",
++   "expected": "नाम \"रवि कुमार\" है, रवि कुमार।"
++  },
++  {
++   "input": "no tokens here",
++   "expected": "no tokens here"
++  },
++  {
++   "input": "[[pii:name:not-a-uuid]] stays",
++   "expected": "[[pii:name:not-a-uuid]] stays"
++  }
++ ],
++ "display": [
++  {
++   "field_name": "name",
++   "enc_value": "plain::\"Ravi Kumar\"",
++   "expected": "Ravi Kumar"
++  },
++  {
++   "field_name": "name",
++   "enc_value": "plain::12345",
++   "expected": "12345"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":5,\"month\":3,\"type\":\"VERIFIED\",\"year\":1990}",
++   "expected": "05/03/1990"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"dob_day\":\"07\",\"dob_month\":\"11\",\"dob_type\":\"D\",\"dob_year\":\"1987\"}",
++   "expected": "07/11/1987"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":null,\"month\":null,\"year\":1985}",
++   "expected": "1985"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":null,\"dob_day\":9,\"month\":4,\"year\":2000}",
++   "expected": "04/2000"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":1,\"month\":2,\"pob\":{\"documentId\":\"DOC1\"},\"year\":2001}",
++   "expected": "01/02/2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"dod\":\"2020-01-02 00:00:00\",\"reason\":\"x\"}",
++   "expected": "02/01/2020"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"17 November 1987\"}",
++   "expected": "17/11/1987"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"value\":\"Nov 17, 1987\"}",
++   "expected": "17/11/1987"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"dod\":\"2016-13-45\"}",
++   "expected": "2016"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"2001-01-01\",\"dod\":\"2016-13-45\"}",
++   "expected": "2016"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::1990",
++   "expected": "1990"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::99999",
++   "expected": "99999"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::1990.5",
++   "expected": "1990.5"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"a\":1,\"b\":\"x\"}",
++   "expected": "{\"a\":1,\"b\":\"x\"}"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::[1,2]",
++   "expected": "[1,2]"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::true",
++   "expected": "true"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::null",
++   "expected": "null"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"dod\":\"२०२०-०१-०२\"}",
++   "expected": "02/01/2020"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":\"०५\",\"month\":\"०३\",\"year\":\"१९९०\"}",
++   "expected": "05/03/1990"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":123456789012345678901234567890,\"month\":3}",
++   "expected": "03"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":-5,\"month\":3,\"year\":2000}",
++   "expected": "03/2000"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":true,\"month\":4,\"year\":2000}",
++   "expected": "04/2000"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":5.0,\"month\":4,\"year\":2000}",
++   "expected": "04/2000"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"day\":\"x\",\"month\":\"y\"}",
++   "expected": "{\"day\":\"x\",\"month\":\"y\"}"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"Sept 5 2001\"}",
++   "expected": "05/09/2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"5th of March, 1999\"}",
++   "expected": "05/03/1999"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"March 1999\"}",
++   "expected": "03/1999"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"5 March\"}",
++   "expected": "05/03"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"March 5th\"}",
++   "expected": "05/03"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"Smarch 5 2001\"}",
++   "expected": "{\"date\":\"Smarch 5 2001\"}"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"1987.11.17\"}",
++   "expected": "17/11/1987"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"17111987\"}",
++   "expected": "17/11/1987"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"11-1987\"}",
++   "expected": "11/1987"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"17.11\"}",
++   "expected": "17/11"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\" 2020-01-02T10:00:00Z \"}",
++   "expected": "02/01/2020"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"2020-01-02‍\"}",
++   "expected": "02/01/2020"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"Jan.  5, 2001\"}",
++   "expected": "05/01/2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"ſeptember 5, 2001\"}",
++   "expected": "05/09/2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"5 auguſt 2001\"}",
++   "expected": "05/08/2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"13/13/1700\"}",
++   "expected": "13"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"5 of\"}",
++   "expected": "{\"date\":\"5 of\"}"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"\\u001c2001\\u001f\"}",
++   "expected": "2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::{\"date\":\"5 March 2001\"}",
++   "expected": "05/03/2001"
++  },
++  {
++   "field_name": "date",
++   "enc_value": "plain::\"2020-01-02\"",
++   "expected": "2020-01-02"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::{\"type\":1}",
++   "expected": "male"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::{\"type\":\"2\"}",
++   "expected": "female"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::3",
++   "expected": "transgender"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::{\"type\":\"FEMALE\"}",
++   "expected": "female"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::{\"type\":\" male \"}",
++   "expected": "male"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::{\"type\":9}",
++   "expected": "{\"type\":9}"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::{\"kind\":1}",
++   "expected": "{\"kind\":1}"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::\"MALE\"",
++   "expected": "MALE"
++  },
++  {
++   "field_name": "gender",
++   "enc_value": "plain::true",
++   "expected": "true"
++  },
++  {
++   "field_name": "address",
++   "enc_value": "plain::{\"line1\":\"x\",\"pin\":560001}",
++   "expected": "{\"line1\":\"x\",\"pin\":560001}"
++  },
++  {
++   "field_name": "address",
++   "enc_value": "plain::3.25",
++   "expected": "3.25"
++  },
++  {
++   "field_name": "unknown",
++   "enc_value": "plain::null",
++   "expected": "null"
++  }
++ ]
++}
+diff --git a/internal/repository/pii_vault_client.go b/internal/repository/pii_vault_client.go
+new file mode 100644
+index 0000000..6193c99
+--- /dev/null
++++ b/internal/repository/pii_vault_client.go
+@@ -0,0 +1,216 @@
++package repository
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"strings"
++	"time"
++
++	"samadhaan/internal/config"
++	"samadhaan/internal/domain"
++	"samadhaan/internal/metrics"
++	"samadhaan/internal/pii"
++)
++
++// The vault API this client speaks, under samadhaan-db-mcp's base URL.
++const (
++	vaultAPIPath    = "/vault/v1"
++	vaultAPIVersion = 1
++	// The most a read's answer may be: 10,000 rows (the vault's own limit) of
++	// values of at most 4,000 characters, with room to spare.
++	vaultMaxAnswerBytes = 64 << 20
++)
++
++// A token's UUID: version 4, lower case.
++var vaultToken = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
++
++// An error code the vault answers with, safe to repeat.
++var vaultErrorCode = regexp.MustCompile(`^[a-z_]{1,40}$`)
++
++// PIIVaultClient reads the PII vault through samadhaan-db-mcp's vault API
++// (its VAULT_API_PLAN.md and docs/vault_api.openapi.yaml), which alone holds
++// the vault table, the keys and the HSM. Samadhaan only reads: its token has
++// read access in the vault's callers file, and it has no grant on the table.
++//
++// Plain JSON over HTTP, never through a proxy: the values cross the pod
++// network only between the vault and its callers, which its NetworkPolicy
++// admits. A failure -- no answer, a 5xx, a refused token (401) or access
++// (403), or an answer the API does not allow -- is domain.ErrPIIVaultUnavailable,
++// so a tokenized casebook is answered 503, never served with values guessed at.
++type PIIVaultClient struct {
++	base   string
++	token  string
++	client *http.Client
++}
++
++// NewPIIVaultClient returns nil when piiVaultConfig is not set, which serves
++// tokenized casebooks with their tokens. It does not connect: see Check.
++func NewPIIVaultClient(cfg config.PIIVaultConfig) (*PIIVaultClient, error) {
++	if !cfg.Configured() {
++		return nil, nil
++	}
++	parsed, err := url.Parse(cfg.URL)
++	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
++		return nil, fmt.Errorf("piiVaultConfig.url is not an http or https URL")
++	}
++	transport := http.DefaultTransport.(*http.Transport).Clone()
++	// Never a proxy, whatever HTTP_PROXY says: a proxy would see the values.
++	transport.Proxy = nil
++	return &PIIVaultClient{
++		base:  strings.TrimRight(cfg.URL, "/") + vaultAPIPath,
++		token: cfg.Token,
++		client: &http.Client{
++			Timeout:   cfg.Timeout(),
++			Transport: transport,
++			// The vault answers; it never redirects. A redirect would carry the
++			// token elsewhere.
++			CheckRedirect: func(*http.Request, []*http.Request) error {
++				return http.ErrUseLastResponse
++			},
++		},
++	}, nil
++}
++
++func (c *PIIVaultClient) Close() error {
++	if c == nil {
++		return nil
++	}
++	c.client.CloseIdleConnections()
++	return nil
++}
++
++// Check calls the vault's status, which shows the URL and the token work and
++// says whether the vault is ready.
++func (c *PIIVaultClient) Check(ctx context.Context) error {
++	var status struct {
++		API    int    `json:"api"`
++		Caller string `json:"caller"`
++		Access string `json:"access"`
++		Ready  *bool  `json:"ready"`
++	}
++	if err := c.call(ctx, http.MethodGet, "status", nil, &status); err != nil {
++		return err
++	}
++	if status.API != vaultAPIVersion || status.Ready == nil {
++		return fmt.Errorf("the pii vault's status is not version %d of its API", vaultAPIVersion)
++	}
++	if !*status.Ready {
++		return fmt.Errorf("the pii vault answers as %s (%s access), but is not ready yet",
++			status.Caller, status.Access)
++	}
++	return nil
++}
++
++// Rows returns every row of the packet refID, by token: posts {"ref_id"} to
++// the vault's read. A packet with no rows returns an empty map.
++func (c *PIIVaultClient) Rows(ctx context.Context, refID string) (map[string]pii.Row, error) {
++	start := time.Now()
++	found, err := c.rows(ctx, refID)
++	metrics.ObserveDependency(metrics.VaultAPI, "read_pii_rows", start, err)
++	if err != nil {
++		return nil, fmt.Errorf("%w: %w", domain.ErrPIIVaultUnavailable, err)
++	}
++	return found, nil
++}
++
++func (c *PIIVaultClient) rows(ctx context.Context, refID string) (map[string]pii.Row, error) {
++	var answer struct {
++		Rows []struct {
++			Token     string  `json:"token"`
++			RefID     string  `json:"ref_id"`
++			FieldName string  `json:"field_name"`
++			ValueJSON *string `json:"value_json"`
++			Error     *string `json:"error"`
++		} `json:"rows"`
++	}
++	if err := c.call(ctx, http.MethodPost, "read", map[string]string{"ref_id": refID}, &answer); err != nil {
++		return nil, err
++	}
++	if answer.Rows == nil {
++		return nil, errors.New("the pii vault's read answer has no rows")
++	}
++	found := make(map[string]pii.Row, len(answer.Rows))
++	for _, row := range answer.Rows {
++		if !vaultToken.MatchString(row.Token) || row.FieldName == "" {
++			return nil, errors.New("the pii vault answered a row without its token or field_name")
++		}
++		if row.RefID != refID {
++			// Asked by refid, the vault answers no other packet's row.
++			continue
++		}
++		switch {
++		case row.Error != nil:
++			problem := "an error"
++			if vaultErrorCode.MatchString(*row.Error) {
++				problem = *row.Error
++			}
++			found[row.Token] = pii.Row{FieldName: row.FieldName, Problem: problem}
++		case row.ValueJSON != nil:
++			found[row.Token] = pii.Row{FieldName: row.FieldName, ValueJSON: []byte(*row.ValueJSON)}
++		default:
++			return nil, fmt.Errorf("the pii vault answered row %s with neither a value nor an error", row.Token)
++		}
++	}
++	return found, nil
++}
++
++// call sends one request and decodes a 200 answer into out. Any other answer
++// is an error naming its status and the vault's error code, never its detail.
++func (c *PIIVaultClient) call(ctx context.Context, method, route string, body any, out any) error {
++	var reader io.Reader
++	if body != nil {
++		encoded, err := json.Marshal(body)
++		if err != nil {
++			return fmt.Errorf("encode the pii vault request: %w", err)
++		}
++		reader = bytes.NewReader(encoded)
++	}
++	request, err := http.NewRequestWithContext(ctx, method, c.base+"/"+route, reader)
++	if err != nil {
++		return fmt.Errorf("build the pii vault request: %w", err)
++	}
++	request.Header.Set("Authorization", "Bearer "+c.token)
++	request.Header.Set("Accept", "application/json")
++	if body != nil {
++		request.Header.Set("Content-Type", "application/json")
++	}
++	response, err := c.client.Do(request)
++	if err != nil {
++		var urlErr *url.Error
++		if errors.As(err, &urlErr) {
++			// Not the URL itself: it carries nothing secret, but say only how
++			// the call failed.
++			err = urlErr.Err
++		}
++		return fmt.Errorf("call the pii vault's %s: %v", route, err)
++	}
++	defer response.Body.Close()
++	payload, err := io.ReadAll(io.LimitReader(response.Body, vaultMaxAnswerBytes+1))
++	if err != nil {
++		return fmt.Errorf("read the pii vault's %s answer: %v", route, err)
++	}
++	if len(payload) > vaultMaxAnswerBytes {
++		return fmt.Errorf("the pii vault's %s answer is over %d bytes", route, vaultMaxAnswerBytes)
++	}
++	if response.StatusCode != http.StatusOK {
++		var failure struct {
++			Error string `json:"error"`
++		}
++		code := "no error code"
++		if json.Unmarshal(payload, &failure) == nil && vaultErrorCode.MatchString(failure.Error) {
++			code = failure.Error
++		}
++		return fmt.Errorf("the pii vault answered %s with %d (%s)", route, response.StatusCode, code)
++	}
++	if err := json.Unmarshal(payload, out); err != nil {
++		return fmt.Errorf("the pii vault's %s answer is not what its API sends", route)
++	}
++	return nil
++}
+diff --git a/internal/repository/pii_vault_client_test.go b/internal/repository/pii_vault_client_test.go
+new file mode 100644
+index 0000000..ae888e5
+--- /dev/null
++++ b/internal/repository/pii_vault_client_test.go
+@@ -0,0 +1,321 @@
++package repository
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++
++	"samadhaan/internal/config"
++	"samadhaan/internal/domain"
++	"samadhaan/internal/pii"
++)
++
++// tests/contract/vault_api.json is a copy of samadhaan-db-mcp's contract file:
++// every request of the vault API and the answer the service gave it, recorded
++// against the service itself. A change to the API changes all the copies
++// together. These tests serve its answers from an httptest server and hold the
++// client to them.
++type vaultExchange struct {
++	Name     string            `json:"name"`
++	Caller   *string           `json:"caller"`
++	Method   string            `json:"method"`
++	Path     string            `json:"path"`
++	Body     json.RawMessage   `json:"body"`
++	Status   int               `json:"status"`
++	Headers  map[string]string `json:"headers"`
++	Response json.RawMessage   `json:"response"`
++}
++
++type vaultContract struct {
++	Exchanges []vaultExchange `json:"exchanges"`
++}
++
++const vaultTestToken = "a-test-token-of-samadhaan-read-only-0123456789"
++
++// The contract's packets and tokens.
++const (
++	contractRef   = "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++	contractName  = "00000001-0000-4000-8000-000000000001"
++	contractDOB   = "00000002-0000-4000-8000-000000000002"
++	contractThird = "00000003-0000-4000-8000-000000000003"
++)
++
++func contractExchange(t *testing.T, name string) vaultExchange {
++	t.Helper()
++	body, err := os.ReadFile(filepath.Join("..", "..", "tests", "contract", "vault_api.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var contract vaultContract
++	if err := json.Unmarshal(body, &contract); err != nil {
++		t.Fatal(err)
++	}
++	for _, exchange := range contract.Exchanges {
++		if exchange.Name == name {
++			return exchange
++		}
++	}
++	t.Fatalf("the contract has no exchange %q", name)
++	return vaultExchange{}
++}
++
++// serveExchange answers every request with the exchange's recorded answer,
++// once it has checked the request is the exchange's: its method, its path,
++// its body, and the client's bearer token.
++func serveExchange(t *testing.T, exchange vaultExchange) *httptest.Server {
++	t.Helper()
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != exchange.Method || r.URL.Path != exchange.Path {
++			t.Errorf("%s %s, want %s %s", r.Method, r.URL.Path, exchange.Method, exchange.Path)
++		}
++		if got := r.Header.Get("Authorization"); got != "Bearer "+vaultTestToken {
++			t.Errorf("Authorization %q", got)
++		}
++		if len(exchange.Body) > 0 {
++			sent, _ := io.ReadAll(r.Body)
++			var got, want any
++			if json.Unmarshal(sent, &got) != nil || json.Unmarshal(exchange.Body, &want) != nil ||
++				!reflect.DeepEqual(got, want) {
++				t.Errorf("body %s, want %s", sent, exchange.Body)
++			}
++		}
++		for name, value := range exchange.Headers {
++			w.Header().Set(name, value)
++		}
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(exchange.Status)
++		_, _ = w.Write(exchange.Response)
++	}))
++	t.Cleanup(server.Close)
++	return server
++}
++
++func vaultClient(t *testing.T, base string) *PIIVaultClient {
++	t.Helper()
++	client, err := NewPIIVaultClient(config.PIIVaultConfig{URL: base, Token: vaultTestToken, TimeoutSeconds: 5})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = client.Close() })
++	return client
++}
++
++func TestTheVaultIsOptional(t *testing.T) {
++	client, err := NewPIIVaultClient(config.PIIVaultConfig{})
++	if client != nil || err != nil {
++		t.Errorf("no url: got %v, %v", client, err)
++	}
++}
++
++func TestRowsReadsEveryRowOfThePacketAsStored(t *testing.T) {
++	exchange := contractExchange(t, "read a packet by refId, oldest row first")
++	client := vaultClient(t, serveExchange(t, exchange).URL)
++
++	rows, err := client.Rows(context.Background(), contractRef)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var recorded struct {
++		Rows []struct {
++			Token     string `json:"token"`
++			FieldName string `json:"field_name"`
++			ValueJSON string `json:"value_json"`
++		} `json:"rows"`
++	}
++	if err := json.Unmarshal(exchange.Response, &recorded); err != nil {
++		t.Fatal(err)
++	}
++	if len(rows) != len(recorded.Rows) || len(rows) == 0 {
++		t.Fatalf("%d rows, want %d", len(rows), len(recorded.Rows))
++	}
++	for _, want := range recorded.Rows {
++		got := rows[want.Token]
++		if got.FieldName != want.FieldName || string(got.ValueJSON) != want.ValueJSON || got.Problem != "" {
++			t.Errorf("row %s read as %+v, want %s %s", want.Token, got, want.FieldName, want.ValueJSON)
++		}
++	}
++	if string(rows[contractName].ValueJSON) != `"रमेश कुमार"` {
++		t.Errorf("the Hindi name reads %s", rows[contractName].ValueJSON)
++	}
++}
++
++func TestTheResolverPutsTheContractsValuesBack(t *testing.T) {
++	client := vaultClient(t, serveExchange(t, contractExchange(t, "read a packet by refId, oldest row first")).URL)
++	resolver := pii.NewResolver(context.Background(), client, contractRef)
++
++	got, err := resolver.JSON([]byte(`{"name":"[[pii:name:` + contractName + `]]","dob":"[[pii:date:` +
++		contractDOB + `]]","note":"called [[pii:name:` + contractName + `]]"}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := `{"name":"रमेश कुमार","dob":{"dob_day":17,"dob_month":11,"dob_type":"VERIFIED","dob_year":1987},` +
++		`"note":"called रमेश कुमार"}`
++	if string(got) != want {
++		t.Errorf("got %s\nwant %s", got, want)
++	}
++	if resolver.ResolvedCount() != 2 {
++		t.Errorf("resolved %d", resolver.ResolvedCount())
++	}
++}
++
++func TestARowTheVaultCannotReadIsLeftAsItIs(t *testing.T) {
++	client := vaultClient(t, serveExchange(t, contractExchange(t, "read a packet with a row that cannot be read")).URL)
++
++	rows, err := client.Rows(context.Background(), contractRef)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if third := rows[contractThird]; third.Problem != "unreadable" || third.ValueJSON != nil {
++		t.Errorf("the unreadable row reads as %+v", third)
++	}
++	resolver := pii.NewResolver(context.Background(), client, contractRef)
++	token := "[[pii:mobile:" + contractThird + "]]"
++	text, err := resolver.Text("mobile " + token)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if text != "mobile "+token {
++		t.Errorf("got %q", text)
++	}
++	if left := resolver.Left(); len(left) != 1 || left[0] != contractThird+" unreadable (the vault answered unreadable)" {
++		t.Errorf("left %q", left)
++	}
++}
++
++func TestAPacketWithNoRowsIsAnEmptyMap(t *testing.T) {
++	client := vaultClient(t, serveExchange(t, contractExchange(t, "read a packet with no rows")).URL)
++	rows, err := client.Rows(context.Background(), "no-rows-packet")
++	if err != nil || len(rows) != 0 {
++		t.Errorf("got %v, %v", rows, err)
++	}
++}
++
++func TestAVaultThatCannotAnswerIsUnavailable(t *testing.T) {
++	for _, name := range []string{
++		"read while the vault database is down",
++		"read while the vault database's breaker is open",
++		"read past the deadline: the statement finishes on its own",
++		"read while the vault is not ready",
++		"read without a token",
++		"read with a token that is no vault caller's",
++		"read a packet with more rows than max_rows",
++	} {
++		t.Run(name, func(t *testing.T) {
++			exchange := contractExchange(t, name)
++			exchange.Body = nil // asked about another packet; the answer is what counts
++			client := vaultClient(t, serveExchange(t, exchange).URL)
++			_, err := client.Rows(context.Background(), contractRef)
++			if !errors.Is(err, domain.ErrPIIVaultUnavailable) {
++				t.Fatalf("got %v, want ErrPIIVaultUnavailable", err)
++			}
++			var recorded struct {
++				Error string `json:"error"`
++			}
++			_ = json.Unmarshal(exchange.Response, &recorded)
++			if !strings.Contains(err.Error(), recorded.Error) {
++				t.Errorf("%v does not name the vault's error %q", err, recorded.Error)
++			}
++		})
++	}
++}
++
++func TestAVaultThatDoesNotAnswerIsUnavailable(t *testing.T) {
++	server := httptest.NewServer(http.NotFoundHandler())
++	base := server.URL
++	server.Close()
++	_, err := vaultClient(t, base).Rows(context.Background(), contractRef)
++	if !errors.Is(err, domain.ErrPIIVaultUnavailable) {
++		t.Fatalf("got %v", err)
++	}
++}
++
++func TestAnAnswerTheAPIDoesNotSendIsUnavailable(t *testing.T) {
++	for _, body := range []string{`{"something": "else"}`, `not json`,
++		`{"rows": [{"token": "not-a-uuid", "field_name": "name", "ref_id": "` + contractRef + `", "value_json": "1"}]}`,
++		`{"rows": [{"token": "` + contractName + `", "field_name": "name", "ref_id": "` + contractRef + `"}]}`} {
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++			_, _ = w.Write([]byte(body))
++		}))
++		_, err := vaultClient(t, server.URL).Rows(context.Background(), contractRef)
++		server.Close()
++		if !errors.Is(err, domain.ErrPIIVaultUnavailable) {
++			t.Errorf("%s: got %v", body, err)
++		}
++	}
++}
++
++func TestCheckReadsTheStatus(t *testing.T) {
++	ready := vaultClient(t, serveExchange(t, contractExchange(t, "status, by a read caller")).URL)
++	if err := ready.Check(context.Background()); err != nil {
++		t.Errorf("a ready vault: %v", err)
++	}
++	notReady := vaultClient(t, serveExchange(t, contractExchange(t, "status while the vault is not ready")).URL)
++	if err := notReady.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "not ready") {
++		t.Errorf("a vault not ready: %v", err)
++	}
++	refused := contractExchange(t, "read without a token")
++	refused.Method, refused.Path, refused.Body = http.MethodGet, "/vault/v1/status", nil
++	if err := vaultClient(t, serveExchange(t, refused).URL).Check(context.Background()); err == nil ||
++		!strings.Contains(err.Error(), "401") {
++		t.Errorf("a refused token: %v", err)
++	}
++}
++
++func TestTheClientNeverUsesAProxyNorFollowsARedirect(t *testing.T) {
++	client := vaultClient(t, "http://samadhaan-db-mcp:8080")
++	if client.client.Transport.(*http.Transport).Proxy != nil {
++		t.Error("the client would use HTTP_PROXY")
++	}
++	if client.base != "http://samadhaan-db-mcp:8080/vault/v1" {
++		t.Errorf("base %q", client.base)
++	}
++
++	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++		t.Error("the redirect was followed, with the token")
++	}))
++	defer elsewhere.Close()
++	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
++	}))
++	defer redirecting.Close()
++	_, err := vaultClient(t, redirecting.URL).Rows(context.Background(), contractRef)
++	if !errors.Is(err, domain.ErrPIIVaultUnavailable) || !strings.Contains(err.Error(), "307") {
++		t.Errorf("got %v", err)
++	}
++}
++
++func TestAnErrorNeverRepeatsTheAnswersDetail(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusInternalServerError)
++		_, _ = w.Write([]byte(`{"error": "failed", "detail": "something about Ravi Kumar"}`))
++	}))
++	defer server.Close()
++	_, err := vaultClient(t, server.URL).Rows(context.Background(), contractRef)
++	if err == nil || strings.Contains(err.Error(), "Ravi") || !strings.Contains(err.Error(), "500 (failed)") {
++		t.Errorf("got %v", err)
++	}
++}
++
++func TestATimeoutIsUnavailable(t *testing.T) {
++	release := make(chan struct{})
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		<-release
++	}))
++	defer server.Close()
++	defer close(release)
++	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancel()
++	_, err := vaultClient(t, server.URL).Rows(ctx, contractRef)
++	if !errors.Is(err, domain.ErrPIIVaultUnavailable) {
++		t.Fatalf("got %v", err)
++	}
++}
+diff --git a/tests/contract/vault_api.json b/tests/contract/vault_api.json
+new file mode 100644
+index 0000000..d55cbe0
+--- /dev/null
++++ b/tests/contract/vault_api.json
+@@ -0,0 +1,1090 @@
++{
++  "description": "The PII vault API, version 1: every route's requests, responses and errors, in the order they were sent to samadhaan-db-mcp, with a fixed sequence of tokens. Recorded by `python -m samadhaan_db_mcp vault-contract <file>`; replayed by its tests/test_vault_contract.py, and by the callers' tests against their copies. \"<any>\" matches any value. See samadhaan-db-mcp's vault/contract.py for the form.",
++  "api": 1,
++  "base_path": "/vault/v1",
++  "replay": {
++    "encryption": "off",
++    "callers": {
++      "packet_crm": "read-write",
++      "samadhaan_api": "read"
++    },
++    "limits": {
++      "max_body_bytes": 16384,
++      "max_items": 5,
++      "max_tokens": 4,
++      "max_rows": 5
++    },
++    "tokens": [
++      "00000001-0000-4000-8000-000000000001",
++      "00000002-0000-4000-8000-000000000002",
++      "00000003-0000-4000-8000-000000000003",
++      "00000004-0000-4000-8000-000000000004",
++      "00000005-0000-4000-8000-000000000005",
++      "00000006-0000-4000-8000-000000000006",
++      "00000007-0000-4000-8000-000000000007",
++      "00000008-0000-4000-8000-000000000008",
++      "00000009-0000-4000-8000-000000000009",
++      "0000000a-0000-4000-8000-00000000000a",
++      "0000000b-0000-4000-8000-00000000000b",
++      "0000000c-0000-4000-8000-00000000000c"
++    ]
++  },
++  "exchanges": [
++    {
++      "name": "status, by a read-write caller",
++      "caller": "packet_crm",
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "packet_crm",
++        "access": "read-write",
++        "ready": true,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    },
++    {
++      "name": "status, by a read caller",
++      "caller": "samadhaan_api",
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "samadhaan_api",
++        "access": "read",
++        "ready": true,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    },
++    {
++      "name": "store three new values",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "रमेश कुमार",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local"
++          },
++          {
++            "value": {
++              "dob_day": 17,
++              "dob_month": 11,
++              "dob_year": 1987,
++              "dob_type": "VERIFIED"
++            },
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob"
++          },
++          {
++            "value": "9876543210",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "new": true
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "new": true
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "store a value the packet has, with other labels, and a new one",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "रमेश कुमार",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "new": false
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "store an item twice in one request, for a packet without a SID",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
++        "sid": null,
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "demo_get_name_history:names"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000005-0000-4000-8000-000000000005",
++            "field_name": "name",
++            "tool_field_name": "demo_get_name_history:names",
++            "new": true
++          },
++          {
++            "token": "00000005-0000-4000-8000-000000000005",
++            "field_name": "name",
++            "tool_field_name": "demo_get_name_history:names",
++            "new": false
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet by refId, oldest row first",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "value_json": "\"9876543210\""
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "value_json": "\"Asha Devi\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "read tokens of a packet: another packet's and one with no row are left out",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "tokens": [
++          "00000002-0000-4000-8000-000000000002",
++          "00000005-0000-4000-8000-000000000005",
++          "00000063-0000-4000-8000-000000000063"
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet by SID",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "sid": "S000111222333420260101101010"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "value_json": "\"9876543210\""
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "value_json": "\"Asha Devi\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet with no rows",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "no-rows-packet"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": []
++      }
++    },
++    {
++      "name": "exists: the tokens that are a row of any packet, in the order asked",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/exists",
++      "body": {
++        "tokens": [
++          "00000005-0000-4000-8000-000000000005",
++          "00000063-0000-4000-8000-000000000063",
++          "00000001-0000-4000-8000-000000000001"
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "existing": [
++          "00000005-0000-4000-8000-000000000005",
++          "00000001-0000-4000-8000-000000000001"
++        ]
++      }
++    },
++    {
++      "name": "read a packet with a row that cannot be read",
++      "caller": "samadhaan_api",
++      "setup": {
++        "unreadable": "00000003-0000-4000-8000-000000000003"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "error": "unreadable"
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "value_json": "\"Asha Devi\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "store, by a read caller",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 403,
++      "headers": {},
++      "response": {
++        "error": "forbidden",
++        "detail": "This caller's vault access is read; store needs read-write."
++      }
++    },
++    {
++      "name": "read without a token",
++      "caller": null,
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 401,
++      "headers": {
++        "www-authenticate": "Bearer realm=\"samadhaan-db-mcp\""
++      },
++      "response": {
++        "error": "unauthorized",
++        "detail": "Send Authorization: Bearer <your service's token>."
++      }
++    },
++    {
++      "name": "read with a token that is no vault caller's",
++      "caller": "unknown",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 401,
++      "headers": {
++        "www-authenticate": "Bearer realm=\"samadhaan-db-mcp\""
++      },
++      "response": {
++        "error": "unauthorized",
++        "detail": "Send Authorization: Bearer <your service's token>."
++      }
++    },
++    {
++      "name": "store refused items: nothing is stored",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "Name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": ""
++          },
++          {
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 422,
++      "headers": {},
++      "response": {
++        "error": "invalid_item",
++        "detail": "4 of 5 item(s) refused, so nothing was stored",
++        "items": [
++          {
++            "index": 1,
++            "reason": "field_name"
++          },
++          {
++            "index": 2,
++            "reason": "tool_field_name"
++          },
++          {
++            "index": 3,
++            "reason": "value"
++          },
++          {
++            "index": 4,
++            "reason": "too_long"
++          }
++        ]
++      }
++    },
++    {
++      "name": "read the packet whose items were refused",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "contract-packet-c"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": []
++      }
++    },
++    {
++      "name": "store more items than max_items",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "value 0",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 1",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 2",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 3",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 4",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 5",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 413,
++      "headers": {},
++      "response": {
++        "error": "too_large",
++        "detail": "more than 5 items (VAULT_MAX_ITEMS)"
++      }
++    },
++    {
++      "name": "exists, with more tokens than max_tokens",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/exists",
++      "body": {
++        "tokens": [
++          "00000001-0000-4000-8000-000000000001",
++          "00000002-0000-4000-8000-000000000002",
++          "00000003-0000-4000-8000-000000000003",
++          "00000004-0000-4000-8000-000000000004",
++          "00000005-0000-4000-8000-000000000005"
++        ]
++      },
++      "status": 413,
++      "headers": {},
++      "response": {
++        "error": "too_large",
++        "detail": "more than 4 tokens (VAULT_MAX_TOKENS)"
++      }
++    },
++    {
++      "name": "store as many items as max_items",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "value 0",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 1",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 2",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 3",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 4",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000006-0000-4000-8000-000000000006",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "00000007-0000-4000-8000-000000000007",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "00000008-0000-4000-8000-000000000008",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "00000009-0000-4000-8000-000000000009",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "0000000a-0000-4000-8000-00000000000a",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "store a sixth row",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "value 5",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "0000000b-0000-4000-8000-00000000000b",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet with more rows than max_rows",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "contract-packet-c"
++      },
++      "status": 413,
++      "headers": {},
++      "response": {
++        "error": "too_large",
++        "detail": "the packet has more than 5 rows (VAULT_MAX_ROWS)"
++      }
++    },
++    {
++      "name": "store with a malformed refId",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "a/b",
++        "sid": null,
++        "items": []
++      },
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "ref_id must match ^[A-Za-z0-9_.:-]{1,128}$"
++      }
++    },
++    {
++      "name": "read with both a refId and a SID",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010"
++      },
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "send {\"ref_id\"}, {\"ref_id\", \"tokens\"} or {\"sid\"}"
++      }
++    },
++    {
++      "name": "exists with a token that is not a lower-case UUID version 4",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/exists",
++      "body": {
++        "tokens": [
++          "3B8F10A0-1BBB-4BCA-AF6A-6A1CCF7AF1AB"
++        ]
++      },
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "tokens[0] is not a token (a lower-case UUID version 4)"
++      }
++    },
++    {
++      "name": "store a body that is not JSON",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "raw": "{not json",
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "the body is not a UTF-8 JSON object (NaN and Infinity are refused)"
++      }
++    },
++    {
++      "name": "store a value of NaN",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "raw": "{\"ref_id\": \"x\", \"items\": [{\"value\": NaN, \"field_name\": \"name\", \"tool_field_name\": \"text\"}]}",
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "the body is not a UTF-8 JSON object (NaN and Infinity are refused)"
++      }
++    },
++    {
++      "name": "read while the vault database is down",
++      "caller": "samadhaan_api",
++      "setup": {
++        "database": "down"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1"
++      },
++      "response": {
++        "error": "unavailable",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "read once the vault database is back",
++      "caller": "packet_crm",
++      "setup": {
++        "database": "up"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "tokens": [
++          "00000001-0000-4000-8000-000000000001"
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "read while the vault database's breaker is open",
++      "caller": "samadhaan_api",
++      "setup": {
++        "breaker": "open"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1"
++      },
++      "response": {
++        "error": "breaker_open",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "read past the deadline: the statement finishes on its own",
++      "caller": "samadhaan_api",
++      "setup": {
++        "deadline": "passes"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1"
++      },
++      "response": {
++        "error": "timed_out",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "store when no token is free after three attempts",
++      "caller": "packet_crm",
++      "setup": {
++        "tokens": "taken"
++      },
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "Ravi Kumar",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 500,
++      "headers": {},
++      "response": {
++        "error": "failed",
++        "detail": "no free token after 3 attempts"
++      }
++    },
++    {
++      "name": "status while the vault is not ready",
++      "caller": "samadhaan_api",
++      "setup": {
++        "vault": "not_ready"
++      },
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "samadhaan_api",
++        "access": "read",
++        "ready": false,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    },
++    {
++      "name": "read while the vault is not ready",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1",
++        "connection": "close"
++      },
++      "response": {
++        "error": "not_ready",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "store while the vault is not ready",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1",
++        "connection": "close"
++      },
++      "response": {
++        "error": "not_ready",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "status once the vault is ready again",
++      "caller": "packet_crm",
++      "setup": {
++        "vault": "ready"
++      },
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "packet_crm",
++        "access": "read-write",
++        "ready": true,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    }
++  ],
++  "canonical_json": [
++    {
++      "value": "Asha Devi",
++      "canonical": "\"Asha Devi\""
++    },
++    {
++      "value": "रमेश कुमार",
++      "canonical": "\"रमेश कुमार\""
++    },
++    {
++      "value": "ஆஷா தேவி",
++      "canonical": "\"ஆஷா தேவி\""
++    },
++    {
++      "value": {
++        "dob_day": 17,
++        "dob_month": 11,
++        "dob_year": 1987,
++        "dob_type": "VERIFIED"
++      },
++      "canonical": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++    },
++    {
++      "value": 1987,
++      "canonical": "1987"
++    },
++    {
++      "value": 1.5,
++      "canonical": "1.5"
++    },
++    {
++      "value": true,
++      "canonical": "true"
++    },
++    {
++      "value": null,
++      "canonical": "null"
++    },
++    {
++      "value": "",
++      "canonical": "\"\""
++    },
++    {
++      "value": [
++        "DOC3001",
++        "DOC3002"
++      ],
++      "canonical": "[\"DOC3001\",\"DOC3002\"]"
++    },
++    {
++      "value": {
++        "b": [
++          1,
++          {
++            "d": 2,
++            "c": 1
++          }
++        ],
++        "a": "x"
++      },
++      "canonical": "{\"a\":\"x\",\"b\":[1,{\"c\":1,\"d\":2}]}"
++    },
++    {
++      "value": "quote \" backslash \\ newline \n tab \t",
++      "canonical": "\"quote \\\" backslash \\\\ newline \\n tab \\t\""
++    }
++  ]
++}
