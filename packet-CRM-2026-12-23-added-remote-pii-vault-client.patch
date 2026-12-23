@@ -1,0 +1,4462 @@
+diff --git a/.env.example b/.env.example
+index c7b0f65..2055b27 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1574,11 +1574,28 @@ CASEBOOK_REAPER_INTERVAL_SECONDS=300
+ # Which vault keeps the resident's values while everything else holds tokens.
+ # `off` (the default) is today's behaviour and the kill switch: no packet is
+ # tokenized. `memory` is for tests and Mac runs, and refuses to start in a pod.
+-# `mysql` is the table evidence_store.evidence_pii. A packet is tokenized when
++# `mysql` writes the table evidence_store.evidence_pii itself. `remote` calls
++# samadhaan-db-mcp's vault API (PII_VAULT_REMOTE_PLAN.md): this service then
++# holds no vault login, no key and no HSM PIN. A packet is tokenized when
+ # the vault is not off and its pack says "pii": {"tokenize": true}
+ # (enu-demographic does). To switch off: set the pack's tokenize to false
+ # first, and PII_VAULT=off only once its packets in flight have finished.
+ PII_VAULT=off
++# PII_VAULT=remote only. samadhaan-db-mcp's base URL -- the host
++# AGENT_MCP_SERVERS names for its /mcp -- without /vault/v1, which the client
++# adds. Plain HTTP inside the cluster, never through a proxy, so it needs no
++# NO_PROXY entry.
++# PII_VAULT_URL=http://<host>:8080
++# This service's vault token, from a Secret: the `packet_crm` entry, with
++# read-write access, of samadhaan-db-mcp's vault callers file. Not
++# SAMADHAAN_DB_MCP_TOKEN, which /vault refuses.
++# PII_VAULT_TOKEN=<from a secret>
++# The deadline of one request to the vault, in seconds (default 10). A
++# request is tried three times, about 2 seconds apart.
++# PII_VAULT_TIMEOUT_SECONDS=10
++# With PII_VAULT=remote, PII_VAULT_DB_URI, PII_KEY_DB_URI and PII_HSM_SLOT_PIN
++# must not be set (boot refuses), and PII_ENCRYPTION and the other PII_KEY_*
++# and PII_HSM_* settings are ignored: the vault service encrypts.
+ # Required when PII_VAULT=mysql. The app's user needs SELECT and INSERT on
+ # evidence_pii and nothing more; the engine adds charset=utf8mb4. Boot refuses
+ # a table whose enc_value column is not utf8mb4.
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index b3ea1be..dd27d5b 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -726,6 +726,8 @@ agentic-resident-crm/
+ │                                   #   (document store, rollout)
+ ├── PII_VAULT_PLAN.md               # Tokens in place of the resident's values, and the vault
+ │                                   #   (section 3.16); Phases 1-5 built (5: the organisation's encryption)
++├── PII_VAULT_REMOTE_PLAN.md        # The vault through samadhaan-db-mcp's vault API (PII_VAULT=remote);
++│                                   #   Phases 1-2 built, 3-4 (stage, removal of mysql) to come
+ ├── start.py                        # Process supervisor: spawns main_api.py + the consumers this
+ │                                   #   instance runs: fast_consumer.py + slow_consumer.py by
+ │                                   #   default (+ the two DLT consumers when DLT_ENABLED=true);
+@@ -932,11 +934,13 @@ agentic-resident-crm/
+ │   │   ├── matching.py             # Values in free text: normalization, five passes, shapes
+ │   │   ├── ledger.py               # One packet's tokens (Scope), and the per-process cache
+ │   │   ├── vault.py                # Where values live: MemoryVault; SqlVault over evidence_pii
++│   │   ├── remote.py               # RemoteVault: the vault through samadhaan-db-mcp's vault API
++│   │   ├── values.py               # A value's canonical JSON, by which the ledger finds the values it holds
+ │   │   ├── codec.py                # How a row is sealed and read: plain::<JSON>, or encrypted
+ │   │   ├── crypto.py               # The organisation's field encryption (uid-security-go) and integrity
+ │   │   ├── keys.py                 # The organisation's keys: security_keys, unwrapped by the HSM if kept so
+ │   │   ├── model.py                # The model wrapper: values in, tokens out, below the tracing
+-│   │   ├── settings.py             # PII_VAULT, PII_VAULT_DB_URI, PII_ENCRYPTION, the key settings
++│   │   ├── settings.py             # PII_VAULT, PII_VAULT_URL/TOKEN, PII_VAULT_DB_URI, PII_ENCRYPTION, the keys
+ │   │   └── errors.py               # PiiUnavailable (retried), PiiIntegrityError
+ │   ├── models/
+ │   │   ├── schemas.py              # Strict Pydantic data validation schemas
+@@ -3092,7 +3096,8 @@ the organisation's own Go library, uid-security-go, encrypts `uid_master`
+ packet must be.
+ 
+ **Two switches.** `PII_VAULT` (`off`, the default; `memory`, for tests and the
+-Mac, refused in a pod; `mysql`) picks the vault, and a pack's
++Mac, refused in a pod; `mysql`; `remote`, samadhaan-db-mcp's vault API) picks
++the vault, and a pack's
+ `"pii": {"tokenize": true}` opts its packets in. A packet is tokenized when
+ both say so (`pii.tokenizes(pack)`). The route decides once per packet and
+ keeps the decision in graph state (`pii`, beside `pilot`), so a resumed run
+@@ -3111,8 +3116,11 @@ the executor does not copy context. The scope is the packet's eventId -- the
+ refId, in the AUDIT contract -- and every vault row also carries its SID. A
+ scope's ledger is read from the vault on first use, so a run resumed on
+ another pod has it, then kept in a per-process cache (256 packets) until the
+-casebook is saved. The vault, the storage form (`codec.py`), the token format
+-and the matcher can each be replaced without touching a call site.
++casebook is saved. The ledger finds the values it holds by their canonical
++JSON (`values.py`), which groups them as the vault's (ref_id, value_hash) key
++does, so it needs neither the vault's codec nor its hash key. The vault, the
++storage form (`codec.py`), the token format and the matcher can each be
++replaced without touching a call site.
+ 
+ **Where the swap happens.**
+ 
+@@ -3216,6 +3224,30 @@ never by MySQL), `ref_id`, `sid`, `field_name`, `tool_field_name`
+   `PiiIntegrityError`. A `plain::` row is read whatever the setting, so the
+   packets in flight across the switch finish.
+ 
++**The remote vault** (`src/pii/remote.py`, `PII_VAULT=remote`,
++`PII_VAULT_REMOTE_PLAN.md`). samadhaan-db-mcp serves the same table, storage
++forms and token rules at `<PII_VAULT_URL>/vault/v1` (its VAULT_API_PLAN.md),
++and `RemoteVault` keeps every promise of the vault interface over its four
++routes: `put` is `store`, `get`, `entries` and `find` are `read`, `exists`
++is `exists`, `check` is `status`. This service then holds no vault login, no
++key and no HSM PIN; a packet's values are still in its memory while it runs,
++because the model needs them. One `httpx` client per process, keep-alive,
++`Authorization: Bearer <PII_VAULT_TOKEN>` (a token of the vault's own callers
++file, not the `/mcp` one), and never a proxy (`trust_env=False`). Every
++route is idempotent, so a connection error, a timeout and a 502, 503 or 504
++are tried three times in about 2 seconds, honouring `Retry-After` up to 2
++seconds; then `PiiUnavailable`. 401 and 403 are `PiiUnavailable` too
++(`VaultRefused`, logged with the status); 400, 413 and 422 are
++`PiiIntegrityError`, never retried; a row the service could not read
++(`"error": "unreadable"`) fails the read closed; an answer the contract does
++not allow is `PiiUnavailable`, a version mismatch. Batches follow the limits
++`status` published (200 items, 1000 tokens and 1 MiB until it answers), and
++each store body stays under `max_body_bytes`. The store's answer carries
++tokens and labels, not values: each entry keeps the value its item sent, and
++`value_hash` stays empty. `tests/contract/vault_api.json` is a copy of
++samadhaan-db-mcp's contract file; `tests/fake_vault.py` answers it, and
++`test_pii_remote.py` replays it against the fake first.
++
+ The keys (`keys.py`) are one pool (`PII_KEY_POOL`, DEMO) of the organisation's
+ key database, table `security_keys`, read once by a read-only user and held
+ in memory; new rows use one of its active keys at random, and a row is read
+@@ -3240,21 +3272,30 @@ set, `memory` in a pod, an unknown `PII_ENCRYPTION`, `uid-security` without
+ its key settings (`PII_KEY_HSM=on` without the HSM's), a key pool that cannot
+ be used (a key that is not hex or not an AES key, no active key, no key
+ `PII_HASH_KEY_INDEX`), a field list that does not parse, and a pack opted in
+-that prefetches tools or lists one with no section in the field list. It
+-warns of a pack opted in while the vault is off, of a vault that stores
+-values unencrypted, and of a vault or key database out of reach. `/health` shows `"pii": {"vault", "encryption",
+-"token_format"}`. Langfuse's masking (`redaction.redact_text`, section 3.13)
++that prefetches tools or lists one with no section in the field list. With
++`remote` it refuses a missing or unusable `PII_VAULT_URL` (http or https, the
++server's base URL), a missing `PII_VAULT_TOKEN`, a `PII_VAULT_DB_URI`,
++`PII_KEY_DB_URI` or `PII_HSM_SLOT_PIN` set, and a vault whose `status` (one
++attempt) refuses the token or gives less than read-write access. It warns of
++a pack opted in while the vault is off, of a vault that stores values
++unencrypted, of a vault or key database out of reach or not ready, and, with
++`remote`, of the encryption and key settings it ignores. `/health` shows
++`"pii": {"vault", "encryption", "token_format"}`; with `remote`, the
++encryption the service's last `status` named, `unknown` before one. Langfuse's masking (`redaction.redact_text`, section 3.13)
+ shields tokens from its patterns -- one UUID in 280 ends in twelve digits --
+ and shows a token in a personal key's place rather than redacting it.
+ 
+-**Settings**: `PII_VAULT`, `PII_VAULT_DB_URI`, `PII_ENCRYPTION` (`off` or
++**Settings**: `PII_VAULT`, `PII_VAULT_URL`, `PII_VAULT_TOKEN`,
++`PII_VAULT_TIMEOUT_SECONDS`, `PII_VAULT_DB_URI`, `PII_ENCRYPTION` (`off` or
+ `uid-security`), `PII_KEY_DB_URI`, `PII_KEY_POOL`, `PII_HASH_KEY_INDEX`,
+ `PII_KEY_HSM`, `PII_HSM_LIB_PATH`, `PII_HSM_SLOT_ID`, `PII_HSM_SLOT_PIN`,
+ `PII_HSM_KEY_LABEL` and `PII_FIELDS_FILE` (`.env.example`). **Metrics**:
+ `pii_tokens_total{field_name, how}`, `pii_unresolved_tokens_total{reason}`,
+ `pii_vault_errors_total{operation}`, `pii_vault_seconds{operation}`,
+-`pii_escalations_total{service}`, `pii_casebook_findings_total{field_name}`
+-and `pii_unlisted_fields_total{tool}`, on the dashboard's "PII tokens" row.
++`pii_vault_responses_total{operation, status}` (the remote vault's answers,
++`transport` when none came), `pii_escalations_total{service}`,
++`pii_casebook_findings_total{field_name}` and
++`pii_unlisted_fields_total{tool}`, on the dashboard's "PII tokens" row.
+ `python3 -m src.tools.pii_audit <eventId>` looks for a tokenized packet's
+ values in plaintext in every artifact beside its casebook, its checkpoint and
+ `pending_rules.jsonl`, and prints where, never what.
+@@ -3269,8 +3310,12 @@ section 6.3 of the plan grows from what they show.
+ 
+ Tests: `tests/test_pii_matching.py`, `test_pii_vault.py` (memory, SQLite, and
+ MySQL when `PII_TEST_MYSQL_URI` names a database), `test_pii_ledger.py`,
++`test_pii_remote.py` (the contract against the fake, then the remote vault's
++retries, errors, batches and boot checks; a live samadhaan-db-mcp when
++`PII_TEST_VAULT_URL` and `PII_TEST_VAULT_TOKEN` are set), and
+ `test_pii_wiring.py` and `test_pii_end_to_end.py` (an enu-demographic packet
+-through the real graph, deep agents and tool server, with a scripted model).
++through the real graph, deep agents and tool server, with a scripted model),
++both over the memory vault and over the remote one against the fake.
+ 
+ ---
+ 
+diff --git a/PII_VAULT_PLAN.md b/PII_VAULT_PLAN.md
+index a70d7bc..fcd8ed0 100644
+--- a/PII_VAULT_PLAN.md
++++ b/PII_VAULT_PLAN.md
+@@ -16,6 +16,13 @@
+   (section 8, step 6). Q1 to Q4 are settled, and Q5 stays open: the
+   relation type is left plain until the architect answers (decided
+   2026-12-21).
++- **2026-12-22, the vault moves to samadhaan-db-mcp:** packet-CRM is to read
++  and write the vault through samadhaan-db-mcp's vault API
++  (`PII_VAULT=remote`) and hold no key, no HSM PIN and no vault login. See
++  `PII_VAULT_REMOTE_PLAN.md` (its Phases 1 and 2 built, not committed) and
++  samadhaan-db-mcp's `VAULT_API_PLAN.md`. Once it is in place, D14, 5.11,
++  the Appendix B grants and rollout steps 6 and 7 move with it: packet-CRM
++  gets no grant on the table and no key setting.
+ - **Scope:** enu-demographic's rejection lane. The resident's values that
+   reach packet-CRM through its tools are replaced by tokens everywhere the
+   service stores or sends data, except the model call itself. A vault holds
+diff --git a/PII_VAULT_REMOTE_PLAN.md b/PII_VAULT_REMOTE_PLAN.md
+new file mode 100644
+index 0000000..f351fd8
+--- /dev/null
++++ b/PII_VAULT_REMOTE_PLAN.md
+@@ -0,0 +1,314 @@
++# PII Vault through samadhaan-db-mcp -- Implementation Plan
++
++- **Date:** 2026-12-22
++- **Status:** Phases 1 and 2 built on 2026-12-22, not committed: the ledger
++  finds values by canonical JSON (`src/pii/values.py`), and `PII_VAULT=remote`
++  (`src/pii/remote.py`) with its settings, boot checks, health, metric,
++  dashboard panel, fake vault and tests. Phase 3 (stage) and Phase 4
++  (removing `mysql` mode) are still to come. The contract is samadhaan-db-mcp's
++  `tests/contract/vault_api.json`, recorded from its built API and copied
++  here. Questions answered on 2026-12-22 (section 9).
++- **Scope:**
++  - packet-CRM stops reading and writing the vault table, and stops holding
++    the organisation's keys.
++  - Instead it calls the vault API that samadhaan-db-mcp serves (that
++    repository's `VAULT_API_PLAN.md`), through a new vault class behind
++    `src/pii`'s `Vault` interface.
++  - Tokenizing, the field list, the matcher, the scope, the model wrapper
++    and the casebook checks do not change.
++- **Changes to `PII_VAULT_PLAN.md`:**
++  - D14: packet-CRM no longer holds the keys.
++  - 5.11: the vault and key settings go.
++  - Appendix B: packet-CRM gets no grant.
++  - Rollout steps 6 and 7: packet-CRM's part changes.
++  - D1 foresaw this change: it stays inside `src/pii`.
++- **Rules:** `.agents/AGENTS.md`. Update ARCHITECTURE.md in the same
++  change, use no emojis, and do not commit or push without permission.
++
++## 1. Summary
++
++- A new mode, `PII_VAULT=remote`. Its `RemoteVault` speaks the vault API
++  and keeps every promise of the `Vault` interface.
++- One refactor comes first. The ledger stops computing value_hash, which
++  becomes a keyed HMAC once values are encrypted, and finds the values it
++  holds by their canonical JSON instead.
++- Afterwards packet-CRM holds no key, no HSM PIN and no vault database
++  login. While a packet runs, packet-CRM still holds that packet's values
++  in memory, because the model needs them.
++- `mysql` mode stays as the way back until stage runs encrypted through
++  the service. Then it goes, with the encryption code, the key settings
++  and PyKCS11.
++
++| Phase | What | Kind |
++| --- | --- | --- |
++| 1 | The ledger finds values by canonical JSON, and no code outside the vault uses the codec | code, behaviour unchanged |
++| 2 | `RemoteVault`, settings, boot check, health, metrics, a fake vault and tests | code |
++| 3 | Stage switches to `remote` | ops |
++| 4 | `mysql` mode, the encryption code and the key settings are removed | code, ops |
++
++When each phase can start:
++
++- Phase 1 can start now.
++- Phase 2 needs the API frozen, which is samadhaan-db-mcp's contract file
++  (its Phase 3).
++- Phase 3 needs samadhaan-db-mcp running on stage with its vault on
++  (its rollout steps 1 to 3).
++- Phase 4 waits for its rollout step 6.
++
++## 2. Today (0e86356)
++
++- `pii.vault()` builds `MemoryVault` or `SqlVault`. Each gets the codec
++  that `PII_ENCRYPTION` names (`_codec()`), which reads the key pool and
++  logs in to the HSM on first use.
++- A packet's `Scope` (`ledger.py`) calls the vault:
++  - `entries`, once, when the scope loads;
++  - `put`, with the new values of a tool result or a model reply, in one
++    call;
++  - `get`, for a token the ledger lacks;
++  - `exists`, to tell another packet's token from one with no row.
++- The ledger also calls `vault.codec.value_hash` itself (`ledger.py:135`,
++  `ledger.py:248`), to see which values it already holds. This is the only
++  use of the codec outside the vault.
++- Every vault call runs off the event loop:
++  - `mcp_client._call_outcome` uses `anyio.to_thread.run_sync`;
++  - `model.py` uses `asyncio.to_thread`;
++  - a packet's run uses the executor's worker.
++
++  So a blocking HTTP client fits.
++- Errors (D13):
++  - `PiiUnavailable` is retried (`resilience.TRANSIENT_EXCEPTIONS`). In a
++    tool call it becomes an evidence gap. A model call retries it, and
++    then the packet takes the DLQ path.
++  - `PiiIntegrityError` is a boot error from `validate()`, and
++    `PII_CHECK_FAILED` at the final check.
++- `find` has no caller outside the tests.
++
++## 3. Decisions
++
++**R1. The `Vault` interface is the seam (`PII_VAULT_PLAN.md` D1).**
++The change stays in `src/pii` and its settings, docs and tests. No call
++site changes.
++
++**R2. The ledger matches values by canonical JSON.**
++
++- `canonical()` moves from `codec.py` to a new `src/pii/values.py`, and
++  `codec.py` imports it from there.
++- Wherever the ledger keyed its values by value_hash, it keys them by
++  `canonical(value)`. Within one packet this groups values exactly as the
++  table's `(ref_id, value_hash)` does.
++- `Entry.value_hash` becomes optional, and the ledger stops reading it.
++  `RemoteVault` leaves it empty, because the hash key stays in the
++  service.
++
++**R3. `RemoteVault` is synchronous and shared.**
++
++- One `httpx.Client` per process, thread-safe, with keep-alive.
++- `trust_env=False`, so it never goes through a proxy. A proxy would see
++  the values, and would refuse an in-cluster name anyway.
++- Plain HTTP. The NetworkPolicy guards the traffic (samadhaan-db-mcp's
++  V10), so there is no TLS setting.
++
++**R4. It retries.**
++
++- Every route of the API is idempotent. So connection errors, timeouts
++  and 502, 503 and 504 responses are retried: three attempts in about 2
++  seconds, honouring `Retry-After` up to 2 seconds. After that it raises
++  `PiiUnavailable`.
++- Without retries, a blip while the vault restarts would turn a tool
++  result into an evidence gap.
++
++**R5. Responses map to today's errors.**
++
++| Response | Raised |
++| --- | --- |
++| Connection error, timeout, or 5xx after the retries | `PiiUnavailable` |
++| 401, 403 | `PiiUnavailable`, logged with the status. Boot catches this first (R7). |
++| 400, 413, 422 | `PiiIntegrityError`, never retried: a bug, or a value too long |
++| 200 with an `error` on a row | `PiiIntegrityError` naming the token. The read fails closed, as `SqlVault`'s does. |
++| 200 that does not match the contract | `PiiUnavailable`: a version mismatch, which a redrive retries once it is fixed |
++
++**R6. Batches fit the server's limits.**
++
++- `put` splits its items, and `get` and `exists` split their tokens, by
++  the limits `status` returned at boot.
++- `put` also keeps each body under `max_body_bytes`. 200 long Hindi
++  values can pass 1 MiB before they pass 200 items.
++- Until `status` has answered, the limits are 200 items, 1000 tokens and
++  1 MiB.
++
++**R7. Boot (`pii.validate`) in `remote` mode.**
++
++- Errors:
++  - `PII_VAULT_URL` or `PII_VAULT_TOKEN` is missing, or the URL is not
++    http or https.
++  - `PII_VAULT_DB_URI`, `PII_KEY_DB_URI` or `PII_HSM_SLOT_PIN` is set.
++    `remote` mode must not hold them.
++  - `status` answers 401 or 403, or the caller's access is not
++    `read-write`.
++- Warnings:
++  - The vault does not answer, or is not ready. Tokenized packets retry
++    until it does, as they do today.
++  - `PII_ENCRYPTION`, or another `PII_KEY_*` or `PII_HSM_*` setting, is
++    set. It is ignored in this mode.
++
++**R8. `/health`'s `pii` block.**
++`{"vault": "remote", "encryption": "<the service's>", "token_format": 1}`.
++The encryption comes from the last `status` answer, and is `unknown` until
++`status` has answered.
++
++**R9. Metrics.**
++
++- `pii_vault_seconds{operation}` and `pii_vault_errors_total{operation}`
++  keep their meaning.
++- A new counter, `agentic_resident_crm_pii_vault_responses_total{operation, status}`.
++  `status` is the HTTP status, or `transport` when no response came.
++- A dashboard panel shows it in the PII row.
++
++**R10. `mysql` mode stays through Phase 3**, as the way back. Phase 4
++removes it once stage has run encrypted through the service.
++
++**R11. Tests talk to a fake vault.**
++
++- `tests/fake_vault.py` serves the four routes from memory.
++- It is checked against the contract file copied from samadhaan-db-mcp,
++  `tests/contract/vault_api.json`.
++- A live check against a running samadhaan-db-mcp runs when
++  `PII_TEST_VAULT_URL` and `PII_TEST_VAULT_TOKEN` are set.
++
++## 4. Phase 1: the ledger
++
++- `src/pii/values.py` (new): `canonical(value)`.
++- `ledger.py`:
++  - `_by_hash` becomes `_by_value`, keyed by `canonical(entry.value)`.
++  - `_store` and `_tokenize_result` look values up by
++    `canonical(item.value)` and `canonical(site.value)`.
++  - It no longer uses `vault.codec`.
++- `vault.py`: `Entry.value_hash` becomes `Optional[str] = None`.
++  `MemoryVault` and `SqlVault` are otherwise unchanged.
++- Tests:
++  - the PII suite passes unchanged;
++  - a new test runs the ledger over a vault that has no codec;
++  - a new test stores values whose canonical JSON matches across Python
++    types, such as a tuple and a list.
++
++## 5. Phase 2: RemoteVault
++
++- `src/pii/remote.py` (new): `RemoteVault`, with `name = "remote"`.
++  - It has `put`, `get`, `entries`, `exists`, `find`, `check` and
++    `status()`.
++  - It batches (R6), retries (R4) and maps errors (R5).
++  - It times its calls with `_measured`, as the other vaults do.
++- `settings.py`:
++  - `remote` joins `VAULT_MODES`, and `enabled()` counts it.
++  - New settings: `PII_VAULT_URL`, `PII_VAULT_TOKEN` and
++    `PII_VAULT_TIMEOUT_SECONDS` (default 10).
++  - The docstring describes them.
++- `__init__.py`:
++  - `vault()` builds `RemoteVault`, without calling `_codec()`.
++  - `validate()` follows R7, and `health()` R8.
++  - `reset()` closes the client.
++- `src/utils/metrics.py` and the dashboard: R9.
++- Docs:
++  - `.env.example`;
++  - ARCHITECTURE.md, section 3.16;
++  - a status line in `PII_VAULT_PLAN.md` that points here.
++- Tests:
++  - `tests/fake_vault.py` and `tests/contract/vault_api.json`, with the
++    fake checked against the contract.
++  - `tests/test_pii_remote.py`:
++    - the cases of `test_pii_vault.py` that do not depend on the backend,
++      run against `RemoteVault` and the fake;
++    - retries: a 503 then a 200, a dropped connection, and giving up
++      after three attempts;
++    - every row of R5's table;
++    - batches split at the limits;
++    - no proxy used, even with `HTTP_PROXY` set;
++    - every error and warning of R7.
++  - `test_pii_end_to_end.py` and the wiring tests, run over both `memory`
++    and `remote`.
++  - The live check (R11).
++- Mac runs keep `PII_VAULT=memory`. For an end-to-end run, start
++  samadhaan-db-mcp with its vault on, over SQLite, and point
++  `PII_VAULT_URL` at it.
++
++## 6. Phase 3: stage
++
++1. Check that samadhaan-db-mcp's rollout steps 1 to 3 are done: it runs
++   on stage with its vault on and `PII_ENCRYPTION=off`, and Samadhaan
++   reads through it.
++2. samadhaan-db-mcp's vault callers file has `packet_crm` with
++   `read-write` access and a new token. packet-CRM's Secret holds that
++   token as `PII_VAULT_TOKEN`. The token packet-CRM sends to `/mcp`
++   (`SAMADHAAN_DB_MCP_TOKEN`) does not change.
++3. Deploy with:
++   - `PII_VAULT=remote` and `PII_VAULT_TOKEN` set;
++   - `PII_VAULT_URL` set to samadhaan-db-mcp's base URL,
++     `http://<host>:8080`. The host is the one `AGENT_MCP_SERVERS`
++     already names, and the client adds `/vault/v1`;
++   - `PII_VAULT_DB_URI` and `PII_ENCRYPTION` removed;
++   - no `NO_PROXY` entry, which the client does not need (R3).
++4. Check:
++   - `/health` shows `"vault": "remote"`;
++   - one packet runs;
++   - `pii_audit` finds nothing;
++   - the packet's rows have `created_by = packet_crm`;
++   - `pii_vault_responses_total` counts only 200s.
++5. Packets in flight carry on. They reload their ledgers through the API
++   and get the same tokens.
++6. To go back, set `PII_VAULT=mysql` with the old settings. This works
++   until Phase 4.
++
++## 7. Phase 4: removal, after samadhaan-db-mcp's rollout step 6
++
++- Removed:
++  - code:
++    - `crypto.py`, `keys.py` and `codec.py`;
++    - `SqlVault`, `table` and `make_engine`;
++    - `MemoryVault`'s codec and `Entry.value_hash`;
++  - in `__init__.py`: `mysql` mode, `_codec` and `_key_setting_errors`;
++  - settings: `PII_VAULT_DB_URI`, `PII_ENCRYPTION`, `PII_KEY_*` and
++    `PII_HSM_*`;
++  - `PyKCS11`, from `requirements.txt`. Keep the `cryptography` pin if
++    another package still needs it; check before removing it.
++- `PII_VAULT=mysql` becomes a boot error that names `remote`.
++- Tests:
++  - `test_pii_encryption.py` and the SQL cases of `test_pii_vault.py` go.
++    Their copies live in samadhaan-db-mcp.
++  - `pii_fixtures.encrypting_codec` goes.
++  - `test_pii_wiring.py`'s SQL case switches to the fake.
++- `pii_audit` does not change: it reads through `pii.vault()`.
++- Docs:
++  - ARCHITECTURE.md, section 3.16 and the tree lines;
++  - `.env.example`;
++  - `PII_VAULT_PLAN.md`: D14, 5.11 and the Appendix B grants say they
++    moved.
++- Ops:
++  - revoke packet-CRM's grants on `evidence_pii`, and any key-database
++    user made for it;
++  - drop the HSM client from packet-CRM's image plans.
++
++## 8. Risks
++
++- **One network hop per vault call.** A packet makes one load, one call
++  per tool result that holds values, and one per model reply with new
++  written forms. Each takes a few milliseconds inside the cluster,
++  against minutes of model time.
++- **samadhaan-db-mcp is down.** Tool results become evidence gaps once
++  R4's retries run out. Model calls retry, then take the DLQ path. This is
++  the same as a database outage today; watch `pii_vault_errors_total`.
++- **The canonical JSON must match the service's.** Both sides use
++  `json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`,
++  and both repositories test the examples in the contract file.
++- **The token lives in an environment variable** from a Secret, like
++  `SAMADHAAN_DB_MCP_TOKEN`, so rotating it means a restart.
++- **packet-CRM still holds each packet's values** in memory, and sends
++  them to the model. This plan does not change that.
++
++## 9. Answers (2026-12-22)
++
++- packet-CRM calls the vault as `packet_crm`, with `read-write` access and
++  a vault token of its own, separate from its `/mcp` token.
++- The vault is served by samadhaan-db-mcp's existing Deployment, so
++  `PII_VAULT_URL` names the same host as the MCP server.
++- Plain HTTP; the NetworkPolicy guards the traffic.
++- Only samadhaan-db-mcp has a database user on the vault table.
+diff --git a/src/pii/__init__.py b/src/pii/__init__.py
+index 51d4a1b..e46813f 100644
+--- a/src/pii/__init__.py
++++ b/src/pii/__init__.py
+@@ -9,6 +9,8 @@ tool_evidence.json, the log lines, Langfuse, pending_rules.jsonl and the
+ casebook -- except the model call itself. A vault holds the values, keyed by
+ the packet: unencrypted on stage (PII_ENCRYPTION=off), or encrypted with the
+ organisation's keys as its uid-security-go does it (PII_ENCRYPTION=uid-security).
++With PII_VAULT=remote the vault is samadhaan-db-mcp's vault API
++(remote.py, PII_VAULT_REMOTE_PLAN.md), and this service holds no key.
+ 
+     from src import pii
+ 
+@@ -27,9 +29,9 @@ nothing, which is how every pack not opted in, and every packet while
+ PII_VAULT is off, runs exactly as before.
+ 
+ Behind the calls, each part can be replaced without touching a call site:
+-the vault (`vault.py`), the storage form (`codec.py`, with `crypto.py` and
+-`keys.py`), the token format (`tokens.py`), the field list (`fields.py`) and
+-the matcher (`matching.py`).
++the vault (`vault.py`, `remote.py`), the storage form (`codec.py`, with
++`crypto.py` and `keys.py`), the token format (`tokens.py`), the field list
++(`fields.py`) and the matcher (`matching.py`).
+ """
+ import contextlib
+ import contextvars
+@@ -56,7 +58,7 @@ _vault_lock = threading.Lock()
+ 
+ 
+ def enabled() -> bool:
+-    """Whether a vault is configured (PII_VAULT is memory or mysql)."""
++    """Whether a vault is configured (PII_VAULT is memory, mysql or remote)."""
+     return settings.enabled()
+ 
+ 
+@@ -116,12 +118,18 @@ def _codec():
+ 
+ def vault():
+     """The vault PII_VAULT names, with the codec PII_ENCRYPTION names, made
+-    on first use and kept."""
++    on first use and kept. The remote vault has no codec: the service it
++    calls encrypts."""
+     global _vault
+     with _vault_lock:
+         if _vault is None:
+             mode = settings.vault_mode()
+-            if mode == settings.VAULT_MEMORY:
++            if mode == settings.VAULT_REMOTE:
++                from src.pii.remote import RemoteVault
++
++                _vault = RemoteVault(settings.vault_url(), settings.vault_token(),
++                                     settings.vault_timeout_seconds())
++            elif mode == settings.VAULT_MEMORY:
+                 from src.pii.vault import MemoryVault
+ 
+                 if settings.in_kubernetes():
+@@ -225,9 +233,17 @@ def forget(event_id: str) -> None:
+ 
+ 
+ def health() -> dict:
+-    """What /health shows of the layer: the vault, and whether it encrypts."""
+-    return {"vault": settings.vault_mode(), "encryption": settings.encryption(),
+-            "token_format": TOKEN_FORMAT}
++    """What /health shows of the layer: the vault, and whether it encrypts.
++    For the remote vault, the encryption its last `status` answer named, or
++    `unknown` before one (R8); /health never calls the vault."""
++    mode = settings.vault_mode()
++    if mode == settings.VAULT_REMOTE:
++        with _vault_lock:
++            made = _vault
++        last = made.last_status() if made is not None and hasattr(made, "last_status") else None
++        encryption = (last or {}).get("encryption") or "unknown"
++        return {"vault": mode, "encryption": encryption, "token_format": TOKEN_FORMAT}
++    return {"vault": mode, "encryption": settings.encryption(), "token_format": TOKEN_FORMAT}
+ 
+ 
+ def validate() -> tuple:
+@@ -241,15 +257,22 @@ def validate() -> tuple:
+     if mode not in settings.VAULT_MODES:
+         errors.append(f"{settings.ENV_VAULT}={mode!r} is not one of {list(settings.VAULT_MODES)}.")
+     encryption = settings.encryption()
+-    if encryption not in settings.ENCRYPTION_MODES:
+-        errors.append(f"{settings.ENV_ENCRYPTION}={encryption!r} is not one of "
+-                      f"{list(settings.ENCRYPTION_MODES)}.")
+-    if mode == settings.VAULT_MYSQL and not settings.encryption_set():
+-        errors.append(f"{settings.ENV_VAULT}=mysql requires {settings.ENV_ENCRYPTION} to be "
+-                      f"set: uid-security, or off where values may be stored unencrypted "
+-                      f"(stage only).")
+-    if encryption == settings.ENCRYPTION_UID_SECURITY:
+-        errors += _key_setting_errors()
++    if mode == settings.VAULT_REMOTE:
++        errors += _remote_setting_errors()
++        ignored = settings.set_names(settings.REMOTE_IGNORED)
++        if ignored:
++            warnings.append(f"{settings.ENV_VAULT}=remote ignores {', '.join(ignored)}: the "
++                            f"vault service encrypts with its own settings.")
++    else:
++        if encryption not in settings.ENCRYPTION_MODES:
++            errors.append(f"{settings.ENV_ENCRYPTION}={encryption!r} is not one of "
++                          f"{list(settings.ENCRYPTION_MODES)}.")
++        if mode == settings.VAULT_MYSQL and not settings.encryption_set():
++            errors.append(f"{settings.ENV_VAULT}=mysql requires {settings.ENV_ENCRYPTION} to be "
++                          f"set: uid-security, or off where values may be stored unencrypted "
++                          f"(stage only).")
++        if encryption == settings.ENCRYPTION_UID_SECURITY:
++            errors += _key_setting_errors()
+     field_list, field_errors = fields.read(settings.fields_file())
+     errors += field_errors
+     if mode == settings.VAULT_MYSQL and not settings.vault_uri():
+@@ -290,9 +313,67 @@ def validate() -> tuple:
+         except PiiError as error:
+             warnings.append(f"The PII vault could not be checked at boot: {error}. "
+                             f"Tokenized packets retry until it answers.")
++    if mode == settings.VAULT_REMOTE and not errors:
++        _check_remote(errors, warnings)
+     return errors, warnings
+ 
+ 
++def _remote_setting_errors() -> list:
++    """What PII_VAULT=remote lacks, or must not hold (R7)."""
++    from src.pii.remote import base_url_problem
++
++    errors = []
++    url = settings.vault_url()
++    if not url:
++        errors.append(f"{settings.ENV_VAULT}=remote requires {settings.ENV_VAULT_URL}, "
++                      f"samadhaan-db-mcp's base URL (http://<host>:8080).")
++    else:
++        problem = base_url_problem(url)
++        if problem:
++            errors.append(f"{settings.ENV_VAULT_URL} cannot be used: {problem}.")
++    if not settings.vault_token():
++        errors.append(f"{settings.ENV_VAULT}=remote requires {settings.ENV_VAULT_TOKEN}, this "
++                      f"service's vault token (not the token it sends to /mcp).")
++    raw = settings.vault_timeout_raw()
++    if raw:
++        try:
++            valid = float(raw) > 0
++        except ValueError:
++            valid = False
++        if not valid:
++            errors.append(f"{settings.ENV_VAULT_TIMEOUT} must be a positive number of "
++                          f"seconds; got {raw!r}.")
++    for name in settings.set_names(settings.REMOTE_REFUSED):
++        errors.append(f"{name} is set, but {settings.ENV_VAULT}=remote must not hold it: the "
++                      f"vault service alone holds the vault's and the keys' logins and the "
++                      f"HSM's PIN. Remove it.")
++    return errors
++
++
++def _check_remote(errors: list, warnings: list) -> None:
++    """The remote vault's status at boot, one attempt (R7): its token and
++    access are errors when wrong; a vault that does not answer, or is not
++    ready, a warning."""
++    from src.pii.remote import ACCESS_READ_WRITE, VaultRefused
++
++    try:
++        status = vault().status(attempts=1)
++    except VaultRefused as error:
++        errors.append(f"The PII vault refused this service: {error}.")
++        return
++    except PiiError as error:
++        warnings.append(f"The PII vault did not answer at boot: {error}. Tokenized packets "
++                        f"retry until it does.")
++        return
++    if status.get("access") != ACCESS_READ_WRITE:
++        errors.append(f"The PII vault gives this service {status.get('access')!r} access "
++                      f"(caller {status.get('caller')!r}); it needs {ACCESS_READ_WRITE} to store "
++                      f"values.")
++    elif not status.get("ready"):
++        warnings.append("The PII vault answers but is not ready yet. Tokenized packets retry "
++                        "until it is.")
++
++
+ def _key_setting_errors() -> list:
+     """What PII_ENCRYPTION=uid-security lacks."""
+     errors = []
+@@ -335,9 +416,12 @@ def reset() -> None:
+     from src.pii import ledger as scopes
+ 
+     with _vault_lock:
+-        engine = getattr(_vault, "engine", None)
+-        _vault = None
++        made, _vault = _vault, None
++    engine = getattr(made, "engine", None)
+     if engine is not None:
+         engine.dispose()
++    close = getattr(made, "close", None)
++    if callable(close):
++        close()
+     scopes.reset()
+     fields.reset()
+diff --git a/src/pii/codec.py b/src/pii/codec.py
+index 3a5181a..723c0a2 100644
+--- a/src/pii/codec.py
++++ b/src/pii/codec.py
+@@ -3,8 +3,8 @@ How a value is written into a vault row, and how it is read back
+ (PII_VAULT_PLAN.md D14, 5.1).
+ 
+ A value is JSON-like: a string, a number, or an object such as a date of
+-birth's parts. Its canonical form is its JSON, with sorted keys and no
+-spaces, in UTF-8 and without escaping:
++birth's parts. Its canonical form (values.py) is its JSON, with sorted keys
++and no spaces, in UTF-8 and without escaping:
+ 
+     json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+ 
+@@ -45,6 +45,7 @@ from typing import Mapping, Optional
+ 
+ from src.pii import crypto
+ from src.pii.errors import PiiIntegrityError
++from src.pii.values import canonical
+ 
+ #: The prefix of an unencrypted `enc_value`. Reserved: a key index is a number.
+ PLAIN_PREFIX = "plain::"
+@@ -65,11 +66,6 @@ INTEGRITY_FIELDS = {
+ HASH_KEY_INFO = b"evidence_pii value_hash 1"
+ 
+ 
+-def canonical(value) -> str:
+-    """The value's canonical JSON."""
+-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+-
+-
+ def _hash_input(ref_id: str, value) -> bytes:
+     return ref_id.encode("utf-8") + b"\x00" + canonical(value).encode("utf-8")
+ 
+diff --git a/src/pii/ledger.py b/src/pii/ledger.py
+index a379320..84186b7 100644
+--- a/src/pii/ledger.py
++++ b/src/pii/ledger.py
+@@ -7,6 +7,11 @@ vault on first use, so a run resumed on another pod has them, and then keeps
+ them in memory; a small per-process cache keeps it for the casebook check
+ that follows the run (`get`).
+ 
++It finds the values it holds by their canonical JSON (values.py), which
++groups them exactly as the vault's (ref_id, value_hash) key does, so it
++needs neither the vault's codec nor its hash key
++(PII_VAULT_REMOTE_PLAN.md R2).
++
+ Tool calls of one run can come from several threads, so the ledger and its
+ vault writes hold one lock per scope.
+ """
+@@ -23,6 +28,7 @@ from src.pii import fields as field_list
+ from src.pii import tokens as token_format
+ from src.pii.errors import PiiIntegrityError
+ from src.pii.matching import Held, Matcher, gender_word, read_date
++from src.pii.values import canonical
+ from src.pii.vault import Entry, Item
+ from src.utils.logging_config import get_logger
+ 
+@@ -101,7 +107,8 @@ class Scope:
+         self._lock = threading.RLock()
+         self._loaded = False
+         self._by_token: dict = {}
+-        self._by_hash: dict = {}
++        #: The canonical JSON of each value held -> its token.
++        self._by_value: dict = {}
+         #: Values tools returned at `none` paths, set aside in text.
+         self._set_aside: set = set()
+         self._matcher: Optional[Matcher] = None
+@@ -122,7 +129,7 @@ class Scope:
+     def _add(self, entry: Entry) -> None:
+         if entry.token not in self._by_token:
+             self._by_token[entry.token] = entry
+-            self._by_hash[entry.value_hash] = entry.token
++            self._by_value.setdefault(canonical(entry.value), entry.token)
+             self._matcher = None
+ 
+     def entries(self) -> list:
+@@ -132,15 +139,15 @@ class Scope:
+ 
+     def _store(self, items: list) -> list:
+         """An Entry for each Item: the one held for its value, or a new row."""
+-        hashes = [self.vault.codec.value_hash(self.ref_id, item.value) for item in items]
++        keys = [canonical(item.value) for item in items]
+         missing: dict = {}
+-        for item, value_hash in zip(items, hashes):
+-            if value_hash not in self._by_hash and value_hash not in missing:
+-                missing[value_hash] = item
++        for item, key in zip(items, keys):
++            if key not in self._by_value and key not in missing:
++                missing[key] = item
+         if missing:
+             for entry in self.vault.put(self.ref_id, self.sid, list(missing.values())):
+                 self._add(entry)
+-        return [self._by_token[self._by_hash[value_hash]] for value_hash in hashes]
++        return [self._by_token[self._by_value[key]] for key in keys]
+ 
+     def token_for(self, value, field_name: str, tool_field_name: str) -> Entry:
+         with self._lock:
+@@ -242,10 +249,10 @@ class Scope:
+         if not personal:
+             return data
+         entries = self._store(items)
+-        by_value = {entry.value_hash: entry for entry in entries}
++        by_value = {canonical(entry.value): entry for entry in entries}
+         result = copy.deepcopy(data)
+         for site in personal:
+-            entry = by_value[self.vault.codec.value_hash(self.ref_id, site.value)]
++            entry = by_value[canonical(site.value)]
+             _put(result, site.location, token_format.render(entry.field_name, entry.token))
+             _record_tokens(entry.field_name, site.how)
+         return result
+diff --git a/src/pii/remote.py b/src/pii/remote.py
+new file mode 100644
+index 0000000..f6fc9fd
+--- /dev/null
++++ b/src/pii/remote.py
+@@ -0,0 +1,429 @@
++"""
++The vault through samadhaan-db-mcp's vault API: PII_VAULT=remote
++(PII_VAULT_REMOTE_PLAN.md).
++
++samadhaan-db-mcp serves the vault table at <PII_VAULT_URL>/vault/v1 (its
++VAULT_API_PLAN.md and docs/vault_api.openapi.yaml). Every request and answer
++of the API is in tests/contract/vault_api.json, a copy of its contract file.
++With this vault, this service holds no key, no HSM PIN and no vault database
++login; while a packet runs it still holds that packet's values in memory,
++because the model needs them.
++
++`RemoteVault` keeps every promise of the Vault interface (vault.py):
++
++    put      POST /vault/v1/store    {"ref_id", "sid", "items"}
++    get      POST /vault/v1/read     {"ref_id", "tokens"}
++    entries  POST /vault/v1/read     {"ref_id"}
++    find     POST /vault/v1/read     {"ref_id"} or {"sid"}
++    exists   POST /vault/v1/exists   {"tokens"}
++    check    GET  /vault/v1/status
++
++- **The client (R3).** One `httpx.Client` per process, thread-safe, with
++  keep-alive, sending `Authorization: Bearer <PII_VAULT_TOKEN>`. It never
++  goes through a proxy (`trust_env=False`): a proxy would see the values, and
++  would refuse an in-cluster name anyway. Plain HTTP; the NetworkPolicy
++  guards the traffic. Every caller is already off the event loop
++  (`mcp_client` and `model.py` use worker threads), so it is synchronous.
++- **Retries (R4).** Every route is idempotent, so a connection error, a
++  timeout and a 502, 503 or 504 are tried again: three attempts in about 2
++  seconds, honouring `Retry-After` up to 2 seconds. A 503 `not_ready`, or
++  one for a row whose key that pod does not hold, closes the connection, so
++  the retry may reach another pod.
++- **Errors (R5).** After the retries: no answer, or a 5xx, is
++  PiiUnavailable; 401 and 403 are PiiUnavailable too (`VaultRefused`, logged
++  with the status; boot catches them first); 400, 413 and 422 are
++  PiiIntegrityError, never retried; a 200 with an `error` on a row is
++  PiiIntegrityError naming the token, so a read fails closed as SqlVault's
++  does; a 200 the contract does not allow is PiiUnavailable, a version
++  mismatch that a redrive retries once it is fixed.
++- **Batches (R6).** `put` splits its items, and `get` and `exists` their
++  tokens, by the limits `status` published, and keeps each body under
++  `max_body_bytes`. Until `status` has answered: 200 items, 1000 tokens,
++  1 MiB.
++- **Values.** The store's answer carries tokens and labels, not values, so
++  each Entry of `put` holds the value its item sent; a read's value is its
++  `value_json`, the canonical JSON stored. `value_hash` stays empty: the hash
++  key stays in the service, and the ledger finds values by their canonical
++  JSON (values.py).
++
++No message names a value: they name a token, an operation, a status or an
++error code. Request and answer bodies are never logged.
++"""
++import json
++import re
++import threading
++import time
++from typing import Callable, Optional
++from urllib.parse import urlsplit
++
++import httpx
++
++from src.pii import tokens as token_format
++from src.pii.errors import PiiIntegrityError, PiiUnavailable
++from src.pii.vault import (
++    MAX_REF_ID,
++    MAX_SID,
++    Entry,
++    _bounded,
++    _check_item,
++    _measured,
++)
++from src.utils.logging_config import get_logger
++
++logger = get_logger(__name__)
++
++#: The API this client speaks, under the server's base URL.
++API_PATH = "/vault/v1"
++API_VERSION = 1
++
++#: The limits until `status` has answered (R6).
++DEFAULT_LIMITS = {"max_body_bytes": 1024 * 1024, "max_items": 200, "max_tokens": 1000}
++
++#: Attempts per request, and what is tried again (R4).
++ATTEMPTS = 3
++RETRIED_STATUSES = frozenset({502, 503, 504})
++#: Seconds before the second and third attempts when the answer names none.
++BACKOFF_SECONDS = (0.5, 1.0)
++#: The longest `Retry-After` honoured.
++MAX_RETRY_AFTER_SECONDS = 2.0
++
++#: The `status` label of a request that got no answer.
++TRANSPORT = "transport"
++
++ACCESS_READ_WRITE = "read-write"
++
++_TOKEN = re.compile("^" + token_format.UUID_PATTERN + "$")
++
++
++class VaultRefused(PiiUnavailable):
++    """The vault refused this service's token (401) or its access (403).
++    PiiUnavailable like any outage, so a packet retries rather than carries
++    on; boot reports it as an error first (R7)."""
++
++    def __init__(self, message: str, status: int):
++        super().__init__(message)
++        self.status = status
++
++
++def _record(operation: str, status) -> None:
++    from src.utils import metrics
++
++    metrics.record_pii_vault_response(operation, str(status))
++
++
++def _dumps(document) -> bytes:
++    try:
++        return json.dumps(document, ensure_ascii=False, separators=(",", ":"),
++                          allow_nan=False).encode("utf-8")
++    except ValueError:
++        raise PiiIntegrityError("a value is not JSON (NaN or Infinity), so the vault cannot "
++                                "store it") from None
++
++
++def _contract(operation: str, what: str) -> PiiUnavailable:
++    return PiiUnavailable(f"the vault answered {operation} with {what}, which its API version "
++                          f"{API_VERSION} does not allow: a version mismatch")
++
++
++def _chunks(values: list, size: int):
++    for start in range(0, len(values), max(1, size)):
++        yield values[start:start + max(1, size)]
++
++
++def base_url_problem(url: str) -> Optional[str]:
++    """Why PII_VAULT_URL cannot be used, or None."""
++    parts = urlsplit(url)
++    if parts.scheme not in ("http", "https") or not parts.netloc:
++        return "it is not an http or https URL"
++    if parts.query or parts.fragment:
++        return "it has a query or a fragment"
++    if parts.path.rstrip("/").endswith(("/vault", API_PATH)):
++        return f"it names the API path: give the server's base URL; the client adds {API_PATH}"
++    return None
++
++
++class RemoteVault:
++    """The vault, over samadhaan-db-mcp's vault API."""
++
++    name = "remote"
++
++    def __init__(self, url: str, token: str, timeout: float = 10.0, *, transport=None,
++                 sleep: Callable[[float], None] = time.sleep):
++        problem = base_url_problem(url)
++        if problem:
++            raise PiiUnavailable(f"PII_VAULT_URL cannot be used: {problem}")
++        if not token:
++            raise PiiUnavailable("PII_VAULT=remote needs PII_VAULT_TOKEN")
++        self.url = url.rstrip("/")
++        self._base = self.url + API_PATH
++        self._client = httpx.Client(transport=transport, timeout=httpx.Timeout(timeout),
++                                    trust_env=False,
++                                    headers={"Authorization": f"Bearer {token}",
++                                             "Accept": "application/json"})
++        self._sleep = sleep
++        self._lock = threading.Lock()
++        self._limits = dict(DEFAULT_LIMITS)
++        self._status: Optional[dict] = None
++
++    def __repr__(self) -> str:
++        return f"RemoteVault(url={self.url!r})"
++
++    # -- the exchange -------------------------------------------------------------
++
++    def _request(self, operation: str, method: str, route: str, body=None,
++                 attempts: int = ATTEMPTS) -> dict:
++        """The JSON object of a 200 answer, after the retries (R4); raises as
++        R5 says otherwise."""
++        url = f"{self._base}/{route}"
++        content = _dumps(body) if body is not None else None
++        headers = {"Content-Type": "application/json"} if content is not None else None
++        for attempt in range(1, attempts + 1):
++            try:
++                response = self._client.request(method, url, content=content, headers=headers)
++            except httpx.TransportError as error:
++                _record(operation, TRANSPORT)
++                if attempt >= attempts:
++                    raise PiiUnavailable(f"the vault did not answer {operation} "
++                                         f"({type(error).__name__})") from None
++                self._sleep(BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS)) - 1])
++                continue
++            _record(operation, response.status_code)
++            if response.status_code in RETRIED_STATUSES and attempt < attempts:
++                self._sleep(self._wait(response, attempt))
++                continue
++            return self._answer(operation, response)
++        raise PiiUnavailable(f"the vault did not answer {operation}")  # not reached
++
++    @staticmethod
++    def _wait(response, attempt: int) -> float:
++        given = (response.headers.get("retry-after") or "").strip()
++        try:
++            seconds = float(given)
++        except ValueError:
++            return BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS)) - 1]
++        return max(0.0, min(seconds, MAX_RETRY_AFTER_SECONDS))
++
++    @staticmethod
++    def _error_of(response) -> str:
++        """The answer's error code, never its detail."""
++        try:
++            document = response.json()
++        except ValueError:
++            return "no error code"
++        code = document.get("error") if isinstance(document, dict) else None
++        return code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", code) \
++            else "no error code"
++
++    def _answer(self, operation: str, response) -> dict:
++        status = response.status_code
++        if status == 200:
++            try:
++                document = response.json()
++            except ValueError:
++                raise _contract(operation, "a body that is not JSON") from None
++            if not isinstance(document, dict):
++                raise _contract(operation, "a body that is not a JSON object")
++            return document
++        code = self._error_of(response)
++        if status in (401, 403):
++            logger.error("The PII vault refused this service", operation=operation,
++                         status=status, error=code)
++            raise VaultRefused(f"the vault refused {operation} with {status} ({code}): check "
++                               f"PII_VAULT_TOKEN and this service's access", status)
++        if status in (400, 413, 422):
++            reasons = ""
++            if status == 422:
++                try:
++                    items = response.json().get("items") or []
++                    reasons = "; " + ", ".join(
++                        f"item {int(item['index'])}: {item['reason']}" for item in items[:10]
++                        if re.fullmatch(r"[a-z_]{1,20}", str(item.get("reason"))))
++                except (ValueError, TypeError, KeyError, AttributeError):
++                    reasons = ""
++            raise PiiIntegrityError(f"the vault refused {operation} with {status} "
++                                    f"({code}{reasons})")
++        raise PiiUnavailable(f"the vault could not {operation} ({status} {code})")
++
++    # -- status -------------------------------------------------------------------
++
++    def status(self, attempts: int = ATTEMPTS) -> dict:
++        """GET status: the caller, its access, readiness, encryption and
++        limits. Keeps the limits for the batches (R6) and the encryption for
++        /health (R8)."""
++        document = self._request("check", "GET", "status", attempts=attempts)
++        limits = document.get("limits")
++        if (document.get("api") != API_VERSION or not isinstance(document.get("ready"), bool)
++                or not isinstance(document.get("access"), str)
++                or not isinstance(document.get("encryption"), str)
++                or not isinstance(limits, dict)):
++            raise _contract("check", "a status")
++        known = {}
++        for name in DEFAULT_LIMITS:
++            value = limits.get(name)
++            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
++                raise _contract("check", f"a limit {name} that is not a positive number")
++            known[name] = value
++        with self._lock:
++            self._limits = known
++            self._status = dict(document)
++        return document
++
++    def last_status(self) -> Optional[dict]:
++        """The last status answer, or None before one."""
++        with self._lock:
++            return dict(self._status) if self._status is not None else None
++
++    def limits(self) -> dict:
++        with self._lock:
++            return dict(self._limits)
++
++    def check(self) -> None:
++        """Raise PiiUnavailable while the vault does not answer, refuses
++        this service, or is not ready."""
++        with _measured("check"):
++            document = self.status()
++            if not document["ready"]:
++                raise PiiUnavailable("the vault answers, but is not ready yet")
++
++    # -- the Vault interface -----------------------------------------------------------
++
++    def put(self, ref_id: str, sid: Optional[str], items: list) -> list:
++        """An Entry for each Item, in order: the row the packet already has
++        for the value, or a new one."""
++        _bounded(ref_id, MAX_REF_ID, "a refId")
++        _bounded(sid, MAX_SID, "a SID")
++        for item in items:
++            _check_item(item)
++        if not items:
++            return []
++        with _measured("put"):
++            entries: list = []
++            for batch, sent in self._item_batches(ref_id, sid, items):
++                document = self._request("put", "POST", "store",
++                                         {"ref_id": ref_id, "sid": sid, "items": sent})
++                answered = document.get("entries")
++                if not isinstance(answered, list) or len(answered) != len(batch):
++                    raise _contract("put", "a number of entries other than the items sent")
++                for item, answer in zip(batch, answered):
++                    token, field_name, tool_field_name = self._labels("put", answer)
++                    entries.append(Entry(token=token, ref_id=ref_id, sid=sid,
++                                         field_name=field_name,
++                                         tool_field_name=tool_field_name, value=item.value))
++            return entries
++
++    def _item_batches(self, ref_id: str, sid: Optional[str], items: list):
++        """(items, their JSON) in batches within max_items and max_body_bytes."""
++        limits = self.limits()
++        envelope = len(_dumps({"ref_id": ref_id, "sid": sid, "items": []}))
++        batch, sent, size = [], [], envelope
++        for item in items:
++            document = {"value": item.value, "field_name": item.field_name,
++                        "tool_field_name": item.tool_field_name}
++            # The item's JSON, and the comma before the next.
++            length = len(_dumps(document)) + 1
++            if envelope + length > limits["max_body_bytes"]:
++                raise PiiIntegrityError("a value is too long for one request to the vault "
++                                        "(max_body_bytes)")
++            if batch and (len(batch) >= limits["max_items"]
++                          or size + length > limits["max_body_bytes"]):
++                yield batch, sent
++                batch, sent, size = [], [], envelope
++            batch.append(item)
++            sent.append(document)
++            size += length
++        if batch:
++            yield batch, sent
++
++    @staticmethod
++    def _labels(operation: str, answer) -> tuple:
++        if not isinstance(answer, dict):
++            raise _contract(operation, "an entry that is not an object")
++        token = answer.get("token")
++        field_name = answer.get("field_name")
++        tool_field_name = answer.get("tool_field_name")
++        if not isinstance(token, str) or not _TOKEN.match(token):
++            raise _contract(operation, "a token that is not a lower-case UUID version 4")
++        if not isinstance(tool_field_name, str):
++            raise _contract(operation, "an entry without its tool_field_name")
++        if field_name not in token_format.FIELD_NAMES:
++            raise PiiIntegrityError(f"the vault row of token {token} has a field_name this "
++                                    f"service does not know")
++        return token, field_name, tool_field_name
++
++    def _read(self, operation: str, body: dict) -> list:
++        document = self._request(operation, "POST", "read", body)
++        rows = document.get("rows")
++        if not isinstance(rows, list):
++            raise _contract(operation, "a read without its rows")
++        entries = []
++        for row in rows:
++            token, field_name, tool_field_name = self._labels(operation, row)
++            error = row.get("error")
++            if error is not None:
++                reason = (error if isinstance(error, str) and re.fullmatch(r"[a-z_]{1,40}", error)
++                          else "an error")
++                raise PiiIntegrityError(f"the vault row of token {token} cannot be read "
++                                        f"({reason})")
++            value_json = row.get("value_json")
++            if not isinstance(value_json, str):
++                raise _contract(operation, "a row without its value")
++            try:
++                value = json.loads(value_json)
++            except ValueError:
++                raise PiiIntegrityError(f"the vault row of token {token} holds a value that "
++                                        f"is not JSON") from None
++            ref_id, sid = row.get("ref_id"), row.get("sid")
++            if not isinstance(ref_id, str) or not (sid is None or isinstance(sid, str)):
++                raise _contract(operation, "a row without its refId")
++            entries.append(Entry(token=token, ref_id=ref_id, sid=sid, field_name=field_name,
++                                 tool_field_name=tool_field_name, value=value))
++        return entries
++
++    def get(self, ref_id: str, tokens) -> dict:
++        """{token: Entry} for those of `tokens` that are rows of `ref_id`."""
++        wanted = [token for token in dict.fromkeys(tokens)
++                  if isinstance(token, str) and _TOKEN.match(token)]
++        if not wanted:
++            return {}
++        with _measured("get"):
++            found: dict = {}
++            for chunk in _chunks(wanted, self.limits()["max_tokens"]):
++                for entry in self._read("get", {"ref_id": ref_id, "tokens": chunk}):
++                    if entry.ref_id == ref_id:
++                        found[entry.token] = entry
++            return found
++
++    def entries(self, ref_id: str) -> list:
++        """Every row of `ref_id`, oldest first."""
++        with _measured("entries"):
++            return self._read("entries", {"ref_id": ref_id})
++
++    def find(self, *, ref_id: Optional[str] = None, sid: Optional[str] = None) -> list:
++        """Every row of a packet, by its refId or by its SID."""
++        if ref_id is None and sid is None:
++            return []
++        with _measured("find"):
++            if ref_id is not None:
++                rows = self._read("find", {"ref_id": ref_id})
++                return [row for row in rows if sid is None or row.sid == sid]
++            return self._read("find", {"sid": sid})
++
++    def exists(self, tokens) -> set:
++        """Those of `tokens` that are a row of any packet."""
++        wanted = [token for token in dict.fromkeys(tokens)
++                  if isinstance(token, str) and _TOKEN.match(token)]
++        if not wanted:
++            return set()
++        with _measured("exists"):
++            found: set = set()
++            for chunk in _chunks(wanted, self.limits()["max_tokens"]):
++                document = self._request("exists", "POST", "exists", {"tokens": chunk})
++                existing = document.get("existing")
++                if not isinstance(existing, list) or not all(isinstance(token, str)
++                                                             for token in existing):
++                    raise _contract("exists", "an answer without its existing tokens")
++                found |= set(existing) & set(chunk)
++            return found
++
++    def close(self) -> None:
++        self._client.close()
+diff --git a/src/pii/settings.py b/src/pii/settings.py
+index 8fab329..033a35d 100644
+--- a/src/pii/settings.py
++++ b/src/pii/settings.py
+@@ -2,10 +2,21 @@
+ The PII layer's settings (PII_VAULT_PLAN.md 5.11), read at call time like
+ every other switch in this service.
+ 
+-PII_VAULT         off (default), memory or mysql. `off` is today's behaviour
+-                  and the kill switch; `memory` is for tests and Mac runs;
+-                  `mysql` for stage.
+-PII_VAULT_DB_URI  The vault database, e.g.
++PII_VAULT         off (default), memory, mysql or remote. `off` is today's
++                  behaviour and the kill switch; `memory` is for tests and
++                  Mac runs; `mysql` writes the vault table itself (stage,
++                  until it reads through samadhaan-db-mcp); `remote` calls
++                  samadhaan-db-mcp's vault API (PII_VAULT_REMOTE_PLAN.md),
++                  and needs none of the database, key or HSM settings below.
++PII_VAULT_URL     remote: samadhaan-db-mcp's base URL, e.g.
++                  http://<host>:8080, the host AGENT_MCP_SERVERS names for
++                  its /mcp. The client adds /vault/v1. Never through a proxy.
++PII_VAULT_TOKEN   remote: this service's vault token, from a Secret; not the
++                  token sent to /mcp (SAMADHAAN_DB_MCP_TOKEN).
++PII_VAULT_TIMEOUT_SECONDS
++                  remote: the deadline of one request to the vault, 10 by
++                  default.
++PII_VAULT_DB_URI  mysql: the vault database, e.g.
+                   mysql+pymysql://<user>:<password>@<host>/evidence_store.
+                   The engine adds charset=utf8mb4.
+ PII_ENCRYPTION    off: rows are written as `plain::<JSON>`, the unencrypted
+@@ -38,6 +49,9 @@ import re
+ from pathlib import Path
+ 
+ ENV_VAULT = "PII_VAULT"
++ENV_VAULT_URL = "PII_VAULT_URL"
++ENV_VAULT_TOKEN = "PII_VAULT_TOKEN"
++ENV_VAULT_TIMEOUT = "PII_VAULT_TIMEOUT_SECONDS"
+ ENV_VAULT_DB_URI = "PII_VAULT_DB_URI"
+ ENV_ENCRYPTION = "PII_ENCRYPTION"
+ ENV_KEY_DB_URI = "PII_KEY_DB_URI"
+@@ -53,7 +67,10 @@ ENV_FIELDS_FILE = "PII_FIELDS_FILE"
+ VAULT_OFF = "off"
+ VAULT_MEMORY = "memory"
+ VAULT_MYSQL = "mysql"
+-VAULT_MODES = (VAULT_OFF, VAULT_MEMORY, VAULT_MYSQL)
++VAULT_REMOTE = "remote"
++VAULT_MODES = (VAULT_OFF, VAULT_MEMORY, VAULT_MYSQL, VAULT_REMOTE)
++
++DEFAULT_VAULT_TIMEOUT_SECONDS = 10.0
+ 
+ ENCRYPTION_OFF = "off"
+ ENCRYPTION_UID_SECURITY = "uid-security"
+@@ -76,14 +93,49 @@ def vault_mode() -> str:
+ 
+ 
+ def enabled() -> bool:
+-    """Whether a vault is configured: PII_VAULT is memory or mysql."""
+-    return vault_mode() in (VAULT_MEMORY, VAULT_MYSQL)
++    """Whether a vault is configured: PII_VAULT is memory, mysql or remote."""
++    return vault_mode() in (VAULT_MEMORY, VAULT_MYSQL, VAULT_REMOTE)
+ 
+ 
+ def vault_uri() -> str:
+     return (os.environ.get(ENV_VAULT_DB_URI) or "").strip()
+ 
+ 
++def vault_url() -> str:
++    return (os.environ.get(ENV_VAULT_URL) or "").strip()
++
++
++def vault_token() -> str:
++    return (os.environ.get(ENV_VAULT_TOKEN) or "").strip()
++
++
++def vault_timeout_raw() -> str:
++    return (os.environ.get(ENV_VAULT_TIMEOUT) or "").strip()
++
++
++def vault_timeout_seconds() -> float:
++    """PII_VAULT_TIMEOUT_SECONDS; the default when unset or not a positive
++    number (boot validation refuses the latter)."""
++    try:
++        value = float(vault_timeout_raw() or DEFAULT_VAULT_TIMEOUT_SECONDS)
++    except ValueError:
++        return DEFAULT_VAULT_TIMEOUT_SECONDS
++    return value if value > 0 else DEFAULT_VAULT_TIMEOUT_SECONDS
++
++
++#: What PII_VAULT=remote must not hold: the vault service alone holds the
++#: vault's and the keys' logins and the HSM's PIN (R7).
++REMOTE_REFUSED = (ENV_VAULT_DB_URI, ENV_KEY_DB_URI, ENV_HSM_SLOT_PIN)
++#: What PII_VAULT=remote ignores (R7).
++REMOTE_IGNORED = (ENV_ENCRYPTION, ENV_KEY_POOL, ENV_HASH_KEY_INDEX, ENV_KEY_HSM,
++                  ENV_HSM_LIB_PATH, ENV_HSM_SLOT_ID, ENV_HSM_KEY_LABEL)
++
++
++def set_names(names) -> list:
++    """Those of `names` that are set."""
++    return [name for name in names if (os.environ.get(name) or "").strip()]
++
++
+ def encryption() -> str:
+     return (os.environ.get(ENV_ENCRYPTION) or "").strip().lower() or ENCRYPTION_OFF
+ 
+diff --git a/src/pii/values.py b/src/pii/values.py
+new file mode 100644
+index 0000000..d8273c1
+--- /dev/null
++++ b/src/pii/values.py
+@@ -0,0 +1,22 @@
++"""
++A value's canonical JSON (PII_VAULT_REMOTE_PLAN.md R2): the one form two
++copies of a value are compared in, here and in the vault.
++
++    json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
++
++Sorted keys, no spaces, UTF-8 without escaping. The vault stores this text
++and computes value_hash over it, so within one packet two values with the
++same canonical JSON are one row with one token: the ledger groups the values
++it holds exactly as the table's (ref_id, value_hash) key does, without
++knowing value_hash, which is a keyed HMAC once values are encrypted. A tuple
++and a list, or an int and the same int parsed back, read the same.
++
++samadhaan-db-mcp's vault computes it with the same call; both repositories
++test the examples in tests/contract/vault_api.json.
++"""
++import json
++
++
++def canonical(value) -> str:
++    """The value's canonical JSON."""
++    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+diff --git a/src/pii/vault.py b/src/pii/vault.py
+index 3e8a729..3522deb 100644
+--- a/src/pii/vault.py
++++ b/src/pii/vault.py
+@@ -72,7 +72,10 @@ class Item:
+ 
+ @dataclass(frozen=True)
+ class Entry:
+-    """One vault row, its value read back."""
++    """One vault row, its value read back. `value_hash` is the row's, where
++    the vault knows it; nothing outside the vault reads it (the ledger finds
++    values by their canonical JSON, values.py), and a remote vault, whose
++    hash key stays in the service, leaves it empty."""
+ 
+     token: str
+     ref_id: str
+@@ -80,7 +83,7 @@ class Entry:
+     field_name: str
+     tool_field_name: str
+     value: Any
+-    value_hash: str
++    value_hash: Optional[str] = None
+ 
+ 
+ class Vault(Protocol):
+diff --git a/src/utils/metrics.py b/src/utils/metrics.py
+index 7d5cdf3..2141636 100644
+--- a/src/utils/metrics.py
++++ b/src/utils/metrics.py
+@@ -652,11 +652,18 @@ PII_UNRESOLVED_TOKENS = _counter(
+ PII_VAULT_ERRORS = _counter(
+     "agentic_resident_crm_pii_vault_errors_total",
+     "PII vault operations that failed, by operation (put, get, entries, "
+-    "check). A failure never produces plaintext: the tool call reads as an "
+-    "evidence gap, or the model call retries.",
++    "exists, find, check). A failure never produces plaintext: the tool call "
++    "reads as an evidence gap, or the model call retries.",
+     ("operation",),
+ )
+ 
++PII_VAULT_RESPONSES = _counter(
++    "agentic_resident_crm_pii_vault_responses_total",
++    "Answers of the remote PII vault (PII_VAULT=remote), one per HTTP attempt, "
++    "by operation and status: the HTTP status, or transport when no answer came.",
++    ("operation", "status"),
++)
++
+ PII_VAULT_DURATION = _histogram(
+     "agentic_resident_crm_pii_vault_seconds",
+     "Time spent in PII vault operations, by operation.",
+@@ -702,6 +709,11 @@ def record_pii_vault_error(operation: str) -> None:
+     PII_VAULT_ERRORS.labels(operation=operation).inc()
+ 
+ 
++@_never_raises
++def record_pii_vault_response(operation: str, status: str) -> None:
++    PII_VAULT_RESPONSES.labels(operation=operation, status=status).inc()
++
++
+ @_never_raises
+ def observe_pii_vault(operation: str, seconds: float) -> None:
+     PII_VAULT_DURATION.labels(operation=operation).observe(seconds)
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 83ad691..5000808 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -196,6 +196,9 @@ ISOLATED_ENV_VARS = (
+     # tokenized pack's packets reach for it, and the field list decides what
+     # a tool result becomes.
+     "PII_VAULT",
++    "PII_VAULT_URL",
++    "PII_VAULT_TOKEN",
++    "PII_VAULT_TIMEOUT_SECONDS",
+     "PII_VAULT_DB_URI",
+     "PII_ENCRYPTION",
+     "PII_KEY_DB_URI",
+@@ -462,3 +465,19 @@ def _stop_servers(started: list) -> None:
+     for server, thread in started:
+         server.should_exit = True
+         thread.join(timeout=10)
++
++
++@pytest.fixture
++def remote_vault(monkeypatch):
++    """PII_VAULT=remote against samadhaan-db-mcp's vault API faked in this
++    process (tests/fake_vault.py), served on a loopback port. Yields the
++    fake."""
++    from tests.fake_vault import FakeVault
++
++    fake = FakeVault()
++    url = fake.serve()
++    monkeypatch.setenv("PII_VAULT", "remote")
++    monkeypatch.setenv("PII_VAULT_URL", url)
++    monkeypatch.setenv("PII_VAULT_TOKEN", fake.token_of("packet_crm"))
++    yield fake
++    fake.stop()
+diff --git a/tests/contract/vault_api.json b/tests/contract/vault_api.json
+new file mode 100644
+index 0000000..d55cbe0
+--- /dev/null
++++ b/tests/contract/vault_api.json
+@@ -0,0 +1,1090 @@
++{
++  "description": "The PII vault API, version 1: every route's requests, responses and errors, in the order they were sent to samadhaan-db-mcp, with a fixed sequence of tokens. Recorded by `python -m samadhaan_db_mcp vault-contract <file>`; replayed by its tests/test_vault_contract.py, and by the callers' tests against their copies. \"<any>\" matches any value. See samadhaan-db-mcp's vault/contract.py for the form.",
++  "api": 1,
++  "base_path": "/vault/v1",
++  "replay": {
++    "encryption": "off",
++    "callers": {
++      "packet_crm": "read-write",
++      "samadhaan_api": "read"
++    },
++    "limits": {
++      "max_body_bytes": 16384,
++      "max_items": 5,
++      "max_tokens": 4,
++      "max_rows": 5
++    },
++    "tokens": [
++      "00000001-0000-4000-8000-000000000001",
++      "00000002-0000-4000-8000-000000000002",
++      "00000003-0000-4000-8000-000000000003",
++      "00000004-0000-4000-8000-000000000004",
++      "00000005-0000-4000-8000-000000000005",
++      "00000006-0000-4000-8000-000000000006",
++      "00000007-0000-4000-8000-000000000007",
++      "00000008-0000-4000-8000-000000000008",
++      "00000009-0000-4000-8000-000000000009",
++      "0000000a-0000-4000-8000-00000000000a",
++      "0000000b-0000-4000-8000-00000000000b",
++      "0000000c-0000-4000-8000-00000000000c"
++    ]
++  },
++  "exchanges": [
++    {
++      "name": "status, by a read-write caller",
++      "caller": "packet_crm",
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "packet_crm",
++        "access": "read-write",
++        "ready": true,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    },
++    {
++      "name": "status, by a read caller",
++      "caller": "samadhaan_api",
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "samadhaan_api",
++        "access": "read",
++        "ready": true,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    },
++    {
++      "name": "store three new values",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "रमेश कुमार",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local"
++          },
++          {
++            "value": {
++              "dob_day": 17,
++              "dob_month": 11,
++              "dob_year": 1987,
++              "dob_type": "VERIFIED"
++            },
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob"
++          },
++          {
++            "value": "9876543210",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "new": true
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "new": true
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "store a value the packet has, with other labels, and a new one",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "रमेश कुमार",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "new": false
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "store an item twice in one request, for a packet without a SID",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
++        "sid": null,
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "demo_get_name_history:names"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000005-0000-4000-8000-000000000005",
++            "field_name": "name",
++            "tool_field_name": "demo_get_name_history:names",
++            "new": true
++          },
++          {
++            "token": "00000005-0000-4000-8000-000000000005",
++            "field_name": "name",
++            "tool_field_name": "demo_get_name_history:names",
++            "new": false
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet by refId, oldest row first",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "value_json": "\"9876543210\""
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "value_json": "\"Asha Devi\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "read tokens of a packet: another packet's and one with no row are left out",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "tokens": [
++          "00000002-0000-4000-8000-000000000002",
++          "00000005-0000-4000-8000-000000000005",
++          "00000063-0000-4000-8000-000000000063"
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet by SID",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "sid": "S000111222333420260101101010"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "value_json": "\"9876543210\""
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "value_json": "\"Asha Devi\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet with no rows",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "no-rows-packet"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": []
++      }
++    },
++    {
++      "name": "exists: the tokens that are a row of any packet, in the order asked",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/exists",
++      "body": {
++        "tokens": [
++          "00000005-0000-4000-8000-000000000005",
++          "00000063-0000-4000-8000-000000000063",
++          "00000001-0000-4000-8000-000000000001"
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "existing": [
++          "00000005-0000-4000-8000-000000000005",
++          "00000001-0000-4000-8000-000000000001"
++        ]
++      }
++    },
++    {
++      "name": "read a packet with a row that cannot be read",
++      "caller": "samadhaan_api",
++      "setup": {
++        "unreadable": "00000003-0000-4000-8000-000000000003"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          },
++          {
++            "token": "00000002-0000-4000-8000-000000000002",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "date",
++            "tool_field_name": "demo_get_uid_status:dob",
++            "value_json": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++          },
++          {
++            "token": "00000003-0000-4000-8000-000000000003",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "mobile",
++            "tool_field_name": "demo_get_uid_status:mobile_number",
++            "error": "unreadable"
++          },
++          {
++            "token": "00000004-0000-4000-8000-000000000004",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "value_json": "\"Asha Devi\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "store, by a read caller",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 403,
++      "headers": {},
++      "response": {
++        "error": "forbidden",
++        "detail": "This caller's vault access is read; store needs read-write."
++      }
++    },
++    {
++      "name": "read without a token",
++      "caller": null,
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 401,
++      "headers": {
++        "www-authenticate": "Bearer realm=\"samadhaan-db-mcp\""
++      },
++      "response": {
++        "error": "unauthorized",
++        "detail": "Send Authorization: Bearer <your service's token>."
++      }
++    },
++    {
++      "name": "read with a token that is no vault caller's",
++      "caller": "unknown",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 401,
++      "headers": {
++        "www-authenticate": "Bearer realm=\"samadhaan-db-mcp\""
++      },
++      "response": {
++        "error": "unauthorized",
++        "detail": "Send Authorization: Bearer <your service's token>."
++      }
++    },
++    {
++      "name": "store refused items: nothing is stored",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "Name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": ""
++          },
++          {
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 422,
++      "headers": {},
++      "response": {
++        "error": "invalid_item",
++        "detail": "4 of 5 item(s) refused, so nothing was stored",
++        "items": [
++          {
++            "index": 1,
++            "reason": "field_name"
++          },
++          {
++            "index": 2,
++            "reason": "tool_field_name"
++          },
++          {
++            "index": 3,
++            "reason": "value"
++          },
++          {
++            "index": 4,
++            "reason": "too_long"
++          }
++        ]
++      }
++    },
++    {
++      "name": "read the packet whose items were refused",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "contract-packet-c"
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": []
++      }
++    },
++    {
++      "name": "store more items than max_items",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "value 0",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 1",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 2",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 3",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 4",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 5",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 413,
++      "headers": {},
++      "response": {
++        "error": "too_large",
++        "detail": "more than 5 items (VAULT_MAX_ITEMS)"
++      }
++    },
++    {
++      "name": "exists, with more tokens than max_tokens",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/exists",
++      "body": {
++        "tokens": [
++          "00000001-0000-4000-8000-000000000001",
++          "00000002-0000-4000-8000-000000000002",
++          "00000003-0000-4000-8000-000000000003",
++          "00000004-0000-4000-8000-000000000004",
++          "00000005-0000-4000-8000-000000000005"
++        ]
++      },
++      "status": 413,
++      "headers": {},
++      "response": {
++        "error": "too_large",
++        "detail": "more than 4 tokens (VAULT_MAX_TOKENS)"
++      }
++    },
++    {
++      "name": "store as many items as max_items",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "value 0",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 1",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 2",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 3",
++            "field_name": "name",
++            "tool_field_name": "text"
++          },
++          {
++            "value": "value 4",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "00000006-0000-4000-8000-000000000006",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "00000007-0000-4000-8000-000000000007",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "00000008-0000-4000-8000-000000000008",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "00000009-0000-4000-8000-000000000009",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          },
++          {
++            "token": "0000000a-0000-4000-8000-00000000000a",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "store a sixth row",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "contract-packet-c",
++        "sid": null,
++        "items": [
++          {
++            "value": "value 5",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "entries": [
++          {
++            "token": "0000000b-0000-4000-8000-00000000000b",
++            "field_name": "name",
++            "tool_field_name": "text",
++            "new": true
++          }
++        ]
++      }
++    },
++    {
++      "name": "read a packet with more rows than max_rows",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "contract-packet-c"
++      },
++      "status": 413,
++      "headers": {},
++      "response": {
++        "error": "too_large",
++        "detail": "the packet has more than 5 rows (VAULT_MAX_ROWS)"
++      }
++    },
++    {
++      "name": "store with a malformed refId",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "a/b",
++        "sid": null,
++        "items": []
++      },
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "ref_id must match ^[A-Za-z0-9_.:-]{1,128}$"
++      }
++    },
++    {
++      "name": "read with both a refId and a SID",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010"
++      },
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "send {\"ref_id\"}, {\"ref_id\", \"tokens\"} or {\"sid\"}"
++      }
++    },
++    {
++      "name": "exists with a token that is not a lower-case UUID version 4",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/exists",
++      "body": {
++        "tokens": [
++          "3B8F10A0-1BBB-4BCA-AF6A-6A1CCF7AF1AB"
++        ]
++      },
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "tokens[0] is not a token (a lower-case UUID version 4)"
++      }
++    },
++    {
++      "name": "store a body that is not JSON",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "raw": "{not json",
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "the body is not a UTF-8 JSON object (NaN and Infinity are refused)"
++      }
++    },
++    {
++      "name": "store a value of NaN",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "raw": "{\"ref_id\": \"x\", \"items\": [{\"value\": NaN, \"field_name\": \"name\", \"tool_field_name\": \"text\"}]}",
++      "status": 400,
++      "headers": {},
++      "response": {
++        "error": "invalid_request",
++        "detail": "the body is not a UTF-8 JSON object (NaN and Infinity are refused)"
++      }
++    },
++    {
++      "name": "read while the vault database is down",
++      "caller": "samadhaan_api",
++      "setup": {
++        "database": "down"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1"
++      },
++      "response": {
++        "error": "unavailable",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "read once the vault database is back",
++      "caller": "packet_crm",
++      "setup": {
++        "database": "up"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "tokens": [
++          "00000001-0000-4000-8000-000000000001"
++        ]
++      },
++      "status": 200,
++      "headers": {},
++      "response": {
++        "rows": [
++          {
++            "token": "00000001-0000-4000-8000-000000000001",
++            "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++            "sid": "S000111222333420260101101010",
++            "field_name": "name",
++            "tool_field_name": "demo_get_uid_status:name_local",
++            "value_json": "\"रमेश कुमार\""
++          }
++        ]
++      }
++    },
++    {
++      "name": "read while the vault database's breaker is open",
++      "caller": "samadhaan_api",
++      "setup": {
++        "breaker": "open"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1"
++      },
++      "response": {
++        "error": "breaker_open",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "read past the deadline: the statement finishes on its own",
++      "caller": "samadhaan_api",
++      "setup": {
++        "deadline": "passes"
++      },
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1"
++      },
++      "response": {
++        "error": "timed_out",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "store when no token is free after three attempts",
++      "caller": "packet_crm",
++      "setup": {
++        "tokens": "taken"
++      },
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "Ravi Kumar",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 500,
++      "headers": {},
++      "response": {
++        "error": "failed",
++        "detail": "no free token after 3 attempts"
++      }
++    },
++    {
++      "name": "status while the vault is not ready",
++      "caller": "samadhaan_api",
++      "setup": {
++        "vault": "not_ready"
++      },
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "samadhaan_api",
++        "access": "read",
++        "ready": false,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    },
++    {
++      "name": "read while the vault is not ready",
++      "caller": "samadhaan_api",
++      "method": "POST",
++      "path": "/vault/v1/read",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f"
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1",
++        "connection": "close"
++      },
++      "response": {
++        "error": "not_ready",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "store while the vault is not ready",
++      "caller": "packet_crm",
++      "method": "POST",
++      "path": "/vault/v1/store",
++      "body": {
++        "ref_id": "0f8c2a11-7b3e-4d2a-9c1e-5a6b7c8d9e0f",
++        "sid": "S000111222333420260101101010",
++        "items": [
++          {
++            "value": "Asha Devi",
++            "field_name": "name",
++            "tool_field_name": "text"
++          }
++        ]
++      },
++      "status": 503,
++      "headers": {
++        "retry-after": "1",
++        "connection": "close"
++      },
++      "response": {
++        "error": "not_ready",
++        "detail": "<any>"
++      }
++    },
++    {
++      "name": "status once the vault is ready again",
++      "caller": "packet_crm",
++      "setup": {
++        "vault": "ready"
++      },
++      "method": "GET",
++      "path": "/vault/v1/status",
++      "status": 200,
++      "headers": {},
++      "response": {
++        "api": 1,
++        "caller": "packet_crm",
++        "access": "read-write",
++        "ready": true,
++        "encryption": "off",
++        "version": "<any>",
++        "limits": {
++          "max_body_bytes": 16384,
++          "max_items": 5,
++          "max_tokens": 4,
++          "max_rows": 5
++        }
++      }
++    }
++  ],
++  "canonical_json": [
++    {
++      "value": "Asha Devi",
++      "canonical": "\"Asha Devi\""
++    },
++    {
++      "value": "रमेश कुमार",
++      "canonical": "\"रमेश कुमार\""
++    },
++    {
++      "value": "ஆஷா தேவி",
++      "canonical": "\"ஆஷா தேவி\""
++    },
++    {
++      "value": {
++        "dob_day": 17,
++        "dob_month": 11,
++        "dob_year": 1987,
++        "dob_type": "VERIFIED"
++      },
++      "canonical": "{\"dob_day\":17,\"dob_month\":11,\"dob_type\":\"VERIFIED\",\"dob_year\":1987}"
++    },
++    {
++      "value": 1987,
++      "canonical": "1987"
++    },
++    {
++      "value": 1.5,
++      "canonical": "1.5"
++    },
++    {
++      "value": true,
++      "canonical": "true"
++    },
++    {
++      "value": null,
++      "canonical": "null"
++    },
++    {
++      "value": "",
++      "canonical": "\"\""
++    },
++    {
++      "value": [
++        "DOC3001",
++        "DOC3002"
++      ],
++      "canonical": "[\"DOC3001\",\"DOC3002\"]"
++    },
++    {
++      "value": {
++        "b": [
++          1,
++          {
++            "d": 2,
++            "c": 1
++          }
++        ],
++        "a": "x"
++      },
++      "canonical": "{\"a\":\"x\",\"b\":[1,{\"c\":1,\"d\":2}]}"
++    },
++    {
++      "value": "quote \" backslash \\ newline \n tab \t",
++      "canonical": "\"quote \\\" backslash \\\\ newline \\n tab \\t\""
++    }
++  ]
++}
+diff --git a/tests/fake_vault.py b/tests/fake_vault.py
+new file mode 100644
+index 0000000..2147cc2
+--- /dev/null
++++ b/tests/fake_vault.py
+@@ -0,0 +1,433 @@
++"""
++samadhaan-db-mcp's vault API, faked in this process for the PII tests
++(PII_VAULT_REMOTE_PLAN.md R11).
++
++`FakeVault` answers the four routes from memory as the service does:
++storing values unencrypted (`plain`), with its callers and their access, its
++limits, its error codes and its detail texts. tests/contract/vault_api.json,
++a copy of samadhaan-db-mcp's contract file, is replayed against it in
++test_pii_remote.py, so a test that passes against the fake passes against
++the service.
++
++Two ways to reach it:
++
++- `fake.transport()`: an httpx.MockTransport, for a RemoteVault with no
++  socket (`RemoteVault(..., transport=fake.transport())`);
++- `fake.serve()`: a real HTTP/1.1 server on a loopback port, for the client
++  `pii.vault()` makes with PII_VAULT=remote, the proxy test and the
++  end-to-end runs. `fake.stop()` stops it.
++
++What a test can ask of it:
++
++- `fake.faults`: what the next requests get before they are answered, one
++  each: an HTTP status (an error body, `Retry-After: 0` with a 503), a dict
++  `{"status", "error", "retry_after", "body"}`, or "drop" (no answer);
++- `fake.setup(exchange["setup"])`: a contract exchange's setup, as the
++  service's replayer applies it (samadhaan-db-mcp's vault/contract.py).
++  `vault`, `database` and `unreadable` hold until changed: they are
++  `fake.ready`, `fake.database_up` and `fake.unreadable(token)`. `breaker`,
++  `deadline` and `tokens` hold for the next request alone: they are
++  `fake.next_request`, a set of "breaker_open", "deadline_passes" and
++  "tokens_taken". A setup the fake does not know is an error, so a contract
++  that gains one fails the replay instead of replaying it wrong;
++- `fake.requests`: (method, path, caller, body) of every request answered.
++"""
++import json
++import re
++import secrets
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from typing import Optional
++
++STORE = "/vault/v1/store"
++READ = "/vault/v1/read"
++EXISTS = "/vault/v1/exists"
++STATUS = "/vault/v1/status"
++
++REF_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
++TOKEN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
++FIELD_NAME = re.compile(r"^[a-z]{1,16}$")
++PRINTABLE = re.compile(r"^[\x20-\x7e]+$")
++
++DEFAULT_LIMITS = {"max_body_bytes": 1048576, "max_items": 200, "max_tokens": 1000,
++                  "max_rows": 10000}
++MAX_ENC_VALUE_CHARS = 4000
++PLAIN_PREFIX = "plain::"
++
++UNAUTHORIZED = {"error": "unauthorized",
++                "detail": "Send Authorization: Bearer <your service's token>."}
++WWW_AUTHENTICATE = 'Bearer realm="samadhaan-db-mcp"'
++
++#: The contract's setups that hold for one request: (key, value) -> the name
++#: in `FakeVault.next_request`.
++ONE_REQUEST_SETUPS = {("breaker", "open"): "breaker_open",
++                      ("deadline", "passes"): "deadline_passes",
++                      ("tokens", "taken"): "tokens_taken"}
++#: As the service answers a store that draws three taken tokens.
++MAX_TOKEN_ATTEMPTS = 3
++
++
++def canonical(value) -> str:
++    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
++
++
++class _Refused(Exception):
++    def __init__(self, status: int, code: str, detail: str, items=None, headers=None):
++        super().__init__(detail)
++        self.status, self.code, self.detail, self.items = status, code, detail, items
++        self.headers = headers or {}
++
++    def answer(self):
++        body = {"error": self.code, "detail": self.detail}
++        if self.items is not None:
++            body["items"] = self.items
++        return self.status, self.headers, body
++
++
++def _bad(detail: str) -> _Refused:
++    return _Refused(400, "invalid_request", detail)
++
++
++def _too_large(detail: str) -> _Refused:
++    return _Refused(413, "too_large", detail)
++
++
++class FakeVault:
++    """The vault API, in memory."""
++
++    def __init__(self, callers: Optional[dict] = None, limits: Optional[dict] = None,
++                 tokens=None):
++        #: {caller: (token, access)}.
++        self.callers = callers or {"packet_crm": (secrets.token_urlsafe(32), "read-write")}
++        self.limits = {**DEFAULT_LIMITS, **(limits or {})}
++        self._drawn = iter(tokens) if tokens is not None else None
++        self.rows: list = []
++        self._by_value: dict = {}
++        self._unreadable: set = set()
++        self.ready = True
++        self.database_up = True
++        #: Setups for the next request alone (ONE_REQUEST_SETUPS' names).
++        self.next_request: set = set()
++        #: Those of the request being answered.
++        self._once: frozenset = frozenset()
++        self.faults: list = []
++        self.requests: list = []
++        self._lock = threading.Lock()
++        self._server = None
++        self._thread = None
++
++    def token_of(self, caller: str = "packet_crm") -> str:
++        return self.callers[caller][0]
++
++    def unreadable(self, token: str) -> None:
++        """Make the row of `token` one that no longer decrypts."""
++        self._unreadable.add(token)
++
++    def setup(self, setup: Optional[dict]) -> None:
++        """Apply a contract exchange's `setup`, as the service's replayer
++        does: those for one request replace the last exchange's."""
++        self.next_request = set()
++        for key, value in (setup or {}).items():
++            if key == "vault" and value in ("ready", "not_ready"):
++                self.ready = value == "ready"
++            elif key == "database" and value in ("up", "down"):
++                self.database_up = value == "up"
++            elif key == "unreadable" and isinstance(value, str):
++                self.unreadable(value)
++            elif (key, value) in ONE_REQUEST_SETUPS:
++                self.next_request.add(ONE_REQUEST_SETUPS[(key, value)])
++            else:
++                raise ValueError(f"the fake vault does not know the contract's setup "
++                                 f"{key}: {value!r}; teach it as the service's replayer "
++                                 f"applies it")
++
++    def _new_token(self) -> str:
++        if self._drawn is not None:
++            return next(self._drawn)
++        import uuid
++
++        return str(uuid.uuid4())
++
++    # -- one request -------------------------------------------------------------
++
++    def handle(self, method: str, path: str, headers: dict, body: bytes):
++        """(status, headers, JSON body), or None to drop the connection."""
++        with self._lock:
++            # The setups for one request are this one's, whatever it gets.
++            self._once, self.next_request = frozenset(self.next_request), set()
++            if self.faults:
++                fault = self.faults.pop(0)
++                if fault == "drop":
++                    return None
++                if isinstance(fault, int):
++                    fault = {"status": fault}
++                status = fault["status"]
++                error = fault.get("error") or {400: "invalid_request", 401: "unauthorized",
++                                               403: "forbidden", 413: "too_large",
++                                               422: "invalid_item"}.get(status, "unavailable")
++                answer_headers = {}
++                if status == 503:
++                    answer_headers["Retry-After"] = str(fault.get("retry_after", "0"))
++                answer = fault.get("body", {"error": error, "detail": "a fault the test asked for"})
++                return status, answer_headers, answer
++            caller, access = self._caller(headers)
++            self.requests.append((method, path, caller, body))
++            if caller is None:
++                return 401, {"WWW-Authenticate": WWW_AUTHENTICATE}, dict(UNAUTHORIZED)
++            try:
++                return self._route(method, path, body, caller, access)
++            except _Refused as refused:
++                return refused.answer()
++
++    def _caller(self, headers: dict):
++        given = ""
++        for name, value in headers.items():
++            if name.lower() == "authorization":
++                given = value
++        scheme, _, token = given.strip().partition(" ")
++        if scheme.lower() != "bearer" or not token.strip():
++            return None, None
++        for caller, (known, access) in self.callers.items():
++            if secrets.compare_digest(known, token.strip()):
++                return caller, access
++        return None, None
++
++    def _route(self, method: str, path: str, body: bytes, caller: str, access: str):
++        routes = {STORE: "POST", READ: "POST", EXISTS: "POST", STATUS: "GET"}
++        if path not in routes:
++            return 404, {}, {"detail": "Not Found"}
++        if routes[path] != method:
++            return 405, {}, {"detail": "Method Not Allowed"}
++        if path == STORE and access != "read-write":
++            return 403, {}, {"error": "forbidden",
++                             "detail": f"This caller's vault access is {access}; store needs "
++                                       f"read-write."}
++        if path == STATUS:
++            return 200, {}, {"api": 1, "caller": caller, "access": access, "ready": self.ready,
++                             "encryption": "off", "version": "fake",
++                             "limits": dict(self.limits)}
++        if not self.ready:
++            raise _Refused(503, "not_ready", "the vault is not ready: the test made it so",
++                           headers={"Retry-After": "1", "Connection": "close"})
++        document = self._document(body)
++        if path == STORE:
++            return 200, {}, self._store(document, caller)
++        if path == READ:
++            return 200, {}, self._read(document)
++        return 200, {}, self._exists(document)
++
++    def _document(self, body: bytes) -> dict:
++        limit = self.limits["max_body_bytes"]
++        if len(body) > limit:
++            raise _too_large(f"the body is over {limit} bytes (VAULT_MAX_BODY_BYTES)")
++
++        def refuse(constant):
++            raise ValueError(constant)
++
++        try:
++            document = json.loads(body.decode("utf-8"), parse_constant=refuse)
++        except (UnicodeDecodeError, ValueError, RecursionError):
++            raise _bad("the body is not a UTF-8 JSON object (NaN and Infinity are "
++                       "refused)") from None
++        if not isinstance(document, dict):
++            raise _bad("the body is not a JSON object")
++        return document
++
++    def _database(self) -> None:
++        """A request's work on the vault database, as the service meets it:
++        the breaker open (it refuses before the database is tried), the
++        statement outlasting VAULT_REQUEST_TIMEOUT_SECONDS, or the database
++        down are each a 503 the caller retries."""
++        if "breaker_open" in self._once:
++            raise _Refused(503, "breaker_open", "the vault database's circuit breaker is open: "
++                                                "it failed three times in a row, and is tried "
++                                                "again after a minute",
++                           headers={"Retry-After": "1"})
++        if "deadline_passes" in self._once:
++            raise _Refused(503, "timed_out", "the vault did not answer within 8 seconds "
++                                             "(VAULT_REQUEST_TIMEOUT_SECONDS)",
++                           headers={"Retry-After": "1"})
++        if not self.database_up:
++            raise _Refused(503, "unavailable", "the vault could not read (OperationalError: "
++                                               "2003)", headers={"Retry-After": "1"})
++
++    @staticmethod
++    def _ref_id(value) -> str:
++        if not isinstance(value, str) or not REF_ID.match(value):
++            raise _bad(f"ref_id must match {REF_ID.pattern}")
++        return value
++
++    @staticmethod
++    def _sid(value, required: bool = False):
++        if value is None and not required:
++            return None
++        if not isinstance(value, str) or not PRINTABLE.match(value) or len(value) > 40:
++            raise _bad("sid must be 1 to 40 printable ASCII characters"
++                       + ("" if required else ", or null"))
++        return value
++
++    def _tokens(self, value) -> list:
++        if not isinstance(value, list):
++            raise _bad("tokens must be a list of tokens")
++        if len(value) > self.limits["max_tokens"]:
++            raise _too_large(f"more than {self.limits['max_tokens']} tokens (VAULT_MAX_TOKENS)")
++        for index, token in enumerate(value):
++            if not isinstance(token, str) or not TOKEN.match(token):
++                raise _bad(f"tokens[{index}] is not a token (a lower-case UUID version 4)")
++        return list(dict.fromkeys(value))
++
++    def _store(self, document: dict, caller: str) -> dict:
++        ref_id = self._ref_id(document.get("ref_id"))
++        sid = self._sid(document.get("sid"))
++        items = document.get("items")
++        if not isinstance(items, list):
++            raise _bad("items must be a list of items")
++        if len(items) > self.limits["max_items"]:
++            raise _too_large(f"more than {self.limits['max_items']} items (VAULT_MAX_ITEMS)")
++        for index, raw in enumerate(items):
++            if not isinstance(raw, dict):
++                raise _bad(f"items[{index}] is not an object")
++        problems = []
++        for index, raw in enumerate(items):
++            reason = None
++            if not isinstance(raw.get("field_name"), str) or not FIELD_NAME.match(raw["field_name"]):
++                reason = "field_name"
++            elif (not isinstance(raw.get("tool_field_name"), str)
++                  or not PRINTABLE.match(raw["tool_field_name"])
++                  or len(raw["tool_field_name"]) > 200):
++                reason = "tool_field_name"
++            elif "value" not in raw:
++                reason = "value"
++            elif len(PLAIN_PREFIX) + len(canonical(raw["value"])) > MAX_ENC_VALUE_CHARS:
++                reason = "too_long"
++            if reason:
++                problems.append({"index": index, "reason": reason})
++        if problems:
++            raise _Refused(422, "invalid_item", f"{len(problems)} of {len(items)} item(s) "
++                                                f"refused, so nothing was stored", items=problems)
++        if items:
++            # As the service, which reads its table only for a non-empty store.
++            self._database()
++        entries = []
++        for raw in items:
++            key = (ref_id, canonical(raw["value"]))
++            row = self._by_value.get(key)
++            new = row is None
++            if new:
++                if "tokens_taken" in self._once:
++                    # Every token the service draws is already a row's, so the
++                    # first new value finds none free; the drawn tokens go on
++                    # where they were.
++                    raise _Refused(500, "failed", f"no free token after {MAX_TOKEN_ATTEMPTS} "
++                                                  f"attempts")
++                row = {"token": self._new_token(), "ref_id": ref_id, "sid": sid,
++                       "field_name": raw["field_name"],
++                       "tool_field_name": raw["tool_field_name"],
++                       "value_json": canonical(raw["value"]), "created_by": caller}
++                self.rows.append(row)
++                self._by_value[key] = row
++            entries.append({"token": row["token"], "field_name": row["field_name"],
++                            "tool_field_name": row["tool_field_name"], "new": new})
++        return {"entries": entries}
++
++    def _row(self, row: dict) -> dict:
++        out = {key: row[key] for key in ("token", "ref_id", "sid", "field_name",
++                                         "tool_field_name")}
++        if row["token"] in self._unreadable:
++            out["error"] = "unreadable"
++        else:
++            out["value_json"] = row["value_json"]
++        return out
++
++    def _read(self, document: dict) -> dict:
++        sid_given = document.get("sid") is not None
++        ref_given = document.get("ref_id") is not None
++        tokens_given = document.get("tokens") is not None
++        if sid_given == ref_given or (sid_given and tokens_given):
++            raise _bad('send {"ref_id"}, {"ref_id", "tokens"} or {"sid"}')
++        if sid_given:
++            sid = self._sid(document["sid"], required=True)
++            matching = [row for row in self.rows if row["sid"] == sid]
++        else:
++            ref_id = self._ref_id(document["ref_id"])
++            tokens = set(self._tokens(document["tokens"])) if tokens_given else None
++            if tokens is not None and not tokens:
++                return {"rows": []}
++            matching = [row for row in self.rows if row["ref_id"] == ref_id
++                        and (tokens is None or row["token"] in tokens)]
++        self._database()
++        limit = self.limits["max_rows"]
++        if len(matching) > limit:
++            raise _too_large(f"the packet has more than {limit} rows (VAULT_MAX_ROWS)")
++        return {"rows": [self._row(row) for row in matching]}
++
++    def _exists(self, document: dict) -> dict:
++        tokens = self._tokens(document.get("tokens"))
++        if not tokens:
++            return {"existing": []}
++        self._database()
++        held = {row["token"] for row in self.rows}
++        return {"existing": [token for token in tokens if token in held]}
++
++    # -- reaching it ----------------------------------------------------------------
++
++    def transport(self):
++        """An httpx.MockTransport answering from this fake."""
++        import httpx
++
++        def answer(request):
++            handled = self.handle(request.method, request.url.path, dict(request.headers),
++                                  request.read())
++            if handled is None:
++                raise httpx.RemoteProtocolError("the fake vault dropped the connection",
++                                                request=request)
++            status, headers, body = handled
++            return httpx.Response(status, headers=headers,
++                                  content=json.dumps(body, ensure_ascii=False).encode("utf-8"))
++
++        return httpx.MockTransport(answer)
++
++    def serve(self) -> str:
++        """Serve on a free loopback port; returns the base URL."""
++        fake = self
++
++        class Handler(BaseHTTPRequestHandler):
++            protocol_version = "HTTP/1.1"
++
++            def _answer(self):
++                length = int(self.headers.get("Content-Length") or 0)
++                body = self.rfile.read(length) if length else b""
++                handled = fake.handle(self.command, self.path, dict(self.headers), body)
++                if handled is None:
++                    self.close_connection = True
++                    self.connection.shutdown(2)
++                    return
++                status, headers, document = handled
++                payload = json.dumps(document, ensure_ascii=False).encode("utf-8")
++                self.send_response(status)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Content-Length", str(len(payload)))
++                for name, value in headers.items():
++                    self.send_header(name, value)
++                self.end_headers()
++                self.wfile.write(payload)
++                if headers.get("Connection") == "close":
++                    self.close_connection = True
++
++            do_GET = _answer
++            do_POST = _answer
++
++            def log_message(self, *args):
++                return
++
++        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self._server.daemon_threads = True
++        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
++        self._thread.start()
++        return f"http://127.0.0.1:{self._server.server_address[1]}"
++
++    def stop(self) -> None:
++        if self._server is not None:
++            self._server.shutdown()
++            self._server.server_close()
++            self._server = None
+diff --git a/tests/test_pii_end_to_end.py b/tests/test_pii_end_to_end.py
+index 7c6d096..62d8c5a 100644
+--- a/tests/test_pii_end_to_end.py
++++ b/tests/test_pii_end_to_end.py
+@@ -3,8 +3,10 @@ An enu-demographic packet through the real graph with tokens on
+ (PII_VAULT_PLAN.md section 7, "The graph, end to end").
+ 
+ Only the model is scripted. The route, the graph, the deep agents, the tool
+-calls over MCP to the in-process tool server, the memory vault, the
+-checkpointer and the casebook contract all run. The model is the wrapped
++calls over MCP to the in-process tool server, the vault, the checkpointer and
++the casebook contract all run. Each test runs twice: over the memory vault,
++and over the remote vault against samadhaan-db-mcp's vault API faked in this
++process on a loopback port (PII_VAULT_REMOTE_PLAN.md, tests/fake_vault.py). The model is the wrapped
+ class `get_llm` would build, so it is given values while everything the
+ service keeps holds tokens.
+ """
+@@ -86,10 +88,20 @@ def _payload() -> dict:
+     }
+ 
+ 
++@pytest.fixture(params=["memory", "remote"])
++def vault_mode(request, monkeypatch):
++    """The vault the packet runs over."""
++    if request.param == "remote":
++        request.getfixturevalue("remote_vault")
++    else:
++        monkeypatch.setenv("PII_VAULT", "memory")
++    return request.param
++
++
+ @contextlib.contextmanager
+ def packet_run(tmp_path, monkeypatch, tool_server):
+-    """Run the packet; yields what it left behind: {"response", "storage",
+-    "model", "state", "checkpoint"}."""
++    """Run the packet over the vault PII_VAULT names; yields what it left
++    behind: {"response", "storage", "model", "state", "checkpoint"}."""
+     import src.core.checkpointer as checkpointer
+     import src.tools.tool_registry as tool_registry
+ 
+@@ -99,7 +111,7 @@ def packet_run(tmp_path, monkeypatch, tool_server):
+     monkeypatch.setenv("ENABLE_LOG_FETCHING", "false")
+     monkeypatch.setenv("RUNBOOK_MODE", "off")
+     monkeypatch.setenv("REJECTION_SERVICES_ENABLED", "enu-biometric,enu-demographic")
+-    monkeypatch.setenv("PII_VAULT", "memory")
++    assert pii.enabled(), "the test sets the vault first (vault_mode)"
+     monkeypatch.setenv("CHECKPOINT_BACKEND", "sqlite")
+     monkeypatch.setattr(checkpointer, "CHECKPOINT_DB_PATH", tmp_path / "checkpoints.db")
+     checkpointer.reset_checkpointer()
+@@ -144,7 +156,7 @@ def packet_run(tmp_path, monkeypatch, tool_server):
+ 
+ 
+ @pytest.fixture
+-def run(tmp_path, monkeypatch, tool_server):
++def run(tmp_path, monkeypatch, tool_server, vault_mode):
+     with packet_run(tmp_path, monkeypatch, tool_server) as result:
+         yield result
+ 
+@@ -203,7 +215,7 @@ def test_the_model_was_given_the_values(run):
+     assert "[[pii:" not in json.dumps([message.content for message in seen[2]])
+ 
+ 
+-def test_no_value_reaches_the_log_lines(tmp_path, monkeypatch, tool_server, caplog):
++def test_no_value_reaches_the_log_lines(tmp_path, monkeypatch, tool_server, caplog, vault_mode):
+     with caplog.at_level(logging.DEBUG), \
+             packet_run(tmp_path, monkeypatch, tool_server) as result:
+         assert result["response"]["status"] == "processed"
+@@ -219,7 +231,8 @@ def test_a_resumed_run_resolves_its_tokens_after_the_caches_are_cleared(run):
+     assert opened.detokenize(casebook["resolution"]["request"]) == SYNTHESIS["request"]
+ 
+ 
+-def test_a_casebook_that_cannot_be_checked_is_not_saved(tmp_path, monkeypatch, tool_server):
++def test_a_casebook_that_cannot_be_checked_is_not_saved(tmp_path, monkeypatch, tool_server,
++                                                        vault_mode):
+     """The vault out of reach at the final check: the request fails, as a
+     contract violation does, and no casebook is saved."""
+     def unavailable(*_args, **_kwargs):
+@@ -232,3 +245,19 @@ def test_a_casebook_that_cannot_be_checked_is_not_saved(tmp_path, monkeypatch, t
+     store = LocalFilesystemCasebookStorage(base_dir=str(tmp_path / "casebooks"))
+     assert store.load(F.REF) is None
+     assert store.load(F.REF, filename="status.json")["packet_status"]["status"] == "IN_PROGRESS"
++
++
++def test_the_vault_named_holds_the_packets_rows(run, vault_mode, request):
++    """The remote runs store and read through the API, not around it."""
++    from src.pii.remote import RemoteVault
++
++    if vault_mode == "memory":
++        assert pii.vault().name == "memory"
++        return
++    fake = request.getfixturevalue("remote_vault")
++    assert isinstance(pii.vault(), RemoteVault)
++    assert fake.rows and {row["ref_id"] for row in fake.rows} == {F.REF}
++    assert {row["created_by"] for row in fake.rows} == {"packet_crm"}
++    asked = {path for _method, path, _caller, _body in fake.requests}
++    assert {"/vault/v1/store", "/vault/v1/read"} <= asked
++    assert F.NAME in [json.loads(row["value_json"]) for row in fake.rows]
+diff --git a/tests/test_pii_ledger.py b/tests/test_pii_ledger.py
+index 3b52fe1..b8d78a7 100644
+--- a/tests/test_pii_ledger.py
++++ b/tests/test_pii_ledger.py
+@@ -331,3 +331,83 @@ def test_an_unrecognised_value_is_one_no_tool_returned(scope):
+     assert len(checked.unknown()) == 2
+     [finding] = checked.unrecognised()
+     assert finding.tool_field_name == "shape:uid" and finding.no_tool_returned_it
++
++
++# ======================================================================
++# Values found by their canonical JSON (PII_VAULT_REMOTE_PLAN.md R2)
++# ======================================================================
++
++class _VaultWithoutCodec:
++    """A vault as the remote one is: no codec, and entries without a
++    value_hash, whose hash key stays in the service."""
++
++    name = "no-codec"
++
++    def __init__(self):
++        from src.pii.vault import MemoryVault
++
++        self._inner = MemoryVault()
++        self.puts: list = []
++
++    @staticmethod
++    def _bare(entry):
++        from dataclasses import replace
++
++        return replace(entry, value_hash=None)
++
++    def put(self, ref_id, sid, items):
++        self.puts.append(list(items))
++        return [self._bare(entry) for entry in self._inner.put(ref_id, sid, items)]
++
++    def get(self, ref_id, tokens):
++        return {token: self._bare(entry)
++                for token, entry in self._inner.get(ref_id, tokens).items()}
++
++    def entries(self, ref_id):
++        return [self._bare(entry) for entry in self._inner.entries(ref_id)]
++
++    def exists(self, tokens):
++        return self._inner.exists(tokens)
++
++    def find(self, *, ref_id=None, sid=None):
++        return [self._bare(entry) for entry in self._inner.find(ref_id=ref_id, sid=sid)]
++
++    def check(self):
++        return None
++
++
++def test_the_ledger_needs_no_codec_and_no_value_hash():
++    vault = _VaultWithoutCodec()
++    assert not hasattr(vault, "codec")
++    scope = ledger.Scope(F.REF, F.SID, vault)
++
++    for tool, result in F.RESULTS.items():
++        tokenized = scope.tokenize(json.dumps(result, ensure_ascii=False), tool)
++        for value in F.PERSONAL:
++            assert value not in tokenized, (tool, value)
++        assert json.loads(scope.detokenize(tokenized)) == result
++    stored = sum(len(items) for items in vault.puts)
++
++    # A second scope of the packet, as on another pod, loads the rows and
++    # stores nothing again.
++    again = ledger.Scope(F.REF, F.SID, vault)
++    for tool, result in F.RESULTS.items():
++        again.tokenize(json.dumps(result, ensure_ascii=False), tool)
++    assert sum(len(items) for items in vault.puts) == stored
++
++
++def test_values_whose_canonical_json_matches_are_one_row():
++    vault = _VaultWithoutCodec()
++    scope = ledger.Scope(F.REF, F.SID, vault)
++
++    as_tuple = scope.token_for(("DOC3001", 1987), "docid", "text")
++    as_list = scope.token_for(["DOC3001", 1987], "docid", "text")
++    ordered = scope.token_for({"day": 17, "month": 11}, "date", "text")
++    reordered = scope.token_for({"month": 11, "day": 17}, "date", "text")
++    number = scope.token_for(1987, "date", "text")
++    text = scope.token_for("1987", "date", "text")
++
++    assert as_tuple.token == as_list.token
++    assert ordered.token == reordered.token
++    assert number.token != text.token, "a number and its text are two written forms"
++    assert len(vault.puts) == 4
+diff --git a/tests/test_pii_remote.py b/tests/test_pii_remote.py
+new file mode 100644
+index 0000000..f88bac1
+--- /dev/null
++++ b/tests/test_pii_remote.py
+@@ -0,0 +1,588 @@
++"""
++The remote vault (src/pii/remote.py, PII_VAULT_REMOTE_PLAN.md): RemoteVault
++against samadhaan-db-mcp's vault API, faked in this process
++(tests/fake_vault.py).
++
++- The fake is checked first: tests/contract/vault_api.json, a copy of
++  samadhaan-db-mcp's contract file, replayed against it exchange by exchange.
++- Then the vault contract of test_pii_vault.py that does not depend on the
++  backend, the retries (R4), every row of R5's table, the batches (R6), the
++  proxy left out (R3), the boot checks (R7), /health (R8) and the metric
++  (R9).
++- A live check against a running samadhaan-db-mcp, when PII_TEST_VAULT_URL
++  and PII_TEST_VAULT_TOKEN are set (R11); skipped otherwise.
++"""
++import json
++import logging
++import os
++import uuid
++
++import httpx
++import pytest
++
++from src import pii
++from src.pii.errors import PiiIntegrityError, PiiUnavailable
++from src.pii.remote import (
++    API_PATH,
++    BACKOFF_SECONDS,
++    DEFAULT_LIMITS,
++    RemoteVault,
++    VaultRefused,
++)
++from src.pii.values import canonical
++from src.pii.vault import Item
++from src.utils import metrics, paths
++from tests import pii_fixtures as F
++from tests.fake_vault import FakeVault
++
++CONTRACT = paths.REPO_ROOT / "tests" / "contract" / "vault_api.json"
++REF = F.REF
++OTHER = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
++HINDI = "रमेश कुमार"
++ANY = "<any>"
++
++
++def _contract() -> dict:
++    return json.loads(CONTRACT.read_text(encoding="utf-8"))
++
++
++def _remote(fake: FakeVault, caller: str = "packet_crm", sleeps=None) -> RemoteVault:
++    waits = sleeps if sleeps is not None else []
++    return RemoteVault("http://vault.test:8080", fake.token_of(caller),
++                       transport=fake.transport(), sleep=waits.append)
++
++
++@pytest.fixture
++def fake():
++    return FakeVault(callers={"packet_crm": ("w" * 43, "read-write"),
++                              "samadhaan_api": ("r" * 43, "read")})
++
++
++@pytest.fixture
++def vault(fake):
++    return _remote(fake)
++
++
++def _responses(operation: str, status: str) -> float:
++    return metrics.PII_VAULT_RESPONSES.labels(operation=operation, status=status)._value.get()
++
++
++# ======================================================================
++# The fake, against the contract (R11)
++# ======================================================================
++
++def _matches(expected, actual) -> bool:
++    if expected == ANY:
++        return True
++    if isinstance(expected, dict):
++        return (isinstance(actual, dict) and set(expected) == set(actual)
++                and all(_matches(expected[key], actual[key]) for key in expected))
++    if isinstance(expected, list):
++        return (isinstance(actual, list) and len(expected) == len(actual)
++                and all(_matches(one, other) for one, other in zip(expected, actual)))
++    return type(expected) is type(actual) and expected == actual
++
++
++def test_the_fake_answers_the_contract():
++    document = _contract()
++    replay = document["replay"]
++    callers = {caller: (f"{caller}-token-".ljust(43, "x"), access)
++               for caller, access in replay["callers"].items()}
++    fake = FakeVault(callers=callers, limits=replay["limits"], tokens=replay["tokens"])
++    client = httpx.Client(transport=fake.transport(), base_url="http://vault.test")
++    for exchange in document["exchanges"]:
++        fake.setup(exchange.get("setup"))
++        headers = {}
++        if exchange["caller"] == "unknown":
++            headers["Authorization"] = "Bearer " + "u" * 43
++        elif exchange["caller"] is not None:
++            headers["Authorization"] = f"Bearer {callers[exchange['caller']][0]}"
++        if exchange["method"] == "GET":
++            response = client.get(exchange["path"], headers=headers)
++        elif "raw" in exchange:
++            response = client.post(exchange["path"], content=exchange["raw"].encode(),
++                                   headers=headers)
++        else:
++            response = client.post(exchange["path"], json=exchange["body"], headers=headers)
++        assert response.status_code == exchange["status"], exchange["name"]
++        for name, value in exchange["headers"].items():
++            assert response.headers.get(name) == value, (exchange["name"], name)
++        assert _matches(exchange["response"], response.json()), (exchange["name"],
++                                                                response.json())
++
++
++def test_the_fake_refuses_a_setup_it_does_not_know(fake):
++    """A contract that gains a setup fails the replay until the fake learns
++    it, instead of replaying it wrong."""
++    with pytest.raises(ValueError, match="does not know the contract's setup keys"):
++        fake.setup({"keys": "missing"})
++
++
++@pytest.mark.parametrize("example", _contract()["canonical_json"],
++                         ids=lambda example: example["canonical"][:24])
++def test_the_canonical_json_is_the_services(example):
++    assert canonical(example["value"]) == example["canonical"]
++
++
++def test_the_contract_is_the_services_copy():
++    """The copy in samadhaan-db-mcp, when it is checked out beside this
++    repository, is byte for byte this one."""
++    theirs = paths.REPO_ROOT.parent / "samadhaan-db-mcp" / "tests" / "contract" / "vault_api.json"
++    if not theirs.exists():
++        pytest.skip("samadhaan-db-mcp is not checked out beside packet-CRM")
++    assert theirs.read_bytes() == CONTRACT.read_bytes()
++
++
++# ======================================================================
++# The vault contract, as test_pii_vault.py runs it on the other vaults
++# ======================================================================
++
++def test_the_same_value_gets_the_same_token(vault, fake):
++    [first] = vault.put(REF, F.SID, [Item("Asha Devi", "name", "demo_get_uid_status:name")])
++    [again] = vault.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    [other] = vault.put(REF, F.SID, [Item("ASHA DEVI", "name", "text")])
++
++    assert again.token == first.token and again.field_name == "name"
++    assert again.tool_field_name == "demo_get_uid_status:name"
++    assert other.token != first.token, "each written form has a token of its own"
++    assert len(fake.rows) == 2
++    assert first.value == "Asha Devi" and first.value_hash is None
++
++
++def test_packets_are_isolated(vault):
++    [mine] = vault.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    [theirs] = vault.put(OTHER, None, [Item("Asha Devi", "name", "text")])
++
++    assert mine.token != theirs.token
++    assert vault.get(REF, [theirs.token]) == {}
++    assert set(vault.get(REF, [mine.token, theirs.token])) == {mine.token}
++    assert [entry.token for entry in vault.entries(OTHER)] == [theirs.token]
++    assert vault.exists([mine.token, theirs.token, "not-a-token"]) == {mine.token, theirs.token}
++
++
++def test_a_packets_rows_are_found_by_refid_and_by_sid(vault):
++    stored = vault.put(REF, F.SID, [Item("Asha Devi", "name", "text"),
++                                    Item({"dob_day": 17, "dob_month": 11, "dob_year": 1987},
++                                         "date", "demo_get_uid_status:dob")])
++    vault.put(OTHER, "S000000000000020260101000000", [Item("x y z", "name", "text")])
++
++    tokens = {entry.token for entry in stored}
++    assert {entry.token for entry in vault.find(ref_id=REF)} == tokens
++    assert {entry.token for entry in vault.find(sid=F.SID)} == tokens
++    assert {entry.token for entry in vault.find(ref_id=REF, sid="another")} == set()
++    assert vault.find() == []
++
++
++def test_a_hindi_name_and_an_object_come_back_unchanged(vault, fake):
++    dob = {"dob_day": 17, "dob_month": 11, "dob_year": 1987, "dob_type": "VERIFIED"}
++    [name, date] = vault.put(REF, F.SID, [Item(HINDI, "name", "demo_get_uid_status:name_local"),
++                                          Item(dob, "date", "demo_get_uid_status:dob")])
++    read = {entry.token: entry.value for entry in vault.entries(REF)}
++    assert read == {name.token: HINDI, date.token: dob}
++    assert fake.rows[0]["value_json"] == f'"{HINDI}"'
++    assert fake.rows[0]["created_by"] == "packet_crm"
++
++
++def test_a_row_that_cannot_be_read_fails_the_read_and_names_no_value(vault, fake):
++    [good, bad] = vault.put(REF, F.SID, [Item("Asha Devi", "name", "text"),
++                                         Item("Ravi Kumar", "name", "text")])
++    fake.unreadable(bad.token)
++    for read in (lambda: vault.entries(REF), lambda: vault.get(REF, [bad.token])):
++        with pytest.raises(PiiIntegrityError) as raised:
++            read()
++        assert bad.token in str(raised.value) and "Ravi" not in str(raised.value)
++    assert vault.get(REF, [good.token])[good.token].value == "Asha Devi"
++
++
++def test_a_value_too_long_for_the_column_is_refused_and_not_retried(vault, fake):
++    with pytest.raises(PiiIntegrityError, match="422 .*too_long"):
++        vault.put(REF, F.SID, [Item("x" * 4000, "name", "text")])
++    assert fake.rows == [] and len(fake.requests) == 1
++
++
++def test_an_unknown_field_name_is_refused_before_any_request(vault, fake):
++    with pytest.raises(PiiIntegrityError):
++        vault.put(REF, F.SID, [Item("x", "surname", "text")])
++    assert fake.requests == []
++
++
++def test_the_ledger_runs_over_the_remote_vault(vault):
++    from src.pii import ledger
++
++    scope = ledger.Scope(F.REF, F.SID, vault)
++    for tool, result in F.RESULTS.items():
++        tokenized = scope.tokenize(json.dumps(result, ensure_ascii=False), tool)
++        for value in F.PERSONAL:
++            assert value not in tokenized, (tool, value)
++        assert json.loads(scope.detokenize(tokenized)) == result
++    # Another pod's scope reads the same rows back through the API.
++    again = ledger.Scope(F.REF, F.SID, vault)
++    tokenized = again.tokenize(json.dumps(F.UID_STATUS, ensure_ascii=False),
++                               "demo_get_uid_status")
++    assert json.loads(again.detokenize(tokenized)) == F.UID_STATUS
++
++
++# ======================================================================
++# Retries (R4)
++# ======================================================================
++
++def test_a_503_then_a_200_is_retried_honouring_retry_after(fake):
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    fake.faults = [{"status": 503, "retry_after": "1.5", "error": "not_ready"}]
++    [entry] = vault.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    assert entry.token and sleeps == [1.5]
++
++
++def test_retry_after_is_honoured_up_to_two_seconds(fake):
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    fake.faults = [{"status": 503, "retry_after": "30"}, 502]
++    vault.entries(REF)
++    assert sleeps == [2.0, BACKOFF_SECONDS[1]]
++
++
++def test_a_dropped_connection_is_retried(fake):
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    fake.faults = ["drop"]
++    before = _responses("entries", "transport")
++    assert vault.entries(REF) == []
++    assert sleeps == [BACKOFF_SECONDS[0]]
++    assert _responses("entries", "transport") == before + 1
++
++
++def test_three_attempts_then_it_gives_up(fake):
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    fake.faults = [503, 504, 503]
++    before = _responses("put", "503")
++    with pytest.raises(PiiUnavailable, match="could not put .503 unavailable"):
++        vault.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    assert len(sleeps) == 2 and fake.rows == []
++    assert _responses("put", "503") == before + 2
++
++
++def test_a_vault_that_never_answers_is_unavailable(fake):
++    vault = _remote(fake, sleeps=[])
++    fake.faults = ["drop", "drop", "drop"]
++    with pytest.raises(PiiUnavailable, match="did not answer get"):
++        vault.get(REF, [str(uuid.uuid4())])
++
++
++def test_a_timeout_is_retried_then_unavailable():
++    def slow(request):
++        raise httpx.ReadTimeout("timed out", request=request)
++
++    vault = RemoteVault("http://vault.test", "t" * 43, transport=httpx.MockTransport(slow),
++                        sleep=[].append)
++    with pytest.raises(PiiUnavailable, match="ReadTimeout"):
++        vault.entries(REF)
++
++
++@pytest.mark.parametrize("setup", [{"breaker": "open"}, {"deadline": "passes"}],
++                         ids=["breaker_open", "timed_out"])
++def test_an_open_breaker_or_a_missed_deadline_is_retried_and_the_retry_reads(fake, setup):
++    """The contract's 503 `breaker_open` and `timed_out`, for one request:
++    the retry, a second later, reads the packet."""
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    [stored] = vault.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    fake.setup(setup)
++    before = _responses("entries", "503")
++    assert [entry.token for entry in vault.entries(REF)] == [stored.token]
++    assert sleeps == [1.0]
++    assert _responses("entries", "503") == before + 1
++
++
++# ======================================================================
++# Answers mapped to errors (R5)
++# ======================================================================
++
++@pytest.mark.parametrize("status", [401, 403])
++def test_a_refused_token_or_access_is_unavailable_and_logged(fake, caplog, status):
++    vault = _remote(fake, sleeps=[])
++    fake.faults = [status]
++    with caplog.at_level(logging.ERROR), pytest.raises(VaultRefused) as raised:
++        vault.entries(REF)
++    assert isinstance(raised.value, PiiUnavailable) and raised.value.status == status
++    assert "refused this service" in caplog.text and str(status) in caplog.text
++    assert len(fake.requests) == 0, "never retried"
++
++
++def test_a_read_callers_store_is_refused(fake):
++    reader = _remote(fake, caller="samadhaan_api")
++    with pytest.raises(VaultRefused, match="403"):
++        reader.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++
++
++@pytest.mark.parametrize("status", [400, 413, 422])
++def test_a_request_the_vault_refuses_is_an_integrity_error_never_retried(fake, status):
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    fake.faults = [status]
++    with pytest.raises(PiiIntegrityError, match=str(status)):
++        vault.entries(REF)
++    assert sleeps == []
++
++
++def test_a_500_is_unavailable(fake):
++    vault = _remote(fake, sleeps=[])
++    fake.faults = [{"status": 500, "error": "failed"}]
++    with pytest.raises(PiiUnavailable, match="500 failed"):
++        vault.entries(REF)
++
++
++def test_a_store_with_no_free_token_is_unavailable_and_not_retried(fake):
++    """The contract's 500 `failed`: the store is not tried again, and
++    nothing is stored."""
++    sleeps = []
++    vault = _remote(fake, sleeps=sleeps)
++    fake.setup({"tokens": "taken"})
++    with pytest.raises(PiiUnavailable, match="500 failed"):
++        vault.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    assert sleeps == [] and len(fake.requests) == 1 and fake.rows == []
++
++
++@pytest.mark.parametrize("body", [
++    {"rows": "not a list"},
++    {"rows": [{"token": "not-a-uuid", "field_name": "name", "tool_field_name": "t",
++               "ref_id": REF, "sid": None, "value_json": "1"}]},
++    {"rows": [{"token": str(uuid.uuid4()), "field_name": "name", "tool_field_name": "t",
++               "ref_id": REF, "sid": None}]},
++    {"something": "else"},
++])
++def test_an_answer_the_contract_does_not_allow_is_unavailable(body):
++    def answer(request):
++        return httpx.Response(200, json=body)
++
++    vault = RemoteVault("http://vault.test", "t" * 43, transport=httpx.MockTransport(answer),
++                        sleep=[].append)
++    with pytest.raises(PiiUnavailable, match="version mismatch"):
++        vault.entries(REF)
++
++
++def test_a_store_answer_with_too_few_entries_is_unavailable():
++    def answer(request):
++        return httpx.Response(200, json={"entries": []})
++
++    vault = RemoteVault("http://vault.test", "t" * 43, transport=httpx.MockTransport(answer),
++                        sleep=[].append)
++    with pytest.raises(PiiUnavailable, match="version mismatch"):
++        vault.put(REF, F.SID, [Item("x", "name", "text")])
++
++
++def test_no_error_names_a_value(fake):
++    vault = _remote(fake, sleeps=[])
++    secret = "Asha Devi"
++    failures = []
++    for fault in (503, 400, 401, 422, "drop"):
++        fake.faults = [fault] * 3
++        try:
++            vault.put(REF, F.SID, [Item(secret, "name", "text")])
++        except PiiUnavailable as error:
++            failures.append(str(error))
++        except PiiIntegrityError as error:
++            failures.append(str(error))
++    assert len(failures) == 5
++    assert not any(secret in failure for failure in failures)
++
++
++# ======================================================================
++# Batches (R6)
++# ======================================================================
++
++def test_status_sets_the_limits_and_put_splits_its_items(fake):
++    fake.limits.update({"max_items": 3, "max_tokens": 2})
++    vault = _remote(fake)
++    assert vault.limits() == DEFAULT_LIMITS
++    vault.status()
++    assert vault.limits() == {"max_body_bytes": 1048576, "max_items": 3, "max_tokens": 2}
++
++    stored = vault.put(REF, F.SID, [Item(f"value {n}", "name", "text") for n in range(7)])
++    assert [request[1] for request in fake.requests].count(API_PATH + "/store") == 3
++    assert len({entry.token for entry in stored}) == 7
++    assert [entry.value for entry in stored] == [f"value {n}" for n in range(7)]
++
++    fake.requests.clear()
++    tokens = [entry.token for entry in stored]
++    assert set(vault.get(REF, tokens)) == set(tokens)
++    assert vault.exists(tokens) == set(tokens)
++    paths_asked = [request[1] for request in fake.requests]
++    assert paths_asked.count(API_PATH + "/read") == 4
++    assert paths_asked.count(API_PATH + "/exists") == 4
++
++
++def test_put_keeps_each_body_under_max_body_bytes(fake):
++    fake.limits["max_body_bytes"] = 2000
++    vault = _remote(fake)
++    vault.status()
++    items = [Item(HINDI * 20, "name", f"text-{n}") for n in range(6)]
++    vault.put(REF, F.SID, items)
++    bodies = [request[3] for request in fake.requests if request[1].endswith("/store")]
++    assert len(bodies) > 1 and all(len(body) <= 2000 for body in bodies)
++    assert sum(len(json.loads(body)["items"]) for body in bodies) == 6
++
++
++def test_a_value_longer_than_a_whole_body_is_refused(fake):
++    fake.limits["max_body_bytes"] = 500
++    vault = _remote(fake)
++    vault.status()
++    with pytest.raises(PiiIntegrityError, match="max_body_bytes"):
++        vault.put(REF, F.SID, [Item("x" * 600, "name", "text")])
++
++
++def test_tokens_that_are_no_token_are_never_sent(vault, fake):
++    assert vault.get(REF, ["[[pii:name:x]]", "NOT-A-UUID"]) == {}
++    assert vault.exists(["3B8F10A0-1BBB-4BCA-AF6A-6A1CCF7AF1AB"]) == set()
++    assert fake.requests == []
++
++
++# ======================================================================
++# The client: no proxy (R3)
++# ======================================================================
++
++def test_no_proxy_is_used_even_with_http_proxy_set(remote_vault, monkeypatch):
++    dead = "http://127.0.0.1:9"
++    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy",
++                 "all_proxy"):
++        monkeypatch.setenv(name, dead)
++    monkeypatch.delenv("NO_PROXY", raising=False)
++    monkeypatch.delenv("no_proxy", raising=False)
++
++    made = pii.vault()
++    assert isinstance(made, RemoteVault)
++    [entry] = made.put(REF, F.SID, [Item("Asha Devi", "name", "text")])
++    assert made.get(REF, [entry.token])[entry.token].value == "Asha Devi"
++
++
++def test_the_token_is_sent_as_a_bearer_and_the_url_gains_the_api_path(fake):
++    seen = []
++
++    def answer(request):
++        seen.append((str(request.url), request.headers.get("authorization")))
++        return fake.transport().handle_request(request)
++
++    vault = RemoteVault("http://vault.test:8080/", fake.token_of(),
++                        transport=httpx.MockTransport(answer))
++    vault.entries(REF)
++    assert seen == [("http://vault.test:8080/vault/v1/read", f"Bearer {fake.token_of()}")]
++
++
++@pytest.mark.parametrize("url", ["vault.test:8080", "ftp://vault.test",
++                                 "http://vault.test/vault/v1", "http://vault.test?x=1"])
++def test_a_url_that_cannot_be_used_is_refused(url):
++    with pytest.raises(PiiUnavailable, match="PII_VAULT_URL cannot be used"):
++        RemoteVault(url, "t" * 43)
++
++
++# ======================================================================
++# Boot (R7), /health (R8)
++# ======================================================================
++
++def _boot(monkeypatch, **settings) -> tuple:
++    for name, value in settings.items():
++        monkeypatch.setenv(name, value)
++    return pii.validate()
++
++
++def test_a_remote_vault_that_answers_ready_boots_clean(remote_vault, monkeypatch):
++    errors, warnings = pii.validate()
++    assert errors == []
++    assert not any("vault" in warning.lower() for warning in warnings), warnings
++
++
++@pytest.mark.parametrize("settings, message", [
++    ({"PII_VAULT_URL": ""}, "requires PII_VAULT_URL"),
++    ({"PII_VAULT_TOKEN": ""}, "requires PII_VAULT_TOKEN"),
++    ({"PII_VAULT_URL": "samadhaan-db-mcp:8080"}, "PII_VAULT_URL cannot be used"),
++    ({"PII_VAULT_URL": "http://samadhaan-db-mcp:8080/vault/v1"}, "names the API path"),
++    ({"PII_VAULT_TIMEOUT_SECONDS": "soon"}, "PII_VAULT_TIMEOUT_SECONDS must be"),
++    ({"PII_VAULT_DB_URI": "mysql+pymysql://u:p@h/evidence_store"},
++     "PII_VAULT_DB_URI is set, but PII_VAULT=remote must not hold it"),
++    ({"PII_KEY_DB_URI": "mysql+pymysql://u:p@h/uid_security"},
++     "PII_KEY_DB_URI is set, but PII_VAULT=remote must not hold it"),
++    ({"PII_HSM_SLOT_PIN": "1234"}, "PII_HSM_SLOT_PIN is set, but PII_VAULT=remote"),
++])
++def test_a_remote_setting_that_cannot_work_refuses_the_boot(remote_vault, monkeypatch,
++                                                            settings, message):
++    errors, _warnings = _boot(monkeypatch, **settings)
++    assert any(message in error for error in errors), errors
++    assert not any("1234" in error for error in errors)
++
++
++def test_a_refused_token_at_boot_is_an_error(remote_vault, monkeypatch):
++    errors, _warnings = _boot(monkeypatch, PII_VAULT_TOKEN="n" * 43)
++    assert any("refused this service" in error and "401" in error for error in errors), errors
++
++
++def test_read_access_at_boot_is_an_error(remote_vault, monkeypatch):
++    remote_vault.callers["samadhaan_api"] = ("r" * 43, "read")
++    errors, _warnings = _boot(monkeypatch, PII_VAULT_TOKEN="r" * 43)
++    assert any("'read' access" in error and "samadhaan_api" in error for error in errors), errors
++
++
++def test_a_vault_that_does_not_answer_at_boot_is_a_warning(monkeypatch):
++    errors, warnings = _boot(monkeypatch, PII_VAULT="remote", PII_VAULT_URL="http://127.0.0.1:9",
++                             PII_VAULT_TOKEN="t" * 43)
++    assert errors == []
++    assert any("did not answer at boot" in warning for warning in warnings), warnings
++
++
++def test_a_vault_not_ready_at_boot_is_a_warning(remote_vault):
++    remote_vault.ready = False
++    errors, warnings = pii.validate()
++    assert errors == []
++    assert any("not ready yet" in warning for warning in warnings), warnings
++
++
++def test_the_encryption_and_key_settings_are_ignored_with_a_warning(remote_vault, monkeypatch):
++    errors, warnings = _boot(monkeypatch, PII_ENCRYPTION="uid-security", PII_KEY_HSM="on",
++                             PII_HASH_KEY_INDEX="7")
++    assert errors == []
++    assert any("ignores PII_ENCRYPTION, PII_HASH_KEY_INDEX, PII_KEY_HSM" in warning
++               for warning in warnings), warnings
++
++
++def test_health_names_the_services_encryption_once_status_answered(remote_vault):
++    assert pii.health() == {"vault": "remote", "encryption": "unknown", "token_format": 1}
++    pii.validate()
++    assert pii.health() == {"vault": "remote", "encryption": "off", "token_format": 1}
++
++
++def test_remote_counts_as_a_vault_and_reset_closes_its_client(remote_vault):
++    assert pii.enabled()
++    made = pii.vault()
++    pii.reset()
++    assert made._client.is_closed
++
++
++# ======================================================================
++# A running samadhaan-db-mcp (R11)
++# ======================================================================
++
++LIVE_URL = os.environ.get("PII_TEST_VAULT_URL", "").strip()
++LIVE_TOKEN = os.environ.get("PII_TEST_VAULT_TOKEN", "").strip()
++
++
++@pytest.mark.skipif(not (LIVE_URL and LIVE_TOKEN),
++                    reason="PII_TEST_VAULT_URL and PII_TEST_VAULT_TOKEN are not set")
++def test_a_running_vault_stores_and_reads_back():
++    """Against a samadhaan-db-mcp with its vault on: stores made-up values
++    under a refId of its own, and reads them back. Run it against a desktop
++    or test vault only: rows are never deleted."""
++    vault = RemoteVault(LIVE_URL, LIVE_TOKEN)
++    try:
++        status = vault.status()
++        assert status["access"] == "read-write" and status["ready"] is True
++        ref_id = f"packet-crm-live-check-{uuid.uuid4()}"
++        values = [Item("Test Name", "name", "text"), Item(HINDI, "name", "text"),
++                  Item({"dob_day": 1, "dob_month": 2, "dob_year": 1990}, "date", "text")]
++        stored = vault.put(ref_id, None, values)
++        again = vault.put(ref_id, None, values[:1])
++        assert again[0].token == stored[0].token
++        read = {entry.token: entry.value for entry in vault.entries(ref_id)}
++        assert read == {entry.token: item.value for entry, item in zip(stored, values)}
++        assert vault.exists([entry.token for entry in stored]) == {entry.token for entry in stored}
++    finally:
++        vault.close()
+diff --git a/tests/test_pii_wiring.py b/tests/test_pii_wiring.py
+index c665c5e..8f9ab2c 100644
+--- a/tests/test_pii_wiring.py
++++ b/tests/test_pii_wiring.py
+@@ -27,13 +27,20 @@ from src.utils import service_registry as sr
+ from tests import pii_fixtures as F
+ 
+ 
+-@pytest.fixture
+-def memory_vault(monkeypatch):
+-    monkeypatch.setenv("PII_VAULT", "memory")
++@pytest.fixture(params=["memory", "remote"])
++def vault_on(request, monkeypatch):
++    """A vault for the test: the memory vault, or the remote vault against
++    samadhaan-db-mcp's vault API faked in this process
++    (PII_VAULT_REMOTE_PLAN.md, tests/fake_vault.py)."""
++    if request.param == "remote":
++        request.getfixturevalue("remote_vault")
++    else:
++        monkeypatch.setenv("PII_VAULT", "memory")
++    return request.param
+ 
+ 
+ @pytest.fixture
+-def held(memory_vault):
++def held(vault_on):
+     """A tokenized scope holding the UID master record's values; yields
+     (the scope, the name's token)."""
+     with pii.scope(F.REF, sid=F.SID, tokens=True) as opened:
+@@ -270,7 +277,7 @@ def test_the_async_path_swaps_once(held):
+     assert F.NAME not in reply.content and name in reply.content
+ 
+ 
+-def test_outside_a_tokenized_packet_the_model_call_is_unchanged(memory_vault):
++def test_outside_a_tokenized_packet_the_model_call_is_unchanged(vault_on):
+     model = _model(AIMessage(content=f"{F.NAME} matches"))
+     reply = model.invoke([HumanMessage(content=f"Check {F.NAME}")])
+     assert model.seen[0][0].content == f"Check {F.NAME}"
+@@ -448,7 +455,7 @@ def test_a_held_value_in_the_residents_text_is_quoted_as_a_token(monkeypatch, he
+     assert name in result["synthesis"]
+ 
+ 
+-def test_a_packet_not_tokenized_is_not_checked(monkeypatch, memory_vault):
++def test_a_packet_not_tokenized_is_not_checked(monkeypatch, vault_on):
+     agent = _Agent(_synthesis_reply(how_to_fix="Quote UID 2341 2341 2346 at the centre."))
+     result = json.loads(_synthesize(monkeypatch, agent)(_state(False))["synthesis"])
+     assert result["how_to_fix"] == "Quote UID 2341 2341 2346 at the centre."
+diff --git a/tools/grafana/build_dashboard.py b/tools/grafana/build_dashboard.py
+index 97ac30d..db35e2d 100644
+--- a/tools/grafana/build_dashboard.py
++++ b/tools/grafana/build_dashboard.py
+@@ -437,6 +437,12 @@ ts("Vault latency p95 by operation",
+    [(q(0.95, "pii_vault_seconds", INST, "operation"), "{{operation}}")], unit="s")
+ ts("Vault errors / min by operation",
+    [(r("pii_vault_errors_total", INST, "operation", " * 60"), "{{operation}}")], stack=True)
++ts("Remote vault answers / min by status",
++   [(r("pii_vault_responses_total", INST, "operation, status", " * 60"),
++     "{{operation}} {{status}}")], stack=True,
++   desc="PII_VAULT=remote: each HTTP attempt to samadhaan-db-mcp's vault, by its status, or transport "
++        "when no answer came. Only 200s are expected; 503s are retried, 401/403 mean the token or its "
++        "access is wrong.")
+ ts("Unresolved tokens / min by reason",
+    [(r("pii_unresolved_tokens_total", INST, "reason", " * 60"), "{{reason}}")], stack=True)
+ ts("Escalations / min by service",
+diff --git a/tools/grafana/packet-crm-dashboard.json b/tools/grafana/packet-crm-dashboard.json
+index 58b9624..f502283 100644
+--- a/tools/grafana/packet-crm-dashboard.json
++++ b/tools/grafana/packet-crm-dashboard.json
+@@ -4540,19 +4540,79 @@
+     },
+     {
+       "type": "timeseries",
+-      "title": "Unresolved tokens / min by reason",
++      "title": "Remote vault answers / min by status",
+       "id": 75,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+       },
+-      "description": "",
++      "description": "PII_VAULT=remote: each HTTP attempt to samadhaan-db-mcp's vault, by its status, or transport when no answer came. Only 200s are expected; 503s are retried, 401/403 mean the token or its access is wrong.",
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+         "x": 12,
+         "y": 178
+       },
++      "targets": [
++        {
++          "datasource": {
++            "type": "prometheus",
++            "uid": "${datasource}"
++          },
++          "expr": "sum by (operation, status) (rate(agentic_resident_crm_pii_vault_responses_total{namespace=~\"$namespace\", instance=~\"$instance\"}[$__rate_interval])) * 60",
++          "legendFormat": "{{operation}} {{status}}",
++          "refId": "A"
++        }
++      ],
++      "fieldConfig": {
++        "defaults": {
++          "unit": "short",
++          "custom": {
++            "drawStyle": "line",
++            "lineWidth": 1,
++            "fillOpacity": 15,
++            "showPoints": "never",
++            "spanNulls": false,
++            "stacking": {
++              "mode": "normal",
++              "group": "A"
++            }
++          }
++        },
++        "overrides": []
++      },
++      "options": {
++        "legend": {
++          "displayMode": "table",
++          "placement": "right",
++          "calcs": [
++            "mean",
++            "max",
++            "lastNotNull"
++          ],
++          "showLegend": true
++        },
++        "tooltip": {
++          "mode": "multi",
++          "sort": "desc"
++        }
++      }
++    },
++    {
++      "type": "timeseries",
++      "title": "Unresolved tokens / min by reason",
++      "id": 76,
++      "datasource": {
++        "type": "prometheus",
++        "uid": "${datasource}"
++      },
++      "description": "",
++      "gridPos": {
++        "h": 8,
++        "w": 12,
++        "x": 0,
++        "y": 186
++      },
+       "targets": [
+         {
+           "datasource": {
+@@ -4601,7 +4661,7 @@
+     {
+       "type": "timeseries",
+       "title": "Escalations / min by service",
+-      "id": 76,
++      "id": 77,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4610,7 +4670,7 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 0,
++        "x": 12,
+         "y": 186
+       },
+       "targets": [
+@@ -4661,7 +4721,7 @@
+     {
+       "type": "timeseries",
+       "title": "Casebook findings / min by field",
+-      "id": 77,
++      "id": 78,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4670,8 +4730,8 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 12,
+-        "y": 186
++        "x": 0,
++        "y": 194
+       },
+       "targets": [
+         {
+@@ -4721,7 +4781,7 @@
+     {
+       "type": "bargauge",
+       "title": "Unlisted tool fields by tool (selected range)",
+-      "id": 78,
++      "id": 79,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4730,7 +4790,7 @@
+       "gridPos": {
+         "h": 8,
+         "w": 12,
+-        "x": 0,
++        "x": 12,
+         "y": 194
+       },
+       "targets": [
+@@ -4772,7 +4832,7 @@
+     {
+       "type": "row",
+       "title": "Log pipeline",
+-      "id": 79,
++      "id": 80,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -4785,7 +4845,7 @@
+     {
+       "type": "timeseries",
+       "title": "Packet log fetches / min by lane and outcome",
+-      "id": 80,
++      "id": 81,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4845,7 +4905,7 @@
+     {
+       "type": "timeseries",
+       "title": "Packet log fetch problems / min by service and outcome",
+-      "id": 81,
++      "id": 82,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4905,7 +4965,7 @@
+     {
+       "type": "timeseries",
+       "title": "Prefetch calls / min by tool, stage and outcome",
+-      "id": 82,
++      "id": 83,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4965,7 +5025,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kubernetes pod log reads / min by outcome",
+-      "id": 83,
++      "id": 84,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5025,7 +5085,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetches / min by source and outcome",
+-      "id": 84,
++      "id": 85,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5085,7 +5145,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch failure share by source",
+-      "id": 85,
++      "id": 86,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5146,7 +5206,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch latency p95 by source",
+-      "id": 86,
++      "id": 87,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5206,7 +5266,7 @@
+     {
+       "type": "timeseries",
+       "title": "Records per fetch (p50 / p95) by source",
+-      "id": 87,
++      "id": 88,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5275,7 +5335,7 @@
+     {
+       "type": "timeseries",
+       "title": "Evidence gaps / hour by type",
+-      "id": 88,
++      "id": 89,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5335,7 +5395,7 @@
+     {
+       "type": "timeseries",
+       "title": "PII redactions / min by pattern",
+-      "id": 89,
++      "id": 90,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5395,7 +5455,7 @@
+     {
+       "type": "row",
+       "title": "External dependencies: S3",
+-      "id": 90,
++      "id": 91,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -5408,7 +5468,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 requests / min by operation and outcome",
+-      "id": 91,
++      "id": 92,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5468,7 +5528,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 error share by operation",
+-      "id": 92,
++      "id": 93,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5529,7 +5589,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 upload / download latency (p50 / p95 / p99)",
+-      "id": 93,
++      "id": 94,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5607,7 +5667,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 latency p95 by operation and outcome",
+-      "id": 94,
++      "id": 95,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5667,7 +5727,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 errors / min by operation and error",
+-      "id": 95,
++      "id": 96,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5727,7 +5787,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 throughput by operation",
+-      "id": 96,
++      "id": 97,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5787,7 +5847,7 @@
+     {
+       "type": "row",
+       "title": "External dependencies: Kafka",
+-      "id": 97,
++      "id": 98,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -5800,7 +5860,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka requests / min by operation and outcome",
+-      "id": 98,
++      "id": 99,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5860,7 +5920,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka latency p95 by operation",
+-      "id": 99,
++      "id": 100,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5920,7 +5980,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka errors / min by operation and error",
+-      "id": 100,
++      "id": 101,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5980,7 +6040,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka bytes published by operation",
+-      "id": 101,
++      "id": 102,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6040,7 +6100,7 @@
+     {
+       "type": "row",
+       "title": "External dependencies: MySQL (checkpoints)",
+-      "id": 102,
++      "id": 103,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -6053,7 +6113,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL requests / min by operation and outcome",
+-      "id": 103,
++      "id": 104,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6113,7 +6173,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL error share by operation",
+-      "id": 104,
++      "id": 105,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6174,7 +6234,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL checkpoint read / write latency (p50 / p95 / p99)",
+-      "id": 105,
++      "id": 106,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6252,7 +6312,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL latency p95 by operation and outcome",
+-      "id": 106,
++      "id": 107,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6312,7 +6372,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL errors / min by operation and error",
+-      "id": 107,
++      "id": 108,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6372,7 +6432,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL connections opened / hour by outcome",
+-      "id": 108,
++      "id": 109,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6432,7 +6492,7 @@
+     {
+       "type": "row",
+       "title": "Circuit breakers",
+-      "id": 109,
++      "id": 110,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+@@ -6445,7 +6505,7 @@
+     {
+       "type": "state-timeline",
+       "title": "Breaker state",
+-      "id": 110,
++      "id": 111,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6536,7 +6596,7 @@
+     {
+       "type": "row",
+       "title": "DLT lane",
+-      "id": 111,
++      "id": 112,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+@@ -6548,7 +6608,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT cases / min by failure class",
+-          "id": 112,
++          "id": 113,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6608,7 +6668,7 @@
+         {
+           "type": "piechart",
+           "title": "Reuse decisions (range)",
+-          "id": 113,
++          "id": 114,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6668,7 +6728,7 @@
+         {
+           "type": "piechart",
+           "title": "Code-check verdicts (range)",
+-          "id": 114,
++          "id": 115,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6728,7 +6788,7 @@
+         {
+           "type": "timeseries",
+           "title": "Corroboration verdicts / min",
+-          "id": 115,
++          "id": 116,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6788,7 +6848,7 @@
+         {
+           "type": "timeseries",
+           "title": "Single-flight outcomes / min",
+-          "id": 116,
++          "id": 117,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6848,7 +6908,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT claims / min",
+-          "id": 117,
++          "id": 118,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6908,7 +6968,7 @@
+         {
+           "type": "timeseries",
+           "title": "Group writes / min by operation and outcome",
+-          "id": 118,
++          "id": 119,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6968,7 +7028,7 @@
+         {
+           "type": "timeseries",
+           "title": "Service resolutions / min by source",
+-          "id": 119,
++          "id": 120,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7028,7 +7088,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT skipped / min (gate=enforce)",
+-          "id": 120,
++          "id": 121,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7088,7 +7148,7 @@
+         {
+           "type": "timeseries",
+           "title": "Auto-replay outcomes / min",
+-          "id": 121,
++          "id": 122,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7148,7 +7208,7 @@
+         {
+           "type": "timeseries",
+           "title": "Deployed-version reads / min",
+-          "id": 122,
++          "id": 123,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7208,7 +7268,7 @@
+         {
+           "type": "timeseries",
+           "title": "Log window age at fetch (p50 / p95)",
+-          "id": 123,
++          "id": 124,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7277,7 +7337,7 @@
+         {
+           "type": "timeseries",
+           "title": "Registry misses and per-code violations / hour",
+-          "id": 124,
++          "id": 125,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7348,7 +7408,7 @@
+     {
+       "type": "row",
+       "title": "DLQ redrive",
+-      "id": 125,
++      "id": 126,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+@@ -7360,7 +7420,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by decision",
+-          "id": 126,
++          "id": 127,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7420,7 +7480,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by class",
+-          "id": 127,
++          "id": 128,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7480,7 +7540,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrive outcomes / hour",
+-          "id": 128,
++          "id": 129,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7540,7 +7600,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrives in flight",
+-          "id": 129,
++          "id": 130,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7600,7 +7660,7 @@
+         {
+           "type": "timeseries",
+           "title": "Gates holding new redrives",
+-          "id": 130,
++          "id": 131,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
