@@ -1,0 +1,199 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 276bd95..b72fe15 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -590,7 +590,15 @@ are packet-CRM's; who may see which values is Samadhaan's.
+   and `LD_LIBRARY_PATH`. The loader reads `LD_LIBRARY_PATH` only when the
+   process starts, so it cannot come from the env file the server loads. A
+   library that does not load leaves the vault not ready, with the reason in
+-  the log, while the tools serve.
++  the log, while the tools serve, and the next read tries it again.
++- **The library stays loaded.** `keys.py` loads it on the first read and
++  never unloads it, as uid-security-go keeps its PKCS#11 context for the
++  life of the process. The Luna client runs threads of its own, and
++  unloading the library under them (`C_Finalize`, then `dlclose`) can crash
++  the process with no Python traceback: on stage, the pod died just after
++  logging that the vault was ready. Reads take turns, each with its own
++  session. `serve` enables `faulthandler`, so a crash in native code prints
++  every thread's stack to the log first.
+ - **Metrics.** `samadhaan_db_mcp_vault_requests_total{caller, operation,
+   outcome}`, `..._vault_request_seconds{operation}`,
+   `..._vault_values_total{caller, result}` (new, existing, read,
+diff --git a/src/samadhaan_db_mcp/server.py b/src/samadhaan_db_mcp/server.py
+index 7694dca..228a0cf 100644
+--- a/src/samadhaan_db_mcp/server.py
++++ b/src/samadhaan_db_mcp/server.py
+@@ -34,6 +34,7 @@ fault never takes the tools out of service (VAULT_API_PLAN.md V1).
+ """
+ import argparse
+ import asyncio
++import faulthandler
+ import functools
+ import json
+ import sys
+@@ -298,6 +299,11 @@ def serve(host: str, port: int) -> int:
+             print(f"samadhaan-db-mcp: {error}", file=sys.stderr)
+         return 1
+ 
++    # A crash in native code (the HSM's PKCS#11 library, a database driver)
++    # ends the process with no Python traceback. This prints every thread's
++    # stack to stderr first, so the pod's log shows where it happened.
++    faulthandler.enable()
++
+     import uvicorn
+ 
+     for warning in boot_warnings():
+diff --git a/src/samadhaan_db_mcp/vault/keys.py b/src/samadhaan_db_mcp/vault/keys.py
+index 66b89ab..732e8cf 100644
+--- a/src/samadhaan_db_mcp/vault/keys.py
++++ b/src/samadhaan_db_mcp/vault/keys.py
+@@ -36,7 +36,11 @@ slot (serial, read-write), log in as the user with the slot's PIN, take the
+ first object labelled PII_HSM_KEY_LABEL (the pool's alias), decrypt every
+ `key_value` with it in CKM_AES_CBC_PAD with an all-zero IV, and log out and
+ close the session. Python reaches the HSM's PKCS#11 library through PyKCS11.
+-A PIN the HSM refuses is not tried again by this process: repeated logins
++The library is loaded once, on the first read, and never unloaded, as
++uid-security-go keeps its PKCS#11 context for the life of the process: the
++Luna client runs threads of its own, and unloading the library under them
++(C_Finalize, then dlclose) can crash the process with no Python traceback.
++Reads take turns, each with its own session. A PIN the HSM refuses is not tried again by this process: repeated logins
+ with a wrong PIN can lock the slot. It raises VaultPinRefused, and nothing
+ here ends the process, so a restart loop cannot try the PIN again either.
+ 
+@@ -121,9 +125,30 @@ def _ckr(error) -> str:
+                                       else "the library did not load")
+ 
+ 
++#: The PKCS#11 libraries this process has loaded, by path, each with the
++#: module that loaded it. Never emptied: PyKCS11 unloads a library once
++#: nothing holds it (the module docstring says why that must not happen).
++_LIBRARIES: dict = {}
++#: One read at a time uses the HSM.
++_HSM_LOCK = threading.Lock()
++
++
++def _library(pk, path: str):
++    """The PKCS#11 library at `path`, loaded through `pk` on first use and
++    kept loaded. Raises pk.PyKCS11Error when it does not load, and keeps
++    nothing then, so the next read tries again."""
++    held = _LIBRARIES.get(path)
++    if held is not None and held[0] is pk:
++        return held[1]
++    lib = pk.PyKCS11Lib()
++    lib.load(path)
++    _LIBRARIES[path] = (pk, lib)
++    return lib
++
++
+ class Hsm:
+     """Unwraps a pool's keys, one session per read, as uid-security-go does
+-    through hsm-go."""
++    through hsm-go, with a library loaded once for the process."""
+ 
+     def __init__(self, config: HsmConfig, pkcs11=None):
+         self.config = config
+@@ -148,23 +173,20 @@ class Hsm:
+ 
+     def unwrap(self, wrapped: dict) -> dict:
+         """{key index: key} for {key index: key_value as stored}."""
+-        if self._refused:
+-            raise VaultPinRefused(
+-                f"the HSM refused PII_HSM_SLOT_PIN ({self._refused}); this process does not "
+-                f"try it again, as more failed logins can lock the slot. Correct it and "
+-                f"restart.")
+-        pk = self._module()
+-        lib = pk.PyKCS11Lib()
+-        try:
+-            lib.load(self.config.lib_path)
+-        except pk.PyKCS11Error as error:
+-            raise VaultIntegrityError(
+-                f"the PKCS#11 library PII_HSM_LIB_PATH could not be loaded ({_ckr(error)})"
+-            ) from None
+-        try:
++        with _HSM_LOCK:
++            if self._refused:
++                raise VaultPinRefused(
++                    f"the HSM refused PII_HSM_SLOT_PIN ({self._refused}); this process does "
++                    f"not try it again, as more failed logins can lock the slot. Correct it "
++                    f"and restart.")
++            pk = self._module()
++            try:
++                lib = _library(pk, self.config.lib_path)
++            except pk.PyKCS11Error as error:
++                raise VaultIntegrityError(
++                    f"the PKCS#11 library PII_HSM_LIB_PATH could not be loaded ({_ckr(error)})"
++                ) from None
+             return self._unwrap(pk, lib, wrapped)
+-        finally:
+-            _quietly(lib.unload)
+ 
+     def _unwrap(self, pk, lib, wrapped: dict) -> dict:
+         slot = self.config.slot_id
+diff --git a/tests/test_vault_keys.py b/tests/test_vault_keys.py
+index bbdcdf9..33cb331 100644
+--- a/tests/test_vault_keys.py
++++ b/tests/test_vault_keys.py
+@@ -234,7 +234,7 @@ def test_keys_kept_for_the_hsm_are_unwrapped_as_uid_security_go_does(tmp_path):
+     assert all(ring.key(index).value == each.value for index, each in KEYS.items())
+     names = [call[0] for call in module.calls]
+     assert names == ["load", "openSession", "login", "findObjects"] + ["decrypt"] * 5 + \
+-        ["logout", "closeSession", "unload"]
++        ["logout", "closeSession"]
+     assert module.calls[0] == ("load", "/opt/hsm/lib/libpkcs11.so")
+     assert module.calls[1] == ("openSession", 2, 0x4 | 0x2)
+     assert module.calls[2] == ("login", PIN, 1)
+@@ -260,7 +260,7 @@ def test_a_pin_the_hsm_refuses_is_not_tried_again():
+         hsm.unwrap({101: _wrap(KEYS[101].value)})
+     assert PIN not in str(raised.value)
+     assert hsm.pin_refused == "CKR_PIN_INCORRECT"
+-    assert [call[0] for call in module.calls][-2:] == ["closeSession", "unload"]
++    assert [call[0] for call in module.calls][-2:] == ["login", "closeSession"]
+ 
+     calls = len(module.calls)
+     with pytest.raises(VaultPinRefused, match="not try it again"):
+@@ -272,21 +272,42 @@ def test_an_hsm_without_the_label_refuses_and_closes_its_session():
+     module = pkcs11(label="ANOTHER")
+     with pytest.raises(VaultIntegrityError, match="no object labelled 'POOL_KEK'"):
+         _hsm(module).unwrap({101: _wrap(KEYS[101].value)})
+-    assert [call[0] for call in module.calls][-3:] == ["logout", "closeSession", "unload"]
++    assert [call[0] for call in module.calls][-2:] == ["logout", "closeSession"]
+ 
+ 
+ def test_an_hsm_out_of_reach_is_unavailable():
+     module = pkcs11(fail={"openSession": 0x30})
+     with pytest.raises(VaultUnavailable, match="0x00000030"):
+         _hsm(module).unwrap({101: _wrap(KEYS[101].value)})
+-    assert module.calls[-1] == ("unload",)
++    assert [call[0] for call in module.calls] == ["load", "openSession"]
+ 
+ 
+ def test_a_key_the_hsm_cannot_unwrap_refuses_the_pool():
+     module = pkcs11(fail={"decrypt": 0x40})
+     with pytest.raises(VaultIntegrityError, match="could not unwrap key 101"):
+         _hsm(module).unwrap({101: b"x" * 16})
+-    assert [call[0] for call in module.calls][-3:] == ["logout", "closeSession", "unload"]
++    assert [call[0] for call in module.calls][-2:] == ["logout", "closeSession"]
++
++
++def test_the_library_is_loaded_once_and_never_unloaded():
++    """The Luna client runs threads of its own, and unloading its library
++    under them can crash the process: it stays loaded, as uid-security-go
++    keeps its PKCS#11 context, and each read has its own session."""
++    module = pkcs11()
++    for hsm in (_hsm(module), _hsm(module)):
++        hsm.unwrap({101: _wrap(KEYS[101].value)})
++    names = [call[0] for call in module.calls]
++    assert names.count("load") == 1 and "unload" not in names
++    assert names.count("openSession") == names.count("closeSession") == 2
++
++
++def test_a_library_that_did_not_load_is_tried_again_by_the_next_read():
++    module = pkcs11(fail={"load": 0x5})
++    hsm = _hsm(module)
++    for _ in range(2):
++        with pytest.raises(VaultIntegrityError, match="PII_HSM_LIB_PATH could not be loaded"):
++            hsm.unwrap({101: _wrap(KEYS[101].value)})
++    assert [call[0] for call in module.calls] == ["load", "load"]
+ 
+ 
+ def test_a_pkcs11_library_that_does_not_load_refuses(tmp_path):
