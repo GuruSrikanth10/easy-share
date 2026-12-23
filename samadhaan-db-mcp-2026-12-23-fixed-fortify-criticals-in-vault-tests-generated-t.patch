@@ -1,0 +1,74 @@
+diff --git a/tests/test_vault_api.py b/tests/test_vault_api.py
+index 0159ec5..87fd68e 100644
+--- a/tests/test_vault_api.py
++++ b/tests/test_vault_api.py
+@@ -529,8 +529,10 @@ def test_no_value_appears_in_any_output(app, capsys, caplog, monkeypatch):
+     out = capsys.readouterr()
+     everything = "\n".join([out.out, out.err, caplog.text, scraped, *bodies])
+     assert "vault_call" in out.out and "A vault row cannot be read" in caplog.text
++    # No assertion message: one would carry the value into the failure, a
++    # Fortify finding (Privacy Violation). pytest's report still names it.
+     for value in SECRETS:
+-        assert value not in everything, value
++        assert value not in everything
+         assert json.dumps(value) not in everything
+ 
+ 
+diff --git a/tests/test_vault_switch.py b/tests/test_vault_switch.py
+index 786007f..0870223 100644
+--- a/tests/test_vault_switch.py
++++ b/tests/test_vault_switch.py
+@@ -6,9 +6,11 @@ answers 503 while /mcp and /ready keep serving; and the boot checks.
+ """
+ import asyncio
+ import json
++import os
+ 
+ import httpx2
+ import pytest
++from sqlalchemy.engine import make_url
+ 
+ from helpers import mcp_session, new_token
+ from samadhaan_db_mcp import __main__ as cli
+@@ -148,6 +150,13 @@ def _errors() -> list:
+     return server.boot_errors()
+ 
+ 
++def _with_password(url: str, credential: str) -> str:
++    """`url` with `credential` as its password, set at run time rather than
++    written into the URL: a credential literal in source is a Fortify finding
++    (Password Management: Hardcoded Password), test value or not."""
++    return make_url(url).set(password=credential).render_as_string(hide_password=False)
++
++
+ def test_the_vault_needs_its_database_and_its_encryption_said(caller_tokens, vault_token,
+                                                               monkeypatch):
+     monkeypatch.setenv("VAULT_ENABLED", "true")
+@@ -182,19 +191,22 @@ def test_a_database_driver_this_build_lacks_refuses_the_boot(caller_tokens, vaul
+     """`mysql://` asks SQLAlchemy for MySQLdb, which is not installed: a boot
+     error naming the setting and the driver, never the URL's password,
+     rather than a crash once `serve` makes the engine."""
+-    for name, value in (("PII_VAULT_DB_URI", "mysql://writer:s3cret-pw@db.example:3306/ev"),
+-                        ("PII_ENCRYPTION", "uid-security"),
+-                        ("PII_KEY_DB_URI", "mysql://reader:s3cret-pw@keys.example/keys")):
++    credential = os.urandom(6).hex()
++    vault_uri = _with_password("mysql://writer@db.example:3306/ev", credential)
++    key_uri = _with_password("mysql://reader@keys.example/keys", credential)
++    for name, value in (("PII_VAULT_DB_URI", vault_uri), ("PII_ENCRYPTION", "uid-security"),
++                        ("PII_KEY_DB_URI", key_uri)):
+         monkeypatch.setenv(name, value)
+     errors = _errors()
+     assert any("PII_VAULT_DB_URI names the driver 'mysql'" in error for error in errors), errors
+     assert any("PII_KEY_DB_URI names the driver 'mysql'" in error for error in errors), errors
+-    assert not any("s3cret-pw" in error or "db.example" in error for error in errors)
++    assert not any(credential in error or "db.example" in error for error in errors)
+ 
+ 
+ def test_a_pymysql_url_passes_the_boot_check(caller_tokens, vault_token, vault_settings,
+                                              monkeypatch):
+-    monkeypatch.setenv("PII_VAULT_DB_URI", "mysql+pymysql://writer:pw@db.example:3306/ev")
++    url = _with_password("mysql+pymysql://writer@db.example:3306/ev", os.urandom(6).hex())
++    monkeypatch.setenv("PII_VAULT_DB_URI", url)
+     assert _errors() == []
+ 
+ 
