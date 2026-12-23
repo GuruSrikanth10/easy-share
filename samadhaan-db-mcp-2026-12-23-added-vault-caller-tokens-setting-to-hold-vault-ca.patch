@@ -1,0 +1,312 @@
+diff --git a/.env.example b/.env.example
+index 5368054..f543efa 100644
+--- a/.env.example
++++ b/.env.example
+@@ -178,6 +178,10 @@ VAULT_ENABLED=false
+ #    "samadhaan_api": {"token": "<token>", "access": "read"}}
+ # In a pod it is mounted from its own Secret, and read again when it changes.
+ VAULT_CALLER_TOKENS_FILE=./local-vault.tokens.json
++# Or, where every setting comes from this one file and no Secret is mounted,
++# the same JSON inline, in single quotes, on one line. Read at boot only, so
++# a change needs a restart. Set it or VAULT_CALLER_TOKENS_FILE, not both.
++# VAULT_CALLER_TOKENS='{"packet_crm": {"token": "<token>", "access": "read-write"}, "samadhaan_api": {"token": "<token>", "access": "read"}}'
+ # on (default). off: every vault caller is `local` with read-write access --
+ # for a run on your own machine only; refused in a pod.
+ VAULT_AUTH=on
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index a5ec6ce..276bd95 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -391,6 +391,12 @@ and the audit log are unchanged: neither ever holds a result. It masks:
+   audited as `refused` with reason `forbidden` and its caller.
+   `VAULT_AUTH=off` admits every vault caller as `local` with read-write
+   access, outside a pod only.
++- `VAULT_CALLER_TOKENS` may hold the same JSON instead of the file, for a
++  deployment whose settings all come from one env file (stage's `app.env`,
++  which mounts no Secret). `CallerTokens(text=...)` parses it once, at boot,
++  and never reloads it, so a change needs a restart. A bad value stops the
++  boot with an error that names the setting and says what is wrong, never
++  its text. Setting both it and the file is a boot error.
+ - The audit log is its own logger writing JSON lines to stdout, whatever
+   `LOG_FORMAT` says, and never a result. Lines: `tool_call` and `refused`.
+   A `tool_call` line names the databases (`databases`) and services
+diff --git a/README.md b/README.md
+index 7a9778a..c133a5b 100644
+--- a/README.md
++++ b/README.md
+@@ -278,7 +278,10 @@ request and answer is in `tests/contract/vault_api.json`.
+ 2. Set `VAULT_ENABLED=true`, `PII_VAULT_DB_URI` and `PII_ENCRYPTION` (`off`
+    on stage until packet-CRM has switched over, then `uid-security` with the
+    key settings), and mount the vault's callers file as
+-   `VAULT_CALLER_TOKENS_FILE`.
++   `VAULT_CALLER_TOKENS_FILE`. Where every setting comes from one env file
++   and no Secret is mounted, put the same JSON in `VAULT_CALLER_TOKENS`
++   instead, single-quoted on one line; it is read at boot only, so a change
++   needs a restart.
+ 3. Check `GET /vault/v1/status` with each caller's token: it shows the
+    caller, its access and `"ready": true`.
+ 
+diff --git a/VAULT_API_PLAN.md b/VAULT_API_PLAN.md
+index e0ef25e..1eb264f 100644
+--- a/VAULT_API_PLAN.md
++++ b/VAULT_API_PLAN.md
+@@ -154,6 +154,11 @@ Samadhaan  --- /vault/v1: read --------> | its Service        | --> HSM (unwraps
+   error.
+ - `VAULT_AUTH=off` makes every caller `local`, with `read-write` access,
+   for a run on a desktop. It is refused in a pod.
++- Added 2026-12-23: stage takes every setting from one env file (`app.env`,
++  edited in Gitea and synced by ArgoCD) and mounts no Secret. So
++  `VAULT_CALLER_TOKENS` may hold the same JSON instead of the file. It is
++  read at boot only, so a rotation there needs a restart, and setting both
++  is a boot error.
+ - Adding a caller is configuration only: an entry in the vault's callers
+   file, and the caller's pods in the NetworkPolicy.
+ 
+@@ -546,6 +551,7 @@ A new package, `src/samadhaan_db_mcp/vault/`:
+ | --- | --- | --- |
+ | `VAULT_ENABLED` | | `true`. `false`, the default, serves no vault route and reads none of the settings below |
+ | `VAULT_CALLER_TOKENS_FILE` | yes, as a file | The vault's own callers file (V3) |
++| `VAULT_CALLER_TOKENS` | | Instead of the file: the same JSON, inline, read at boot only. For a deployment whose settings all come from one env file (stage's `app.env`, added 2026-12-23) |
+ | `VAULT_AUTH` | | `on`, the default; `off` only outside a pod |
+ | `PII_VAULT_DB_URI` | yes | `mysql+pymysql://<user>:<password>@<host>:3306/<database>`, with samadhaan-db-mcp's user, the table's only one; SQLite only outside a pod |
+ | `PII_ENCRYPTION` | | Required: `off` on stage before rollout step 6, then `uid-security` |
+diff --git a/docs/vault_api.openapi.yaml b/docs/vault_api.openapi.yaml
+index 66ed730..5eff11d 100644
+--- a/docs/vault_api.openapi.yaml
++++ b/docs/vault_api.openapi.yaml
+@@ -180,7 +180,7 @@ components:
+     bearer:
+       type: http
+       scheme: bearer
+-      description: A token from the vault's callers file (VAULT_CALLER_TOKENS_FILE).
++      description: A token from the vault's callers (VAULT_CALLER_TOKENS_FILE or VAULT_CALLER_TOKENS).
+   parameters:
+     RequestId:
+       name: X-Request-ID
+diff --git a/src/samadhaan_db_mcp/auth.py b/src/samadhaan_db_mcp/auth.py
+index 0ce2d05..3f6e6cf 100644
+--- a/src/samadhaan_db_mcp/auth.py
++++ b/src/samadhaan_db_mcp/auth.py
+@@ -27,6 +27,11 @@ mounted from its own Secret, in which each caller has an access level:
+     {"packet_crm":    {"token": "<token>", "access": "read-write"},
+      "samadhaan_api": {"token": "<token>", "access": "read"}}
+ 
++In place of the file, `VAULT_CALLER_TOKENS` may hold the same JSON object,
++for a deployment whose settings all come from one env file. It is read
++once, at boot, so a change needs a restart; setting both is a boot error,
++and neither the setting's value nor a token is ever repeated in an error.
++
+ `read` may call read, exists and status; `read-write` store as well. A
+ token of one file is refused (401) on the other's routes, and the two files
+ may share no token (a boot error), so the token a service sends to /mcp can
+@@ -131,21 +136,30 @@ def _parse(document, with_access: bool) -> dict:
+ 
+ 
+ class CallerTokens:
+-    """The callers and their tokens, from one file, kept current. With
+-    `with_access`, the vault's form, in which each caller has an access
+-    level."""
++    """The callers and their tokens, from one file, kept current, or from
++    the JSON text of a setting (`text`), read once. With `with_access`, the
++    vault's form, in which each caller has an access level."""
+ 
+-    def __init__(self, path: str, setting: str = config.ENV_TOKENS_FILE,
+-                 with_access: bool = False):
++    def __init__(self, path: Optional[str] = None, setting: str = config.ENV_TOKENS_FILE,
++                 with_access: bool = False, text: Optional[str] = None):
+         self.path = path
+-        #: The setting that names the file, for messages.
++        #: The setting that names the file, or holds the JSON, for messages.
+         self.setting = setting
+         self.with_access = with_access
+         self._lock = threading.Lock()
+         self._signature = None
+         #: {token: (caller, access)}; access is None in the MCP form.
+         self._by_token: dict = {}
+-        self.reload(strict=True)
++        if text is None:
++            self.reload(strict=True)
++            return
++        try:
++            self._by_token = _parse(json.loads(text), with_access)
++        except ValueError as e:
++            # The message says where the JSON breaks or which caller is
++            # wrong; it never repeats the setting's text, which holds tokens.
++            raise ValueError(f"{setting}: {e}") from None
++        logger.info("Caller tokens read", setting=setting, callers=self.callers())
+ 
+     def _stat(self):
+         status = os.stat(self.path)
+@@ -153,7 +167,10 @@ class CallerTokens:
+ 
+     def reload(self, strict: bool = False) -> None:
+         """Read the file if it changed since the last read. `strict` raises
+-        on a bad file instead of keeping the tokens already read."""
++        on a bad file instead of keeping the tokens already read. Tokens held
++        in a setting are never read again."""
++        if self.path is None:
++            return
+         try:
+             signature = self._stat()
+             if signature == self._signature:
+@@ -219,15 +236,22 @@ def load_tokens() -> Optional[CallerTokens]:
+ 
+ 
+ def load_vault_tokens() -> Optional[CallerTokens]:
+-    """The vault's caller tokens, or None when VAULT_AUTH is off. Raises
+-    ValueError when it is on and the tokens cannot be read."""
++    """The vault's caller tokens, from VAULT_CALLER_TOKENS_FILE or
++    VAULT_CALLER_TOKENS, or None when VAULT_AUTH is off. Raises ValueError
++    when it is on and the tokens cannot be read, or both settings are set."""
+     if not config.vault_auth_enabled():
+         return None
+     path = config.vault_tokens_file()
++    inline = config.vault_tokens_inline()
++    if path and inline:
++        raise ValueError(f"Set {config.ENV_VAULT_TOKENS_FILE} or {config.ENV_VAULT_TOKENS}, "
++                         f"not both: the vault's callers come from one place.")
++    if inline:
++        return CallerTokens(setting=config.ENV_VAULT_TOKENS, with_access=True, text=inline)
+     if not path:
+         raise ValueError(f"{config.ENV_VAULT_AUTH} is on, so {config.ENV_VAULT_TOKENS_FILE} "
+-                         f"must name the vault's callers file (or set "
+-                         f"{config.ENV_VAULT_AUTH}=off for a local run).")
++                         f"must name the vault's callers file, or {config.ENV_VAULT_TOKENS} "
++                         f"hold them (or set {config.ENV_VAULT_AUTH}=off for a local run).")
+     return CallerTokens(path, setting=config.ENV_VAULT_TOKENS_FILE, with_access=True)
+ 
+ 
+diff --git a/src/samadhaan_db_mcp/config.py b/src/samadhaan_db_mcp/config.py
+index 32539b6..0624569 100644
+--- a/src/samadhaan_db_mcp/config.py
++++ b/src/samadhaan_db_mcp/config.py
+@@ -31,9 +31,14 @@ VAULT_AUTH (on | off, default on)
+     in a pod.
+ VAULT_CALLER_TOKENS_FILE
+     The vault's own callers file, mounted from its own Secret: a JSON object
+-    of caller -> {"token": ..., "access": "read" | "read-write"}. Required
+-    while the vault and VAULT_AUTH are on. Shares no token with
+-    MCP_CALLER_TOKENS_FILE.
++    of caller -> {"token": ..., "access": "read" | "read-write"}. It or
++    VAULT_CALLER_TOKENS is required while the vault and VAULT_AUTH are on.
++    Shares no token with MCP_CALLER_TOKENS_FILE.
++VAULT_CALLER_TOKENS
++    The same JSON object, held in the setting itself instead of a file, for
++    a deployment whose settings all come from one env file. Read once, at
++    boot, so a change needs a restart. Set it or VAULT_CALLER_TOKENS_FILE,
++    not both.
+ 
+ The databases' own settings are in database.py, the services' in
+ grpc_services.py and http_services.py, and the vault's in vault/settings.py.
+@@ -70,6 +75,7 @@ ENV_TOOL_TIMEOUT = "MCP_TOOL_TIMEOUT_SECONDS"
+ ENV_VAULT_ENABLED = "VAULT_ENABLED"
+ ENV_VAULT_AUTH = "VAULT_AUTH"
+ ENV_VAULT_TOKENS_FILE = "VAULT_CALLER_TOKENS_FILE"
++ENV_VAULT_TOKENS = "VAULT_CALLER_TOKENS"
+ 
+ _ON = ("on", "true", "1", "yes")
+ _OFF = ("off", "false", "0", "no")
+@@ -132,6 +138,11 @@ def vault_tokens_file() -> str:
+     return os.environ.get(ENV_VAULT_TOKENS_FILE, "").strip()
+ 
+ 
++def vault_tokens_inline() -> str:
++    """The vault's callers JSON held in VAULT_CALLER_TOKENS, or ""."""
++    return os.environ.get(ENV_VAULT_TOKENS, "").strip()
++
++
+ def in_kubernetes() -> bool:
+     """Whether this process runs in a pod, where a desktop-only setting
+     (VAULT_AUTH=off, a SQLite vault) is refused."""
+diff --git a/src/samadhaan_db_mcp/vault/settings.py b/src/samadhaan_db_mcp/vault/settings.py
+index 6621da0..0976812 100644
+--- a/src/samadhaan_db_mcp/vault/settings.py
++++ b/src/samadhaan_db_mcp/vault/settings.py
+@@ -3,8 +3,9 @@ The vault's settings (VAULT_API_PLAN.md sections 8 and V8), read at call
+ time like every other setting of this server. The storage settings keep
+ packet-CRM's names, so each block moves across unchanged (V4).
+ 
+-VAULT_ENABLED, VAULT_AUTH and VAULT_CALLER_TOKENS_FILE are the server's
+-(config.py). These are read only while VAULT_ENABLED is true:
++VAULT_ENABLED, VAULT_AUTH, VAULT_CALLER_TOKENS_FILE and VAULT_CALLER_TOKENS
++are the server's (config.py). These are read only while VAULT_ENABLED is
++true:
+ 
+ PII_VAULT_DB_URI  The vault database, e.g.
+                   mysql+pymysql://<user>:<password>@<host>:3306/<database>,
+diff --git a/tests/test_vault_switch.py b/tests/test_vault_switch.py
+index 0870223..9048ec2 100644
+--- a/tests/test_vault_switch.py
++++ b/tests/test_vault_switch.py
+@@ -63,7 +63,8 @@ def _rules_call(url: str, token: str):
+ def test_with_the_vault_off_there_is_no_vault_route_and_no_vault_setting_is_read(
+         http_server, caller_tokens, monkeypatch, vault_reset):
+     for name, value in (("PII_VAULT_DB_URI", "not a url"), ("PII_ENCRYPTION", "bogus"),
+-                        ("VAULT_MAX_ITEMS", "many"), ("VAULT_CALLER_TOKENS_FILE", "/absent")):
++                        ("VAULT_MAX_ITEMS", "many"), ("VAULT_CALLER_TOKENS_FILE", "/absent"),
++                        ("VAULT_CALLER_TOKENS", "not json")):
+         monkeypatch.setenv(name, value)
+ 
+     def never():
+@@ -262,6 +263,61 @@ def test_the_two_callers_files_may_share_no_token(tmp_path, caller_tokens, vault
+     assert any("share a token" in error for error in _errors())
+ 
+ 
++# VAULT_CALLER_TOKENS: the callers file's JSON held in the setting itself, for
++# a deployment whose settings all come from one env file (stage's app.env).
++
++def test_the_vault_callers_can_be_held_in_a_setting(http_server, caller_tokens,
++                                                    vault_settings, monkeypatch):
++    token = new_token()
++    monkeypatch.setenv("VAULT_CALLER_TOKENS",
++                       json.dumps({"samadhaan_api": {"token": token, "access": "read"}}))
++    assert _errors() == []
++    vault.service().prepare()
++    base = http_server(server.build_app("127.0.0.1"))
++
++    status = _get(base + STATUS, token).json()
++    assert (status["caller"], status["access"], status["ready"]) == ("samadhaan_api", "read",
++                                                                     True)
++    assert _get(base + STATUS, caller_tokens["packet_crm"]).status_code == 401
++
++
++def test_the_vault_callers_come_from_one_place(caller_tokens, vault_token, vault_settings,
++                                               monkeypatch):
++    monkeypatch.setenv("VAULT_CALLER_TOKENS", json.dumps(
++        {"packet_crm": {"token": new_token(), "access": "read-write"}}))
++    assert any("VAULT_CALLER_TOKENS_FILE or VAULT_CALLER_TOKENS, not both" in error
++               for error in _errors())
++
++
++@pytest.mark.parametrize("make, message", [
++    # The JSON cut short: the error says where it breaks.
++    (lambda token: json.dumps({"samadhaan_api": {"token": token, "access": "read"}})[:-1],
++     "line 1 column"),
++    (lambda token: json.dumps({"samadhaan_api": {"token": token}}),
++     "the access of 'samadhaan_api' must be"),
++    (lambda token: json.dumps({"samadhaan_api": {"token": token, "access": "admin"}}),
++     "must be one of"),
++    (lambda token: json.dumps({"samadhaan_api": {"token": token[:20], "access": "read"}}),
++     "at least 32 characters"),
++    (lambda token: json.dumps([token]), "must be a non-empty JSON object"),
++])
++def test_a_bad_vault_callers_setting_refuses_the_boot_and_is_never_repeated(
++        caller_tokens, vault_settings, monkeypatch, make, message):
++    token = new_token()
++    monkeypatch.setenv("VAULT_CALLER_TOKENS", make(token))
++    errors = _errors()
++    assert any(error.startswith("VAULT_CALLER_TOKENS: ") and message in error
++               for error in errors), errors
++    assert not any(token[:20] in error for error in errors)
++
++
++def test_the_vault_callers_setting_may_share_no_token_with_the_mcp_file(
++        caller_tokens, vault_settings, monkeypatch):
++    monkeypatch.setenv("VAULT_CALLER_TOKENS", json.dumps(
++        {"packet_crm": {"token": caller_tokens["packet_crm"], "access": "read-write"}}))
++    assert any("share a token" in error for error in _errors())
++
++
+ def test_an_unencrypted_vault_is_a_boot_warning(caller_tokens, vault_token, vault_settings):
+     assert _errors() == []
+     assert server.boot_warnings() == [
