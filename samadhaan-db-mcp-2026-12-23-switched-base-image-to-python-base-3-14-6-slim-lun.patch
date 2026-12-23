@@ -1,0 +1,177 @@
+diff --git a/.env.example b/.env.example
+index d78a1ad..5368054 100644
+--- a/.env.example
++++ b/.env.example
+@@ -202,9 +202,12 @@ PII_KEY_DB_URI=
+ PII_KEY_POOL=DEMO
+ PII_HASH_KEY_INDEX=
+ PII_KEY_HSM=
+-# PII_KEY_HSM=on only: the HSM client's library (where the deployment mounts
+-# it), the slot, the slot's PIN (from a Secret) and the label of the key
+-# that unwraps the pool's keys.
++# PII_KEY_HSM=on only: the Luna client's PKCS#11 library, which the base
++# image carries at /usr/safenet/lunaclient/libs/64/libCryptoki2.so; the slot;
++# the slot's PIN (from a Secret); and the label of the key that unwraps the
++# pool's keys. The deployment mounts the client's Chrystoki.conf and certs
++# and sets LD_LIBRARY_PATH (read only when the process starts, so never from
++# this file) and ChrystokiConfigurationPath.
+ PII_HSM_LIB_PATH=
+ PII_HSM_SLOT_ID=
+ PII_HSM_SLOT_PIN=
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 18ff96a..a5ec6ce 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -572,6 +572,19 @@ are packet-CRM's; who may see which values is Samadhaan's.
+   `Connection: close` (`VaultKeyMissing`), so the caller retries and may
+   reach a pod that holds the key, never `unreadable`, which packet-CRM
+   fails the packet on without a retry.
++- **The HSM client.** With `PII_KEY_HSM=on`, `keys.py` loads the Luna
++  client's PKCS#11 library through PyKCS11 from `PII_HSM_LIB_PATH`. The
++  client is in the image: the Dockerfile builds on DevOps'
++  `python_base:3.14.6-slim-luna`, which carries it in
++  `/usr/safenet/lunaclient` (`libs/64/libCryptoki2.so`). The deployment
++  supplies the rest, mounted as resident-info-search-api's are:
++  `Chrystoki.conf` from a ConfigMap at `/etc/Chrystoki.conf`, and the
++  client's cert and key and the HSM servers' certs from Secrets under
++  `/usr/safenet/lunaclient/cert/`. It also sets `ChrystokiConfigurationPath`
++  and `LD_LIBRARY_PATH`. The loader reads `LD_LIBRARY_PATH` only when the
++  process starts, so it cannot come from the env file the server loads. A
++  library that does not load leaves the vault not ready, with the reason in
++  the log, while the tools serve.
+ - **Metrics.** `samadhaan_db_mcp_vault_requests_total{caller, operation,
+   outcome}`, `..._vault_request_seconds{operation}`,
+   `..._vault_values_total{caller, result}` (new, existing, read,
+diff --git a/Dockerfile b/Dockerfile
+index 1c9ec1d..fde6690 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,5 +1,9 @@
+-# Base image
+-FROM hbdc-harbor-registry-non-prod.uidai.net.in/base/python_base:3.14.6-slim
++# Base image. The -luna tag, which DevOps maintains, carries the HSM's Luna
++# client in /usr/safenet/lunaclient: the vault loads its PKCS#11 library,
++# libs/64/libCryptoki2.so, through PyKCS11 (PII_HSM_LIB_PATH). The deployment
++# mounts the client's Chrystoki.conf and certs and sets LD_LIBRARY_PATH and
++# ChrystokiConfigurationPath (VAULT_API_PLAN.md section 7).
++FROM hbdc-harbor-registry-non-prod.uidai.net.in/base/python_base:3.14.6-slim-luna
+ 
+ # Configure Ubuntu mirrors
+ RUN echo "deb http://10.81.213.11:8081/ubuntu/mirror/archive.ubuntu.com/ubuntu jammy restricted universe main multiverse\n\
+@@ -38,10 +42,9 @@ WORKDIR /app
+ #
+ # No compiler: every requirement installs from a wheel for CPython 3.14 on
+ # x86_64 (SQLAlchemy, pydantic-core, cryptography, cffi, rpds-py and PyKCS11
+-# have binary wheels; the rest are pure Python). The HSM's own PKCS#11 client
+-# library is not built in: the deployment mounts it (VAULT_API_PLAN.md). If pip ever has to build one from
+-# source -- a version the mirror holds no wheel for -- add build-essential to
+-# the list below.
++# have binary wheels; the rest are pure Python). If pip ever has to build one
++# from source -- a version the mirror holds no wheel for -- add
++# build-essential to the list below.
+ RUN apt-get update && \
+     apt-get upgrade -y && \
+     apt-get install -y --no-install-recommends \
+diff --git a/README.md b/README.md
+index e986751..7a9778a 100644
+--- a/README.md
++++ b/README.md
+@@ -282,6 +282,12 @@ request and answer is in `tests/contract/vault_api.json`.
+ 3. Check `GET /vault/v1/status` with each caller's token: it shows the
+    caller, its access and `"ready": true`.
+ 
++The HSM's Luna client is in the base image (`python_base:3.14.6-slim-luna`),
++so `PII_HSM_LIB_PATH` is `/usr/safenet/lunaclient/libs/64/libCryptoki2.so`.
++With `PII_KEY_HSM=on`, the deployment mounts the client's `Chrystoki.conf`
++and certs and sets `LD_LIBRARY_PATH` and `ChrystokiConfigurationPath`
++(VAULT_API_PLAN.md section 7).
++
+ With `PII_ENCRYPTION=uid-security` and `PII_KEY_HSM=on`, roll out one pod
+ first (`kubectl rollout pause` after it), and check its vault is ready
+ before the rest: a PIN the HSM refuses leaves the vault not ready
+diff --git a/VAULT_API_PLAN.md b/VAULT_API_PLAN.md
+index 7230938..e0ef25e 100644
+--- a/VAULT_API_PLAN.md
++++ b/VAULT_API_PLAN.md
+@@ -519,10 +519,16 @@ A new package, `src/samadhaan_db_mcp/vault/`:
+       so a rotated token reaches the running pods;
+     - the vault's Secret (`PII_VAULT_DB_URI`, `PII_KEY_DB_URI`,
+       `PII_HSM_SLOT_PIN`);
+-    - the HSM client's volumes, mounts and environment, copied from
+-      resident-info-search-api's deployment file. The root filesystem is
+-      read-only, so any directory the client writes to needs an
+-      `emptyDir`, as `/tmp` has;
++    - the HSM client's files, mounted as resident-info-search-api's
++      deployment file mounts them: `Chrystoki.conf` from a ConfigMap at
++      `/etc/Chrystoki.conf`, and the client's cert and key and the HSM
++      servers' certs from Secrets under
++      `/usr/safenet/lunaclient/cert/{client,server}/`. Also
++      `LD_LIBRARY_PATH=/usr/safenet/lunaclient/libs/64` and
++      `ChrystokiConfigurationPath=/etc` in the container's environment. The
++      client itself is in the base image (the Dockerfile). The root
++      filesystem is read-only, so any directory the client writes to needs
++      an `emptyDir`, as `/tmp` has;
+     - as many replicas as the load needs, two or more, with an HPA on
+       CPU if it grows.
+   - `configmap.yaml`: the vault's other settings (section 8).
+@@ -547,7 +553,7 @@ A new package, `src/samadhaan_db_mcp/vault/`:
+ | `PII_KEY_POOL` | | DEMO |
+ | `PII_HASH_KEY_INDEX` | | Never changed once set |
+ | `PII_KEY_HSM` | | `on` or `off`; required with uid-security |
+-| `PII_HSM_LIB_PATH`, `PII_HSM_SLOT_ID`, `PII_HSM_KEY_LABEL` | | With the HSM. The library path is where the deployment file mounts the client. |
++| `PII_HSM_LIB_PATH`, `PII_HSM_SLOT_ID`, `PII_HSM_KEY_LABEL` | | With the HSM. The library is in the base image: `/usr/safenet/lunaclient/libs/64/libCryptoki2.so` |
+ | `PII_HSM_SLOT_PIN` | yes | With the HSM |
+ | `VAULT_MAX_*`, `VAULT_REQUEST_TIMEOUT_SECONDS` | | The limits (V8) |
+ 
+@@ -630,8 +636,9 @@ Stage:
+      - the key database's read-only user, `PII_KEY_POOL` and
+        `PII_HASH_KEY_INDEX`;
+      - `PII_KEY_HSM`. When it is `on`, also the HSM's settings, and the
+-       client mounted as resident-info-search-api's deployment file
+-       mounts it.
++       client's `Chrystoki.conf` and certs mounted as
++       resident-info-search-api's deployment file mounts them. The client
++       itself is in the base image.
+    - Pause the rollout after its first new pod (`kubectl rollout pause`),
+      check that pod's vault is ready, then resume.
+      - `/ready` does not wait for the vault. Without the pause, every new
+@@ -688,8 +695,10 @@ Rollback:
+   Per-caller rate limits are not in this plan.
+ - **There are two copies of the storage code** until packet-CRM's Phase 4.
+   Both are 0e86356's, so change neither until packet-CRM's copy is gone.
+-- **The HSM client is mounted, not built in.** The library from
+-  resident-info-search-api's deployment must load in this image
++- **The HSM client comes with the base image.** DevOps builds the Luna
++  client into `python_base:3.14.6-slim-luna`. A new base image whose client
++  moves the library, or does not work with the mounted `Chrystoki.conf`,
++  shows up as a vault that is not ready, with the reason in the log
+   (rollout step 6).
+ - **A pod restarted while the key database is down** serves the tools,
+   and answers 503 on the vault until it has the keys. The caller's retry
+@@ -710,8 +719,10 @@ Rollback:
+ - **Callers:** `packet_crm` with `read-write`, and `samadhaan_api` with
+   `read`, each with a token for the vault alone (V3).
+ - **TLS:** none. The NetworkPolicy guards the traffic (V10).
+-- **The HSM client:** the deployment file mounts it, as
+-  resident-info-search-api's does (section 7).
++- **The HSM client** (revised 2026-12-23): DevOps built the Luna client
++  into the base image, `python_base:3.14.6-slim-luna`. The deployment
++  mounts its `Chrystoki.conf` and certs, as resident-info-search-api's
++  does (section 7).
+ - **Database users:** one on the vault table, samadhaan-db-mcp's.
+   packet-CRM and Samadhaan get none (rollout step 7).
+ - **Deployments:** one. samadhaan-db-mcp's existing Deployment serves the
+diff --git a/src/samadhaan_db_mcp/vault/settings.py b/src/samadhaan_db_mcp/vault/settings.py
+index fcb0e27..6621da0 100644
+--- a/src/samadhaan_db_mcp/vault/settings.py
++++ b/src/samadhaan_db_mcp/vault/settings.py
+@@ -29,7 +29,8 @@ PII_HASH_KEY_INDEX
+ PII_KEY_HSM       uid-security, no default: `on` when the key database keeps
+                   the keys for the HSM, `off` when it keeps them as they are.
+                   With `on`:
+-PII_HSM_LIB_PATH    the HSM's PKCS#11 library, where the deployment mounts it;
++PII_HSM_LIB_PATH    the Luna client's PKCS#11 library, which the base image
++                    carries (/usr/safenet/lunaclient/libs/64/libCryptoki2.so);
+ PII_HSM_SLOT_ID     the slot;
+ PII_HSM_SLOT_PIN    the slot's PIN, from a Secret;
+ PII_HSM_KEY_LABEL   the label of the HSM key that unwraps the pool's keys.
