@@ -1,0 +1,3701 @@
+diff --git a/.env.example b/.env.example
+index 2055b27..2bfe044 100644
+--- a/.env.example
++++ b/.env.example
+@@ -730,6 +730,24 @@ S3_LOGS_BUCKET=
+ # Kafka Dead Letter Queue for pipeline drops
+ KAFKA_DLQ_TOPIC=rejected-packets-dlq
+ 
++# --- Resident call events (src/call_events) ---
++# Once a REJECTED casebook of a pack with `call_event.send` true is saved
++# (enu-demographic only, for now), an event tells the calling service to phone
++# the resident: the refId, the resident's name, mobile, language and state,
++# read from the pack's source and kept nowhere else. A casebook that cannot be
++# sent -- anything wrong with it, no usable mobile, a value that cannot be
++# read, an event Kafka refused -- goes to the DLQ topic instead, as the refId
++# and the reason, with no resident value. Nothing reads that topic.
++#
++# Blank KAFKA_RESIDENT_CALL_TOPIC: no events, and the other two are not read.
++# Set, the service refuses to start without KAFKA_PRODUCER_BROKERS and the
++# DLQ topic, or with either topic one listed above (or the two the same).
++KAFKA_RESIDENT_CALL_TOPIC=
++KAFKA_RESIDENT_CALL_DLQ_TOPIC=
++# The brokers both topics are on. Today the same cluster as
++# KAFKA_CONSUMER_BROKERS, kept apart so the two can part. No default.
++KAFKA_PRODUCER_BROKERS=
++
+ # --- DLQ redrive (DLQ_REDRIVE_PLAN.md) ---
+ # Reads the DLQ above and sends each failed rejection packet through the
+ # pipeline again: POST /redrive removes its failure record (FAILED_TIMEOUT or
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index dd27d5b..302804a 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -3317,6 +3317,52 @@ retries, errors, batches and boot checks; a live samadhaan-db-mcp when
+ through the real graph, deep agents and tool server, with a scripted model),
+ both over the memory vault and over the remote one against the fake.
+ 
++### 3.17 Resident call events (`KAFKA_RESIDENT_CALL_TOPIC`, `src/call_events/`)
++
++Once a rejected packet's casebook is saved, a Kafka event tells the calling
++service to phone the resident; the service then reads the casebook from the
++casebook service by the refId. Sent from the end of `_investigate_packet`,
++after the save, for a pack whose `service.json` says
++`"call_event": {"send": true}` (enu-demographic only) and a casebook whose
++status is REJECTED. It never fails the request.
++
++    {"eventId": REFID, "eventTimestamp": "2026-12-23T15:59:00", "txnId": REFID,
++     "eventType": "SAMADHAAN", "userName": "...", "mobileNumber": "9XXXXXXXXX",
++     "lang": "Hindi", "state": "Maharashtra", "refId": REFID, "additionalInfo": {}}
++
++- **Where the values come from.** The pack's `call_event.sources`, by
++  enrolment family: enu-demographic reads the packet (`demo_get_packet_details`)
++  for a new enrolment and the UID master record (`demo_get_uid_status`) for
++  an update; a reactivation has no source. eventTimestamp is the time of
++  sending in IST, and `lang` the code read, named in English by
++  `src/call_events/languages.toml`.
++- **Kept nowhere but the event.** The read goes through `mcp_client.call`
++  with `tokenize=False` (the packet's PII scope read as closed, so nothing
++  reaches the vault) and `log_result=False` (no DEBUG result line). It runs
++  after the graph, so nothing reaches graph state or a checkpoint, and
++  outside a Langfuse trace. Its "Agent tool call" line, with the field names
++  asked for, and samadhaan-db-mcp's audit line say it was read.
++- **What is not sent.** A casebook with a resident action of PENDING, a
++  missing or flagged part of its resolution, a type with no source, a read
++  that failed (three tries), no record, no mobile, an unverified one (new
++  enrolment), one that is not an Indian number, no name, or a language code
++  the table does not list. A message with the refId, the reason and details
++  that hold no resident value goes to `KAFKA_RESIDENT_CALL_DLQ_TOPIC`
++  instead, and so does an event Kafka refused. Nothing reads that topic. When
++  it refuses too, the ERROR line is all that is left.
++- **Once.** Sent right after the save and never again: a packet that comes
++  back after a crash is skipped as already final. The calling service drops
++  a repeated eventId only while its cache holds it, so nothing here resends.
++- **Start-up.** With the topic set, the service refuses to start without
++  `KAFKA_PRODUCER_BROKERS` (a producer of its own, same settings as the
++  others) and the DLQ topic, with either topic one this system already uses,
++  or with a language table that does not parse.
++
++Counted in `agentic_resident_crm_call_events_total{service, outcome, reason}`.
++Tests: `tests/test_call_events.py`, and `test_pii_end_to_end.py` (the read
++over MCP for a tokenized packet: the event gets the values, the vault and
++the log lines none).
++
+ ---
+ 
+ ## 4. How to Run Locally
+diff --git a/src/api/routes.py b/src/api/routes.py
+index dc23964..0306459 100644
+--- a/src/api/routes.py
++++ b/src/api/routes.py
+@@ -1568,4 +1568,13 @@ async def _investigate_packet(signal: MessagePayload, outcome: dict):
+     log.info("Successfully saved finalized Casebook", final_status=final_status,
+              resolution_source=resolution_source, state="COMPLETED")
+ 
++    # The resident call event (src/call_events): after the save, so the
++    # calling service finds the casebook when it asks for it. It never fails
++    # this request -- the verdict is saved whatever becomes of the call -- and
++    # sends nothing for a pack that does not send, or a status but REJECTED.
++    from src.call_events import sender as call_events
++
++    await _off_loop(call_events.after_casebook_saved, event_id, signal_dict, used_pack,
++                    casebook_data)
++
+     return {"status": "processed", "event_id": event_id}
+diff --git a/src/call_events/__init__.py b/src/call_events/__init__.py
+new file mode 100644
+index 0000000..cfe1fd1
+--- /dev/null
++++ b/src/call_events/__init__.py
+@@ -0,0 +1,31 @@
++"""
++The resident call event: once a rejected packet's casebook is saved, a Kafka
++event tells the calling service to phone the resident about it.
++
++    sender.after_casebook_saved(event_id, payload, pack, casebook)  # after the save
++    settings.validate() -> [error]                                  # at start-up
++
++What is sent, and when (sender.py):
++
++- Only for a pack whose service.json says `"call_event": {"send": true}`,
++  only for a casebook whose status is REJECTED (a finished investigation),
++  and only while KAFKA_RESIDENT_CALL_TOPIC is set.
++- The resident's name, mobile, language and state are read for the event and
++  kept nowhere but in it: not in the vault, the casebook, graph state, a log
++  line or Langfuse. The tool that reads them, and the paths of the values in its
++  answer, are the pack's `call_event.sources`, by enrolment family: for
++  enu-demographic, the packet itself for a new enrolment, the UID master
++  record for an update. The calls' own "Agent tool call" log lines, with
++  the field names asked for, are what says they were read.
++- A casebook with anything wrong -- a part of its resolution missing, its
++  wording flagged, no resident action, no usable mobile, a value that cannot
++  be read -- is not sent. A message saying why, with the refId and no
++  resident value, goes to KAFKA_RESIDENT_CALL_DLQ_TOPIC instead, and so does
++  an event Kafka refused. Nothing reads that topic: it is there to be looked
++  at. When Kafka refuses that too, the ERROR log line is all that is left.
++- Sent once, right after the save. A packet that comes back after a crash
++  is skipped as already final and sends nothing: the calling service drops
++  an eventId it has seen only while its cache holds it.
++
++The settings, and what start-up refuses, are in settings.py.
++"""
+diff --git a/src/call_events/languages.toml b/src/call_events/languages.toml
+new file mode 100644
+index 0000000..dc16adf
+--- /dev/null
++++ b/src/call_events/languages.toml
+@@ -0,0 +1,16 @@
++# The language a resident is called in (src/call_events): the code the packet
++# or the master record holds, on the left, and the language's name in English,
++# exactly as the event's `lang` carries it to the calling service, on the
++# right. Where the code is read from is the pack's `call_event.sources`:
++# enu-demographic reads the packet's name.langCode for a new enrolment and the
++# master record's language_code for an update.
++#
++#     "<code>" = "<language name in English>"
++#
++# A code is matched as written, ignoring case and surrounding spaces. A code
++# not listed is not guessed: the packet goes to the call-event DLQ as
++# LANGUAGE_NOT_MAPPED, with the code, so a missing entry shows up there.
++
++version = 1
++
++[languages]
+diff --git a/src/call_events/sender.py b/src/call_events/sender.py
+new file mode 100644
+index 0000000..638c25c
+--- /dev/null
++++ b/src/call_events/sender.py
+@@ -0,0 +1,356 @@
++"""
++The resident call event for one saved casebook, or the message saying why
++there is none (src/call_events).
++
++The event, in the calling service's shape: eventId, txnId and refId are all
++the refId the casebook is saved under -- the one the casebook service is
++asked by -- eventTimestamp is the time it is sent, in IST, and userName,
++mobileNumber, lang and state are read from the pack's source for the
++packet's enrolment family:
++
++    {"eventId": REFID, "eventTimestamp": "2026-12-23T15:59:00", "txnId": REFID,
++     "eventType": "SAMADHAAN", "userName": "...", "mobileNumber": "9XXXXXXXXX",
++     "lang": "Hindi", "state": "Maharashtra", "refId": REFID, "additionalInfo": {}}
++
++A casebook that is not sent goes to the call-event DLQ as a message with no
++resident value in it, not even a part of one -- no raw error text either,
++since a tool's error can carry a UID:
++
++    {"refId": REFID, "reason": "CASEBOOK_PART_MISSING", "detail": ["how_to_fix"],
++     "retryable": false, "enrolmentType": "N", "failedAt": "2026-12-23T16:05:00"}
++
++`retryable` says whether a later try could send it: a read or a send that
++failed, or a code or type the configuration did not cover yet. Nothing
++retries today.
++
++Everything is decided by fixed rules on the casebook and the source's
++answer, in the order the REASONS below are listed. Each packet gets one log
++line, without a value, and is counted (agentic_resident_crm_call_events_total).
++"""
++import json
++import re
++import time
++from datetime import datetime, timedelta, timezone
++from typing import Optional
++
++from src.call_events import settings
++from src.models.synthesis import SYNTHESIS_PARTS, wording_findings
++from src.utils import metrics, service_registry
++from src.utils.logging_config import get_logger
++
++logger = get_logger(__name__)
++
++EVENT_TYPE = "SAMADHAAN"
++IST = timezone(timedelta(hours=5, minutes=30))
++TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
++
++#: The only casebook status an event is sent for: a finished investigation of
++#: a rejected packet. Every other status is out of scope, and sends nothing
++#: to either topic.
++ELIGIBLE_STATUS = "REJECTED"
++
++#: The role the reads are logged under.
++ROLE = "call_event"
++
++#: A read is tried this many times, with these pauses between the tries.
++READ_ATTEMPTS = 3
++READ_PAUSE_SECONDS = (1.0, 2.0)
++
++#: How long the broker's answer to a send is waited for.
++SEND_TIMEOUT_SECONDS = 10
++
++OUTCOME_SENT = "sent"
++OUTCOME_DEAD_LETTERED = "dead_lettered"
++OUTCOME_LOST = "lost"
++
++# Why a casebook was not sent, in the order the rules are applied.
++RESIDENT_ACTION_PENDING = "RESIDENT_ACTION_PENDING"      # nothing for the resident to do yet
++CASEBOOK_PART_MISSING = "CASEBOOK_PART_MISSING"          # detail: the parts missing
++WORDING_FLAGGED = "WORDING_FLAGGED"                      # detail: "part:check" (wording_findings)
++ENROLMENT_TYPE_NOT_SUPPORTED = "ENROLMENT_TYPE_NOT_SUPPORTED"  # no source for its family
++DETAILS_READ_FAILED = "DETAILS_READ_FAILED"              # detail: the tool, how the last try went
++NO_RECORD = "NO_RECORD"                                  # detail: the tool, which found nothing
++NO_MOBILE = "NO_MOBILE"
++MOBILE_NOT_VERIFIED = "MOBILE_NOT_VERIFIED"
++MOBILE_INVALID = "MOBILE_INVALID"                        # detail: isd_code, or number
++NAME_MISSING = "NAME_MISSING"
++LANGUAGE_MISSING = "LANGUAGE_MISSING"
++LANGUAGE_NOT_MAPPED = "LANGUAGE_NOT_MAPPED"              # detail: the code (languages.toml)
++SEND_FAILED = "SEND_FAILED"                              # detail: the error's type
++INTERNAL_ERROR = "INTERNAL_ERROR"                        # detail: the error's type
++
++REASONS = (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED,
++           ENROLMENT_TYPE_NOT_SUPPORTED, DETAILS_READ_FAILED, NO_RECORD, NO_MOBILE,
++           MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, LANGUAGE_MISSING,
++           LANGUAGE_NOT_MAPPED, SEND_FAILED, INTERNAL_ERROR)
++
++#: Where a later try could send it: the failure was the system's or the
++#: configuration's, not the casebook's or the resident's details'.
++RETRYABLE = frozenset({ENROLMENT_TYPE_NOT_SUPPORTED, DETAILS_READ_FAILED,
++                       LANGUAGE_NOT_MAPPED, SEND_FAILED, INTERNAL_ERROR})
++
++#: An Indian mobile number: ten digits, the first 6 to 9.
++_MOBILE = re.compile(r"[6-9][0-9]{9}")
++_SEPARATORS = re.compile(r"[\s\-()]")
++#: What a language code looks like. Anything else read where the code should
++#: be is never repeated in the DLQ message: it may be a misconfigured path's
++#: resident value.
++_CODE = re.compile(r"[A-Za-z0-9_-]{1,8}")
++
++
++class Refusal(Exception):
++    """Why a casebook is not sent: a reason from REASONS, and details that
++    hold no resident value."""
++
++    def __init__(self, reason: str, *detail):
++        super().__init__(reason)
++        self.reason = reason
++        self.detail = [str(item) for item in detail]
++
++    @property
++    def retryable(self) -> bool:
++        return self.reason in RETRYABLE
++
++
++def after_casebook_saved(event_id, payload, pack: Optional[str], casebook: dict) -> Optional[str]:
++    """Send the call event for the casebook just saved under `event_id`, or
++    the message saying why not to the call-event DLQ.
++
++    `payload` is the packet event, `pack` the service pack its agents used.
++    Returns OUTCOME_SENT, OUTCOME_DEAD_LETTERED or OUTCOME_LOST, or None when
++    the casebook is not one the events are for. Never raises: the casebook is
++    final already, and nothing here may fail its request.
++    """
++    try:
++        if not settings.enabled() or not isinstance(casebook, dict):
++            return None
++        sources = service_registry.call_event_sources(pack)
++        if not sources or _status(casebook) != ELIGIBLE_STATUS:
++            return None
++    except Exception as error:
++        logger.error("Resident call event: could not tell whether one is due",
++                     event_id=event_id, error_type=type(error).__name__)
++        return None
++
++    refid = str(event_id).strip()
++    raw_type = _enrolment_type(payload)
++    try:
++        event, tool = _event(refid, _packet_refid(payload) or refid, raw_type, pack, sources,
++                             casebook)
++    except Refusal as refusal:
++        return _dead_letter(refid, raw_type, pack, refusal)
++    except Exception as error:
++        return _dead_letter(refid, raw_type, pack, Refusal(INTERNAL_ERROR, type(error).__name__))
++
++    try:
++        partition, offset = _produce(settings.topic(), refid, event)
++    except Exception as error:
++        return _dead_letter(refid, raw_type, pack, Refusal(SEND_FAILED, type(error).__name__))
++    logger.info("Resident call event sent", event_id=refid, enrolment_type=raw_type,
++                tool=tool, lang=event["lang"], state_present=bool(event["state"]),
++                topic=settings.topic(), partition=partition, offset=offset)
++    metrics.record_call_event(pack, OUTCOME_SENT)
++    return OUTCOME_SENT
++
++
++def _event(refid: str, packet_refid: str, raw_type, pack, sources: dict,
++           casebook: dict) -> tuple:
++    """(the event, the tool its values were read with); raises Refusal."""
++    _check_casebook(casebook)
++    family = service_registry.enrolment_family(pack, raw_type)
++    source = sources.get(family) if family else None
++    if source is None:
++        raise Refusal(ENROLMENT_TYPE_NOT_SUPPORTED)
++    answer = _read(source["tool"], packet_refid, source["fields"])
++    return {
++        "eventId": refid,
++        "eventTimestamp": _now(),
++        "txnId": refid,
++        "eventType": EVENT_TYPE,
++        **_contact(answer, source),
++        "refId": refid,
++        "additionalInfo": {},
++    }, source["tool"]
++
++
++def _check_casebook(casebook: dict) -> None:
++    """Raise Refusal for a casebook with anything wrong for a call: no action
++    for the resident, a part of its resolution missing, or wording the
++    check flags (models/synthesis.wording_findings)."""
++    resolution = casebook.get("resolution") or {}
++    if resolution.get("resident_action") == "PENDING":
++        raise Refusal(RESIDENT_ACTION_PENDING)
++    parts = [resolution.get(name) for name in SYNTHESIS_PARTS]
++    missing = [name for name, text in zip(SYNTHESIS_PARTS, parts)
++               if not isinstance(text, str) or not text.strip()]
++    if missing:
++        raise Refusal(CASEBOOK_PART_MISSING, *missing)
++    flagged = wording_findings(*parts)
++    if flagged:
++        raise Refusal(WORDING_FLAGGED, *(f"{part}:{check}" for part, check in flagged))
++
++
++def _read(tool: str, refid: str, fields: list) -> dict:
++    """The tool's answer for the packet, as a JSON object with found true;
++    raises Refusal. Read with the packet's PII scope closed, so the values
++    come back as the tool sent them and none reaches the vault, and never
++    logged (mcp_client.call)."""
++    from src.tools import mcp_client
++
++    failed = None
++    for attempt in range(READ_ATTEMPTS):
++        if attempt:
++            time.sleep(READ_PAUSE_SECONDS[min(attempt, len(READ_PAUSE_SECONDS)) - 1])
++        with mcp_client.call_context(role=ROLE, event_id=refid):
++            called = mcp_client.call(tool, {"refid": refid, "fields": list(fields)},
++                                     tokenize=False, log_result=False)
++        if called.outcome != mcp_client.OUTCOME_OK:
++            failed = called.outcome
++            continue
++        answer = _json_object(called.text)
++        if answer is None:
++            # A line saying nothing was read: switched off, timed out, refused.
++            failed = "nothing_read"
++            continue
++        if answer.get("found") is not True:
++            raise Refusal(NO_RECORD, tool)
++        return answer
++    raise Refusal(DETAILS_READ_FAILED, tool, failed)
++
++
++def _contact(answer: dict, source: dict) -> dict:
++    """userName, mobileNumber, lang and state from the answer, by the
++    source's paths; raises Refusal."""
++    raw_mobile = _at(answer, source["mobile"])
++    if raw_mobile is None or (isinstance(raw_mobile, str) and not raw_mobile.strip()):
++        raise Refusal(NO_MOBILE)
++    if "mobile_verified" in source and not _verified(_at(answer, source["mobile_verified"])):
++        raise Refusal(MOBILE_NOT_VERIFIED)
++    if "isd_code" in source and not _indian(_at(answer, source["isd_code"])):
++        raise Refusal(MOBILE_INVALID, "isd_code")
++    mobile = _mobile(raw_mobile)
++    if mobile is None:
++        raise Refusal(MOBILE_INVALID, "number")
++    name = _text(_at(answer, source["name"]))
++    if name is None:
++        raise Refusal(NAME_MISSING)
++    code = _text(_at(answer, source["language"]))
++    if code is None:
++        raise Refusal(LANGUAGE_MISSING)
++    lang = settings.languages().get(code.lower())
++    if lang is None:
++        raise Refusal(LANGUAGE_NOT_MAPPED, code if _CODE.fullmatch(code) else "unrecognised")
++    return {"userName": name, "mobileNumber": mobile, "lang": lang,
++            "state": _text(_at(answer, source["state"])) or ""}
++
++
++def _dead_letter(refid: str, raw_type, pack, refusal: Refusal) -> str:
++    message = {"refId": refid, "reason": refusal.reason, "detail": refusal.detail,
++               "retryable": refusal.retryable, "enrolmentType": raw_type,
++               "failedAt": _now()}
++    fields = {"event_id": refid, "enrolment_type": raw_type, "reason": refusal.reason,
++              "detail": refusal.detail, "retryable": refusal.retryable}
++    try:
++        partition, offset = _produce(settings.dlq_topic(), refid, message)
++    except Exception as error:
++        logger.error("Resident call event lost: not sent, and the call-event DLQ refused "
++                     "it too", **fields, error_type=type(error).__name__)
++        metrics.record_call_event(pack, OUTCOME_LOST, refusal.reason)
++        return OUTCOME_LOST
++    logger.warning("Resident call event not sent; sent to the call-event DLQ", **fields,
++                   topic=settings.dlq_topic(), partition=partition, offset=offset)
++    metrics.record_call_event(pack, OUTCOME_DEAD_LETTERED, refusal.reason)
++    return OUTCOME_DEAD_LETTERED
++
++
++def _produce(topic: str, refid: str, value: dict) -> tuple:
++    """Send one message keyed by the refId and wait for the broker's answer:
++    (partition, offset); raises when it was not written."""
++    from src.utils import kafka_producer
++
++    with metrics.dependency_request("kafka", "publish_call_event") as request:
++        producer = kafka_producer.get_call_event_producer()
++        if producer is None:
++            raise RuntimeError("the call-event producer is not available")
++        future = producer.send(topic, key=refid.encode("utf-8"), value=value)
++        producer.flush()
++        sent = future.get(timeout=SEND_TIMEOUT_SECONDS)
++        request["bytes"] = getattr(sent, "serialized_value_size", None)
++    return getattr(sent, "partition", None), getattr(sent, "offset", None)
++
++
++def _status(casebook: dict) -> Optional[str]:
++    status = casebook.get("packet_status")
++    return status.get("status") if isinstance(status, dict) else None
++
++
++def _enrolment_type(payload) -> Optional[str]:
++    meta = payload.get("packetMetaData") if isinstance(payload, dict) else None
++    return _text(meta.get("enrolmentType")) if isinstance(meta, dict) else None
++
++
++def _packet_refid(payload) -> Optional[str]:
++    """packetMetaData.refId: what the tools are asked by. The eventId the
++    casebook is saved under is the same refId in every packet the lane
++    reads today."""
++    meta = payload.get("packetMetaData") if isinstance(payload, dict) else None
++    return _text(meta.get("refId")) if isinstance(meta, dict) else None
++
++
++def _now() -> str:
++    return datetime.now(IST).strftime(TIMESTAMP_FORMAT)
++
++
++def _json_object(text) -> Optional[dict]:
++    try:
++        value = json.loads(text)
++    except (TypeError, ValueError):
++        return None
++    return value if isinstance(value, dict) else None
++
++
++def _at(answer: dict, path: str):
++    """The value at the dot-separated `path`; None where a step is missing."""
++    value = answer
++    for key in path.split("."):
++        if not isinstance(value, dict):
++            return None
++        value = value.get(key)
++    return value
++
++
++def _text(value) -> Optional[str]:
++    """A string or a number as text, stripped; None for anything else and
++    for an empty string."""
++    if isinstance(value, bool) or not isinstance(value, (str, int)):
++        return None
++    text = str(value).strip()
++    return text or None
++
++
++def _verified(value) -> bool:
++    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
++
++
++def _indian(isd_code) -> bool:
++    """Whether an ISD code leaves the mobile an Indian one: none, or 91."""
++    if isd_code is None:
++        return True
++    if isinstance(isd_code, bool) or not isinstance(isd_code, (str, int)):
++        return False
++    return str(isd_code).strip().lstrip("+").lstrip("0") in ("", "91")
++
++
++def _mobile(value) -> Optional[str]:
++    """The ten-digit number the calling service dials, or None: a leading
++    +91, 91 or 0 and any spaces, hyphens or brackets dropped."""
++    if isinstance(value, bool) or not isinstance(value, (str, int)):
++        return None
++    digits = _SEPARATORS.sub("", str(value))
++    if digits.startswith("+91"):
++        digits = digits[3:]
++    elif len(digits) == 12 and digits.startswith("91"):
++        digits = digits[2:]
++    elif len(digits) == 11 and digits.startswith("0"):
++        digits = digits[1:]
++    return digits if _MOBILE.fullmatch(digits) else None
+diff --git a/src/call_events/settings.py b/src/call_events/settings.py
+new file mode 100644
+index 0000000..5125462
+--- /dev/null
++++ b/src/call_events/settings.py
+@@ -0,0 +1,131 @@
++"""
++The resident call event's settings (src/call_events).
++
++KAFKA_RESIDENT_CALL_TOPIC turns the events on: unset or blank, nothing is
++sent and nothing else here is read. Set, the service refuses to start
++(src/utils/config_validator.py) without KAFKA_PRODUCER_BROKERS, the brokers
++both topics are on (src/utils/kafka_producer.py), and without
++KAFKA_RESIDENT_CALL_DLQ_TOPIC, where each rejected casebook that is not sent
++goes instead. It refuses too when either topic is one this system reads or
++publishes to for another purpose, or the two are the same, or the language
++table does not parse.
++"""
++import os
++import threading
++import tomllib
++from pathlib import Path
++from typing import Optional
++
++ENV_TOPIC = "KAFKA_RESIDENT_CALL_TOPIC"
++ENV_DLQ_TOPIC = "KAFKA_RESIDENT_CALL_DLQ_TOPIC"
++
++#: {code: the language's name in English}, as the event's `lang` carries it.
++LANGUAGES_FILE = Path(__file__).with_name("languages.toml")
++LANGUAGES_VERSION = 1
++
++#: The topics this system reads, or publishes to for its own purposes, with
++#: their defaults. A call-event topic that is one of them would feed the
++#: events to a consumer that takes them for packets, or mix them into a
++#: queue another reader expects one shape on.
++OWN_TOPICS = {
++    "KAFKA_CONSUMER_TOPIC_NAME": "rejections",
++    "SLOW_CONSUMER_TOPIC_NAME": "packet-analysis-queue",
++    "PACKET_ANALYSIS_TOPIC_NAME": "packet-analysis-queue",
++    "DLT_ANALYSIS_TOPIC_NAME": "dlt-analysis-queue",
++    "KAFKA_DLQ_TOPIC": "rejected-packets-dlq",
++}
++
++_languages: Optional[dict] = None
++_languages_lock = threading.Lock()
++
++
++def topic() -> str:
++    """KAFKA_RESIDENT_CALL_TOPIC: where the events go; "" when they are off."""
++    return os.environ.get(ENV_TOPIC, "").strip()
++
++
++def dlq_topic() -> str:
++    """KAFKA_RESIDENT_CALL_DLQ_TOPIC: where a casebook that is not sent goes."""
++    return os.environ.get(ENV_DLQ_TOPIC, "").strip()
++
++
++def enabled() -> bool:
++    """Whether the events are on: KAFKA_RESIDENT_CALL_TOPIC is set."""
++    return bool(topic())
++
++
++def languages() -> dict:
++    """The language table, read once: {code, lower-cased: name}. Raises
++    ValueError for a file that cannot be used."""
++    global _languages
++    if _languages is None:
++        with _languages_lock:
++            if _languages is None:
++                _languages = read_languages(LANGUAGES_FILE)
++    return _languages
++
++
++def reset() -> None:
++    """Forget the language table read. For tests."""
++    global _languages
++    with _languages_lock:
++        _languages = None
++
++
++def read_languages(path: Path) -> dict:
++    """{code, lower-cased: name} from `path`; ValueError, saying what is
++    wrong, for a file that cannot be used."""
++    try:
++        document = tomllib.loads(path.read_text(encoding="utf-8"))
++    except (OSError, tomllib.TOMLDecodeError) as error:
++        raise ValueError(f"{path.name} cannot be read: {error}") from error
++    if document.get("version") != LANGUAGES_VERSION:
++        raise ValueError(f"{path.name} must say version = {LANGUAGES_VERSION}.")
++    table = document.get("languages", {})
++    if not isinstance(table, dict):
++        raise ValueError(f"{path.name}: [languages] must be a table of \"code\" = \"name\".")
++    read = {}
++    for code, name in table.items():
++        key = str(code).strip().lower()
++        if not key or not isinstance(name, str) or not name.strip():
++            raise ValueError(f"{path.name}: the code {code!r} must map to a language's name.")
++        if key in read:
++            raise ValueError(f"{path.name}: the code {code!r} is listed twice.")
++        read[key] = name.strip()
++    return read
++
++
++def validate() -> list:
++    """Start-up errors; [] while the events are off."""
++    if not enabled():
++        return []
++    from src.utils.env import split_names
++    from src.utils.kafka_producer import ENV_PRODUCER_BROKERS, producer_brokers
++
++    errors = []
++    if not producer_brokers():
++        errors.append(f"{ENV_TOPIC} is set, so {ENV_PRODUCER_BROKERS} must name at least "
++                      f"one broker: the call events are sent there.")
++    events, dead = topic(), dlq_topic()
++    if not dead:
++        errors.append(f"{ENV_TOPIC} is set, so {ENV_DLQ_TOPIC} must be set too: each "
++                      f"rejected casebook that is not sent goes there instead.")
++    elif dead == events:
++        errors.append(f"{ENV_DLQ_TOPIC} is {dead}, which is also {ENV_TOPIC}; the "
++                      f"casebooks that are not sent need a topic of their own.")
++    own = {name: os.environ.get(name, default).strip() for name, default in OWN_TOPICS.items()}
++    dlt = split_names(os.environ.get("DLT_CONSUMER_TOPIC_NAME", "packet-dlt"))
++    for setting, value in ((ENV_TOPIC, events), (ENV_DLQ_TOPIC, dead)):
++        if not value:
++            continue
++        errors.extend(f"{setting} is {value}, which is also {name}; the call events "
++                      f"need topics of their own."
++                      for name, other in own.items() if value == other)
++        if value in dlt:
++            errors.append(f"{setting} is {value}, which DLT_CONSUMER_TOPIC_NAME lists; "
++                          f"the call events need topics of their own.")
++    try:
++        languages()
++    except ValueError as error:
++        errors.append(str(error))
++    return errors
+diff --git a/src/pii/personal_fields.toml b/src/pii/personal_fields.toml
+index 535dc52..2579a37 100644
+--- a/src/pii/personal_fields.toml
++++ b/src/pii/personal_fields.toml
+@@ -65,6 +65,7 @@ version = 1
+ # an object on its own.
+ "mobile" = "mobile"
+ "mobile.*" = "mobile"
++"mobileVerified" = "none"                    # the packet's flag beside the mobile
+ "email" = "email"
+ "email.*" = "email"
+ "address.line1" = "address"
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 40a30fc..3d95de7 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -101,6 +101,8 @@ nothing.
+ | `tools.exclude` | Tools this service's agents are never given, whatever else would: how to take away a documentation tool, which no pack lists |
+ | `prefetch` | The exact names of the tools the rejection lane calls itself, in this order, for every packet of the service, before its agents run (below). Each takes the packet's refId as `refid` and nothing else. No rejection agent is given them, so none may also be listed under `tools.investigator`, `tools.reviewer` or `tools.synthesis`. Not for `_default` |
+ | `pii.tokenize` | `true` to replace the resident's values with tokens wherever this service's rejection packets leave data, except the model call (src/pii, ARCHITECTURE.md 3.16). Takes effect only while `PII_VAULT` is not `off`. Every tool the pack lists must then have a section in `src/pii/personal_fields.toml`, and the pack may not prefetch. Default `false`; not for `_default` |
++| `call_event.send` | `true` to send the calling service an event for each of this service's REJECTED casebooks, so it phones the resident (src/call_events, below). Takes effect only while `KAFKA_RESIDENT_CALL_TOPIC` is set. Default `false`; not for `_default` |
++| `call_event.sources` | By enrolment family (`enrolment_types`), where a packet's contact details are read: the `tool`, the `fields` it is asked for, and the dot-separated path of `name`, `mobile`, `language` and `state` in its answer, and optionally of `mobile_verified` (the mobile is used only when it is true) and `isd_code` (only when it is empty or 91). A family with no source is not sent |
+ | `dlt.consumer_groups` | Kafka consumer groups whose dead-lettered records are this service's, compared exactly. Unique across services |
+ | `dlt.original_topics` | Anchored regexes over a dead-lettered record's original topic |
+ | `dlt.java_packages` | Java package prefixes of this service's code. The failure site's first frame a pack claims places the record, longest prefix first. Unique across services |
+@@ -283,6 +285,27 @@ The pack's text has to agree: start-up warns of a pack with the key false
+ whose `policy.md`, `investigator.md`, `reviewer.md` or `synthesis.md` still
+ mentions logs. `enu-demographic` sets it (LOGS_OFF_AND_FIELDS_PLAN.md).
+ 
++## Calling the resident: `call_event`
++
++With `"call_event": {"send": true, ...}`, each of the service's casebooks
++that is saved REJECTED sends the calling service an event to phone the
++resident, right after the save (src/call_events). The resident's name,
++mobile, language and state are read for it with the tool its enrolment
++family's source names -- the call's own "Agent tool call" line, with the
++field names, says they were read -- and kept nowhere but the event: not in
++the vault, the casebook or a log line. The language is the code read there,
++named by `src/call_events/languages.toml`.
++
++A casebook with anything wrong for a call is not sent: a resident action of
++PENDING, a part of its resolution missing or flagged by the wording check,
++an enrolment type whose family has no source, a read that failed, no mobile,
++one not verified or not an Indian number, no name, or a language code the
++table does not list. A message with the refId and the reason, and no
++resident value, goes to `KAFKA_RESIDENT_CALL_DLQ_TOPIC` instead, and so does
++an event Kafka refused. `enu-demographic` reads the packet for a new
++enrolment (`E`) and the UID master record for an update (`U`); a
++reactivation (`Z`) has no source, so it is not sent.
++
+ ## `_default`
+ 
+ It matches nothing, has no data of its own (`tool_prefix` is not allowed) and
+diff --git a/src/service_packs/enu-demographic/service.json b/src/service_packs/enu-demographic/service.json
+index 7b32631..55e976d 100644
+--- a/src/service_packs/enu-demographic/service.json
++++ b/src/service_packs/enu-demographic/service.json
+@@ -43,6 +43,29 @@
+     ]
+   },
+   "pii": {"tokenize": true},
++  "call_event": {
++    "send": true,
++    "sources": {
++      "E": {
++        "tool": "demo_get_packet_details",
++        "fields": ["name", "mobile", "mobileVerified", "address"],
++        "name": "name.resName",
++        "mobile": "mobile",
++        "mobile_verified": "mobileVerified",
++        "language": "name.langCode",
++        "state": "address.stateName"
++      },
++      "U": {
++        "tool": "demo_get_uid_status",
++        "fields": ["name", "mobile_number", "isd_code", "language_code", "address"],
++        "name": "name",
++        "mobile": "mobile_number",
++        "isd_code": "isd_code",
++        "language": "language_code",
++        "state": "address.state_name"
++      }
++    }
++  },
+   "dlt": {
+     "consumer_groups": ["enu-demographic-cg"],
+     "original_topics": [
+diff --git a/src/tools/mcp_client.py b/src/tools/mcp_client.py
+index 83b9861..aaf915e 100644
+--- a/src/tools/mcp_client.py
++++ b/src/tools/mcp_client.py
+@@ -288,6 +288,7 @@ def load_catalog() -> Catalog:
+     logger.info("Agent tool catalog loaded", servers=[s.name for s in configured],
+                 tools=[t.name for t in tools], failed=sorted(failures))
+     _check_pii_fields(tools)
++    _check_call_event_fields(tools, failed=bool(failures))
+     return Catalog(servers=configured, tools=tuple(tools), failures=failures,
+                    loaded_at=time.monotonic())
+ 
+@@ -329,6 +330,39 @@ def _check_pii_fields(tools) -> None:
+             metrics.record_pii_unlisted_field(tool.name, len(uncovered))
+ 
+ 
++def _check_call_event_fields(tools, failed: bool = False) -> None:
++    """Each pack's call-event sources (src/call_events) against the catalog:
++    a tool no server lists, or a field a tool does not take, is logged, since
++    every packet read through that source would go to the call-event DLQ as
++    DETAILS_READ_FAILED -- the samadhaan-db-mcp that serves the field
++    deployed after this service, say. A tool is not looked for while a server
++    could not be listed: it may be that one's. Never raises."""
++    from src.utils import service_registry
++
++    try:
++        listed = {tool.name: tool for tool in tools}
++        for name in service_registry.load().packs:
++            for family, source in service_registry.call_event_sources(name).items():
++                tool = listed.get(source.get("tool"))
++                if tool is None:
++                    if not failed:
++                        logger.warning("A pack's call-event source names a tool no "
++                                       "server lists; its packets are not sent",
++                                       service=name, family=family, tool=source.get("tool"))
++                    continue
++                options = set(_field_options(tool.input_schema))
++                unknown = [field for field in source.get("fields") or ()
++                           if field not in options]
++                if unknown:
++                    logger.warning("A pack's call-event source asks a tool for fields it "
++                                   "does not take; its packets are not sent",
++                                   service=name, family=family, tool=tool.name,
++                                   fields=unknown)
++    except Exception as e:
++        logger.warning("The call-event sources could not be checked against the tool "
++                       "catalog", error=f"{type(e).__name__}: {e}")
++
++
+ def _remote_tool(server: mcp_config.ServerConfig, tool) -> RemoteTool:
+     """A listed tool as the catalog keeps it. How to use it is read from the
+     listing; who may use it never is, whatever its `_meta` says."""
+@@ -417,7 +451,8 @@ def _unreadable(server: mcp_config.ServerConfig, name: str, error: BaseException
+ 
+ 
+ async def _call_outcome(server: mcp_config.ServerConfig, name: str, arguments: dict,
+-                        context: Optional[dict] = None, pii_scope=None) -> tuple:
++                        context: Optional[dict] = None, pii_scope=None, *,
++                        log_result: bool = True) -> tuple:
+     """Call one tool: (its result as text, the outcome); never raises.
+ 
+     Logs the call once, with `context` -- the caller's `call_context()`,
+@@ -427,6 +462,7 @@ async def _call_outcome(server: mcp_config.ServerConfig, name: str, arguments: d
+     detokenized copy of the arguments, and the result is tokenized before it
+     is logged or returned (PII_VAULT_PLAN.md 5.3). A result that cannot be
+     tokenized is dropped, and the call reads as one that could not be made.
++    `log_result` False leaves the result out of the DEBUG line (`_log_call`).
+     """
+     import anyio
+ 
+@@ -444,7 +480,7 @@ async def _call_outcome(server: mcp_config.ServerConfig, name: str, arguments: d
+     except Exception as e:
+         text = _unreadable(server, name, e)
+         _log_call(server, name, arguments, context, OUTCOME_CALL_FAILED, started, text,
+-                  error=describe_error(e))
++                  log_result=log_result, error=describe_error(e))
+         return text, OUTCOME_CALL_FAILED
+     text = _result_text(result)
+     outcome = OUTCOME_TOOL_ERROR if result.is_error else OUTCOME_OK
+@@ -456,7 +492,8 @@ async def _call_outcome(server: mcp_config.ServerConfig, name: str, arguments: d
+             text = await anyio.to_thread.run_sync(pii_scope.tokenize, text, source)
+         except pii.PiiError as e:
+             return _pii_failed(server, name, arguments, context, started, e)
+-    _log_call(server, name, arguments, context, outcome, started, text)
++    _log_call(server, name, arguments, context, outcome, started, text,
++              log_result=log_result)
+     return text, outcome
+ 
+ 
+@@ -475,18 +512,20 @@ def _pii_failed(server: mcp_config.ServerConfig, name: str, arguments: dict,
+ 
+ def _log_call(server: mcp_config.ServerConfig, name: str, arguments: dict,
+               context: Optional[dict], outcome: str, started: float, text: str,
+-              **extra) -> None:
++              *, log_result: bool = True, **extra) -> None:
+     """The one "Agent tool call" line of a call: INFO when it answered,
+     WARNING when the tool reported an error, ERROR when it could not be
+-    called. The result itself is logged only at DEBUG, and only its start."""
++    called. The result itself is logged only at DEBUG, and only its start;
++    not at all with `log_result` False."""
+     fields = {"server": server.name, "server_kind": server.kind, "tool": name,
+               **(context or {}), "outcome": outcome,
+               "duration_ms": round((time.monotonic() - started) * 1000),
+               "result_chars": len(text), "args": _logged_args(arguments), **extra}
+     level = {"ok": logger.info, "tool_error": logger.warning}.get(outcome, logger.error)
+     level("Agent tool call", **fields)
+-    logger.debug("Agent tool call result", server=server.name, tool=name,
+-                 **(context or {}), result=text[:MAX_LOGGED_RESULT_CHARS])
++    if log_result:
++        logger.debug("Agent tool call result", server=server.name, tool=name,
++                     **(context or {}), result=text[:MAX_LOGGED_RESULT_CHARS])
+ 
+ 
+ def _logged_args(arguments: dict) -> str:
+@@ -552,7 +591,8 @@ class Called:
+     description: str = ""
+ 
+ 
+-def call(name: str, arguments: dict) -> Called:
++def call(name: str, arguments: dict, *, tokenize: bool = True,
++         log_result: bool = True) -> Called:
+     """Call the tool `name` for the pipeline itself rather than for an agent
+     (src/core/prefetch.py); never raises.
+ 
+@@ -562,9 +602,16 @@ def call(name: str, arguments: dict) -> Called:
+     documentation tool is not evidence about a packet, so it is never
+     called here. Where the tool is served is found by `_locate`, which
+     reads only the servers that could serve it.
++
++    For a caller that needs a resident's values themselves and keeps none of
++    them (src/call_events): `tokenize` False reads the packet's PII scope as
++    closed, so the result comes back as the tool sent it and nothing reaches
++    the vault; `log_result` False keeps it out of the DEBUG line, so only the
++    "Agent tool call" line -- the arguments, the outcome and the result's
++    length -- says the call was made.
+     """
+     context = _call_context.get()
+-    pii_scope = pii.current()
++    pii_scope = pii.current() if tokenize else None
+     remote, failures = _locate(name)
+     if remote is None:
+         text = (f"No configured tool server lists the tool {name}, so nothing was "
+@@ -573,7 +620,8 @@ def call(name: str, arguments: dict) -> Called:
+                        outcome=OUTCOME_UNAVAILABLE, failed=failures)
+         return Called(text=text, outcome=OUTCOME_UNAVAILABLE)
+     text, outcome = _run_sync(
+-        lambda: _call_outcome(remote.server, remote.name, arguments, context, pii_scope))
++        lambda: _call_outcome(remote.server, remote.name, arguments, context, pii_scope,
++                              log_result=log_result))
+     if outcome != OUTCOME_OK:
+         # The server may be gone, or no longer serve the tool: the next call
+         # looks again rather than trusting where it was found.
+diff --git a/src/utils/config_validator.py b/src/utils/config_validator.py
+index 0a5f403..2966203 100644
+--- a/src/utils/config_validator.py
++++ b/src/utils/config_validator.py
+@@ -181,6 +181,13 @@ def validate_config():
+     # own, and the DLQ_REDRIVE_* values that are set parse.
+     errors.extend(_dlq_errors(os.environ.get("CONSUMER_ROLE", "").strip().lower()))
+ 
++    # 2e. With the resident call events on, the brokers and the DLQ they need
++    # are set, both topics are their own, and the language table parses
++    # (src/call_events/settings.py).
++    from src.call_events import settings as call_event_settings
++
++    errors.extend(call_event_settings.validate())
++
+     # 3. AGENTIC_RESIDENT_CRM_API_KEY is explicitly set in prod
+     api_key = os.environ.get("AGENTIC_RESIDENT_CRM_API_KEY")
+     env = os.environ.get("ENV", "dev").lower()
+diff --git a/src/utils/kafka_producer.py b/src/utils/kafka_producer.py
+index 971a343..ddd08e6 100644
+--- a/src/utils/kafka_producer.py
++++ b/src/utils/kafka_producer.py
+@@ -16,6 +16,7 @@ last line of defence for a packet that failed everywhere else, and losing the
+ record because only the leader acked would defeat the point.
+ """
+ import json
++import os
+ import threading
+ 
+ from src.utils.env import get_required_env
+@@ -26,6 +27,15 @@ logger = get_logger(__name__)
+ _producer = None
+ _producer_lock = threading.Lock()
+ 
++#: The brokers the resident call events and their DLQ are sent to
++#: (src/call_events). A setting of its own, though it names the cluster
++#: KAFKA_CONSUMER_BROKERS does today, so the two can part without a code
++#: change. With no default: the service refuses to start without it while
++#: the events are on (src/call_events/settings.py).
++ENV_PRODUCER_BROKERS = "KAFKA_PRODUCER_BROKERS"
++
++_call_event_producer = None
++
+ 
+ def brokers() -> list:
+     return [b.strip() for b in
+@@ -33,6 +43,24 @@ def brokers() -> list:
+             if b.strip()]
+ 
+ 
++def producer_brokers() -> list:
++    """KAFKA_PRODUCER_BROKERS, split; [] when it is not set."""
++    return [b.strip() for b in os.environ.get(ENV_PRODUCER_BROKERS, "").split(",")
++            if b.strip()]
++
++
++def _build(bootstrap_servers: list):
++    """A producer with the settings every producer here uses."""
++    from kafka import KafkaProducer
++
++    return KafkaProducer(
++        bootstrap_servers=bootstrap_servers,
++        value_serializer=lambda v: json.dumps(v).encode("utf-8"),
++        acks="all",
++        retries=3,
++    )
++
++
+ def get_producer():
+     """The process-wide producer, or None when it could not be built.
+ 
+@@ -50,21 +78,33 @@ def get_producer():
+         if _producer is not None:
+             return _producer
+         try:
+-            from kafka import KafkaProducer
+-
+-            _producer = KafkaProducer(
+-                bootstrap_servers=brokers(),
+-                value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+-                acks="all",
+-                retries=3,
+-            )
++            _producer = _build(brokers())
+         except Exception as e:
+             logger.error("Failed to initialize the Kafka producer", error=str(e))
+         return _producer
+ 
+ 
++def get_call_event_producer():
++    """The producer for KAFKA_PRODUCER_BROKERS (src/call_events), or None when
++    it could not be built. The same settings as `get_producer`; a client of
++    its own because its brokers are a setting of their own."""
++    global _call_event_producer
++    if _call_event_producer is not None:
++        return _call_event_producer
++
++    with _producer_lock:
++        if _call_event_producer is not None:
++            return _call_event_producer
++        try:
++            _call_event_producer = _build(producer_brokers())
++        except Exception as e:
++            logger.error("Failed to initialize the call-event Kafka producer", error=str(e))
++        return _call_event_producer
++
++
+ def reset_producer() -> None:
+-    """Drop the cached producer. For tests and for config reloads."""
+-    global _producer
++    """Drop the cached producers. For tests and for config reloads."""
++    global _producer, _call_event_producer
+     with _producer_lock:
+         _producer = None
++        _call_event_producer = None
+diff --git a/src/utils/metrics.py b/src/utils/metrics.py
+index 2141636..dfd6e7c 100644
+--- a/src/utils/metrics.py
++++ b/src/utils/metrics.py
+@@ -388,6 +388,16 @@ SYNTHESIS_WORDING = _counter(
+     ("service", "part", "check"),
+ )
+ 
++CALL_EVENTS = _counter(
++    "agentic_resident_crm_call_events_total",
++    "Rejected casebooks of a pack whose call_event.send is true, by what became "
++    "of the call event (src/call_events): outcome sent; dead_lettered, not sent "
++    "and sent to the call-event DLQ instead; or lost, when that topic refused it "
++    "too. reason is why it was not sent (call_events.sender.REASONS), none when "
++    "it was.",
++    ("service", "outcome", "reason"),
++)
++
+ # Each request an agent sends the model, recorded by the middleware every
+ # agent carries (agent_factory). A reasoning model thinks before it answers,
+ # so a request takes seconds to minutes.
+@@ -631,6 +641,13 @@ def record_synthesis_wording(service: Optional[str], part: str, check: str) -> N
+     SYNTHESIS_WORDING.labels(service=service or "unknown", part=part, check=check).inc()
+ 
+ 
++@_never_raises
++def record_call_event(service: Optional[str], outcome: str,
++                      reason: Optional[str] = None) -> None:
++    CALL_EVENTS.labels(service=service or "unknown", outcome=outcome,
++                       reason=reason or "none").inc()
++
++
+ # The PII layer (src/pii, PII_VAULT_PLAN.md 5.10) ----------------------------
+ PII_TOKENS = _counter(
+     "agentic_resident_crm_pii_tokens_total",
+diff --git a/src/utils/service_registry.py b/src/utils/service_registry.py
+index 9030379..7a4fd1a 100644
+--- a/src/utils/service_registry.py
++++ b/src/utils/service_registry.py
+@@ -159,7 +159,7 @@ _JAVA_PACKAGE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$
+ _FILE_KEYS = {"schema_version", "service", "display_name", "tool_prefix",
+               "match", "enrolment_types", "rule_source",
+               "reason_code_docs_file", "droa_corpus_dir", "logs", "tools",
+-              "prefetch", "dlt", "pii"}
++              "prefetch", "dlt", "pii", "call_event"}
+ _REQUIRED_KEYS = ("schema_version", "service", "display_name", "match",
+                   "rule_source")
+ _MATCH_KEYS = {"stages", "sub_stages", "source_topics"}
+@@ -181,6 +181,16 @@ _TOOLS_EXCLUDE = "exclude"
+ #: in to tokens, which take effect while PII_VAULT is not off.
+ _PII_KEYS = {"tokenize"}
+ _DLT_KEYS = {"consumer_groups", "original_topics", "java_packages"}
++#: A pack's `call_event` section (src/call_events): `send` sends its rejected
++#: casebooks' residents to the calling service, and `sources` names, by
++#: enrolment family, the tool that reads a packet's contact details, the
++#: `fields` it is asked for, and the dot-separated path of each value in its
++#: answer. `mobile_verified` and `isd_code` are optional: a mobile is used
++#: only when the first is true and the second is empty or 91.
++_CALL_EVENT_KEYS = {"send", "sources"}
++_CALL_EVENT_SOURCE_KEYS = {"tool", "fields", "name", "mobile", "mobile_verified",
++                           "isd_code", "language", "state"}
++_CALL_EVENT_REQUIRED = ("tool", "fields", "name", "mobile", "language", "state")
+ 
+ 
+ # ======================================================================
+@@ -508,6 +518,7 @@ def _parse_pack(dir_name: str, label: str, document, errors: list,
+                                           errors)
+     _parse_logs(label, document.get("logs"), errors)
+     _parse_pii(label, document.get("pii"), is_default, errors)
++    _parse_call_event(label, document, is_default, errors)
+     _parse_lists(f"{label} tools", document.get("tools"),
+                  {*roles_for(name), _TOOLS_EXCLUDE}, errors)
+     prefetch = _parse_prefetch(label, document, is_default, errors)
+@@ -718,6 +729,64 @@ def _parse_pii(label: str, value, is_default: bool, errors: list) -> None:
+                       f"could be tokenized, so it cannot opt in to tokens.")
+ 
+ 
++def _parse_call_event(label: str, document: dict, is_default: bool, errors: list) -> None:
++    """The `call_event` section: {"send": true or false, "sources": {FAMILY:
++    SOURCE}}, each FAMILY one of the pack's enrolment families."""
++    value = document.get("call_event")
++    if value is None:
++        return
++    where = f"{label} call_event"
++    if not _check_keys(where, value, _CALL_EVENT_KEYS, errors):
++        return
++    send = value.get("send")
++    if send is not None and not isinstance(send, bool):
++        errors.append(f"{where}.send must be true or false.")
++    if is_default and send:
++        errors.append(f"{label}: the default pack has no tools to read a resident's "
++                      f"contact details with, so it cannot send call events.")
++    sources = value.get("sources")
++    if sources is None:
++        if send is True:
++            errors.append(f"{where}.sources is required when send is true.")
++        return
++    if not isinstance(sources, dict) or not sources:
++        errors.append(f"{where}.sources must map enrolment families to sources.")
++        return
++    families = _declared_families(document)
++    for family, source in sources.items():
++        at = f"{where}.sources.{family}"
++        if family not in families:
++            errors.append(f"{at}: {family!r} is not one of the pack's enrolment "
++                          f"families {sorted(families)}.")
++        if not _check_keys(at, source, _CALL_EVENT_SOURCE_KEYS, errors):
++            continue
++        missing = [key for key in _CALL_EVENT_REQUIRED if key not in source]
++        if missing:
++            errors.append(f"{at} is missing {missing}.")
++        for key in sorted(set(source) & (_CALL_EVENT_SOURCE_KEYS - {"fields"})):
++            if not isinstance(source[key], str) or not source[key].strip():
++                errors.append(f"{at}.{key} must be a non-empty string.")
++        fields = source.get("fields")
++        if isinstance(fields, list) and not fields:
++            errors.append(f"{at}.fields must name at least one field.")
++        elif fields is not None:
++            _string_list(f"{at}.fields", fields, errors)
++
++
++def _declared_families(document: dict) -> set:
++    """The enrolment families a pack's `enrolment_types` names: each payload
++    entry's family, and each family_labels key."""
++    types = document.get("enrolment_types")
++    if not isinstance(types, dict):
++        return set()
++    families = {entry.get("family") for entry in (types.get("payload") or {}).values()
++                if isinstance(entry, dict) and isinstance(entry.get("family"), str)}
++    labels = types.get("family_labels")
++    if isinstance(labels, dict):
++        families |= {key for key in labels if isinstance(key, str)}
++    return families
++
++
+ def _parse_lists(where: str, value, allowed: set, errors: list) -> None:
+     """A section whose every key holds a list of strings (tools, dlt)."""
+     if value is None:
+@@ -1494,6 +1563,32 @@ def pii_tokenize(name: Optional[str], registry: Optional[Registry] = None) -> bo
+     return section.get("tokenize") is True
+ 
+ 
++def call_event_sources(name: Optional[str], registry: Optional[Registry] = None) -> dict:
++    """{enrolment family: source} for a pack whose `call_event.send` is true
++    (src/call_events); {} for any other pack, no pack and `_default`."""
++    found = pack(name, registry or load()) if name else None
++    section = (found.document.get("call_event") or {}) if found else {}
++    if section.get("send") is not True:
++        return {}
++    return dict(section.get("sources") or {})
++
++
++def enrolment_family(name: Optional[str], raw, registry: Optional[Registry] = None
++                     ) -> Optional[str]:
++    """The family the pack `name` puts a payload's `enrolmentType` `raw` in:
++    by its `enrolment_types.payload` and `doc_aliases`, or `raw` itself when
++    it is a family the pack names. None for a type the pack does not
++    describe, and for no type."""
++    key = str(raw).strip().upper() if raw is not None else ""
++    found = pack(name, registry) if name and key else None
++    if found is None:
++        return None
++    families = docs_lookup_options(name, registry).get("type_families") or {}
++    if key in families:
++        return families[key]
++    return key if key in _declared_families(found.document) else None
++
++
+ # ======================================================================
+ # Tools per service and role (MULTI_SERVICE_PLAN.md D7, D8)
+ # ======================================================================
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 5000808..de197f4 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -218,6 +218,11 @@ ISOLATED_ENV_VARS = (
+     # Consumer role: resolved at import time, so a stray value here would
+     # point kafkaConsumer at the wrong topic for the whole session.
+     "CONSUMER_ROLE",
++    # The resident call events (src/call_events): a topic from the shell would
++    # have every REJECTED enu-demographic casebook reach for a real broker.
++    "KAFKA_RESIDENT_CALL_TOPIC",
++    "KAFKA_RESIDENT_CALL_DLQ_TOPIC",
++    "KAFKA_PRODUCER_BROKERS",
+ )
+ 
+ #: What the suite runs against when a test does not say otherwise. Matches the
+@@ -297,6 +302,17 @@ def fresh_pii_layer():
+     pii.reset()
+ 
+ 
++@pytest.fixture(autouse=True)
++def fresh_call_event_settings():
++    """Each test reads the language table it points at, not one an earlier
++    test read and the process kept."""
++    from src.call_events import settings
++
++    settings.reset()
++    yield
++    settings.reset()
++
++
+ @pytest.fixture(autouse=True)
+ def fresh_tool_catalog():
+     """Each test lists the tool servers it configures, not an earlier test's."""
+diff --git a/tests/test_call_events.py b/tests/test_call_events.py
+new file mode 100644
+index 0000000..374e101
+--- /dev/null
++++ b/tests/test_call_events.py
+@@ -0,0 +1,702 @@
++"""
++The resident call event (src/call_events): what is sent for a saved REJECTED
++casebook, what goes to the call-event DLQ instead and why, what is never sent,
++what start-up refuses, and that no resident value is logged or kept.
++
++The tool reads are faked at `mcp_client.call` and the producer at
++`kafka_producer.get_call_event_producer`; the real call path, through the
++route and the tool server with tokens on, is in test_pii_end_to_end.py.
++"""
++import json
++import logging
++from datetime import datetime
++from types import SimpleNamespace
++
++import pytest
++
++from src.call_events import sender, settings
++from src.tools import mcp_client
++from src.utils import kafka_producer, metrics
++from src.utils import service_registry as sr
++from tests import pii_fixtures as F
++
++PACK = "enu-demographic"
++REF = F.REF
++TOPIC = "resident-calls"
++DLQ = "resident-calls-dlq"
++UID_TOOL = "demo_get_uid_status"
++PACKET_TOOL = "demo_get_packet_details"
++#: The pack's fields for each family (service.json, call_event.sources).
++UID_FIELDS = ["name", "mobile_number", "isd_code", "language_code", "address"]
++PACKET_FIELDS = ["name", "mobile", "mobileVerified", "address"]
++
++
++class KafkaTimeoutError(Exception):
++    """What a broker that does not answer raises, by name."""
++
++
++class Future:
++    """A send's outcome: the record's metadata, or the error it raises."""
++
++    def __init__(self, metadata=None, error=None):
++        self.metadata, self.error = metadata, error
++
++    def get(self, timeout=None):
++        if self.error:
++            raise self.error
++        return self.metadata
++
++
++class Producer:
++    """Records each message sent; refuses every one for a topic in `refuse`."""
++
++    def __init__(self):
++        self.sent = []
++        self.refuse = set()
++
++    def send(self, topic, key=None, value=None):
++        if topic in self.refuse:
++            return Future(error=KafkaTimeoutError("no answer"))
++        json.dumps(value)  # what the real producer's serializer does
++        self.sent.append((topic, key, value))
++        return Future(SimpleNamespace(partition=0, offset=len(self.sent),
++                                      serialized_value_size=10))
++
++    def flush(self):
++        pass
++
++    def on(self, topic) -> list:
++        return [value for sent_to, _key, value in self.sent if sent_to == topic]
++
++
++@pytest.fixture
++def producer(monkeypatch):
++    made = Producer()
++    monkeypatch.setattr(kafka_producer, "get_call_event_producer", lambda: made)
++    return made
++
++
++@pytest.fixture
++def languages(tmp_path, monkeypatch):
++    """A language table naming 06 alone."""
++    path = tmp_path / "languages.toml"
++    path.write_text('version = 1\n\n[languages]\n"06" = "Hindi"\n', encoding="utf-8")
++    monkeypatch.setattr(settings, "LANGUAGES_FILE", path)
++    settings.reset()
++    return path
++
++
++@pytest.fixture
++def events_on(monkeypatch, languages, producer):
++    monkeypatch.setenv("KAFKA_RESIDENT_CALL_TOPIC", TOPIC)
++    monkeypatch.setenv("KAFKA_RESIDENT_CALL_DLQ_TOPIC", DLQ)
++    monkeypatch.setenv("KAFKA_PRODUCER_BROKERS", "localhost:9092")
++    monkeypatch.setattr(sender, "READ_PAUSE_SECONDS", (0, 0))
++    return producer
++
++
++@pytest.fixture
++def tools(monkeypatch):
++    """`mcp_client.call`, faked: `answers[tool]` is the text it answers with,
++    or a list of (text, outcome), one per try. Each call is recorded."""
++    calls, answers = [], {}
++
++    def call(name, arguments, *, tokenize=True, log_result=True):
++        calls.append({"tool": name, "arguments": arguments, "tokenize": tokenize,
++                      "log_result": log_result})
++        answer = answers[name]
++        if isinstance(answer, list):
++            answer = answer.pop(0)
++        text, outcome = answer if isinstance(answer, tuple) else (answer, mcp_client.OUTCOME_OK)
++        return mcp_client.Called(text=text, outcome=outcome)
++
++    monkeypatch.setattr(mcp_client, "call", call)
++    return SimpleNamespace(calls=calls, answers=answers)
++
++
++def uid_status(**changes) -> str:
++    return json.dumps({**F.UID_STATUS, **changes}, ensure_ascii=False)
++
++
++def packet_details(**changes) -> str:
++    return json.dumps({**F.PACKET_DETAILS, "mobileVerified": True, **changes},
++                      ensure_ascii=False)
++
++
++def payload(enrolment_type="U", refid=REF) -> dict:
++    return {"eventId": REF, "sid": F.SID,
++            "packetMetaData": {"refId": refid, "enrolmentType": enrolment_type}}
++
++
++def casebook(status="REJECTED", **resolution) -> dict:
++    return {"packet_status": {"status": status},
++            "resolution": {"request": "Change the name on the Aadhaar.",
++                           "why_rejected": "The proof does not show the new name.",
++                           "how_to_fix": "Bring a proof of identity with the new name.",
++                           "resident_action": "NEW_PACKET_WITH_DIFFERENT_ARTIFACTS",
++                           **resolution}}
++
++
++def send(enrolment_type="U", book=None, pack=PACK, **kwargs) -> str:
++    return sender.after_casebook_saved(REF, payload(enrolment_type, **kwargs), pack,
++                                       book or casebook())
++
++
++def dead_letter(producer) -> dict:
++    [message] = producer.on(DLQ)
++    assert producer.on(TOPIC) == []
++    return message
++
++
++def is_ist_now(stamp: str) -> bool:
++    sent = datetime.strptime(stamp, sender.TIMESTAMP_FORMAT).replace(tzinfo=sender.IST)
++    return abs((datetime.now(sender.IST) - sent).total_seconds()) < 60
++
++
++# ======================================================================
++# What is sent
++# ======================================================================
++
++def test_an_update_is_sent_with_the_master_records_details(events_on, tools):
++    tools.answers[UID_TOOL] = uid_status()
++
++    assert send("U") == sender.OUTCOME_SENT
++
++    [(topic, key, event)] = events_on.sent
++    assert (topic, key) == (TOPIC, REF.encode())
++    assert list(event) == ["eventId", "eventTimestamp", "txnId", "eventType", "userName",
++                           "mobileNumber", "lang", "state", "refId", "additionalInfo"]
++    assert {name: value for name, value in event.items() if name != "eventTimestamp"} == {
++        "eventId": REF, "txnId": REF, "eventType": "SAMADHAAN", "userName": F.NAME,
++        "mobileNumber": F.MOBILE, "lang": "Hindi", "state": "Karnataka", "refId": REF,
++        "additionalInfo": {}}
++    assert is_ist_now(event["eventTimestamp"])
++    # Read with the pack's fields, outside the PII scope, and never logged.
++    assert tools.calls == [{"tool": UID_TOOL, "arguments": {"refid": REF, "fields": UID_FIELDS},
++                            "tokenize": False, "log_result": False}]
++
++
++def test_a_new_enrolment_is_sent_with_the_packets_details(events_on, tools):
++    tools.answers[PACKET_TOOL] = packet_details()
++
++    assert send("N") == sender.OUTCOME_SENT
++
++    [event] = events_on.on(TOPIC)
++    assert (event["userName"], event["mobileNumber"], event["lang"], event["state"]) == (
++        F.NAME, F.MOBILE, "Hindi", "Karnataka")
++    assert [call["tool"] for call in tools.calls] == [PACKET_TOOL]
++    assert tools.calls[0]["arguments"] == {"refid": REF, "fields": PACKET_FIELDS}
++
++
++@pytest.mark.parametrize("raw", ["E", "ENROLMENT", "n"])
++def test_the_packet_types_aliases_take_its_familys_source(events_on, tools, raw):
++    tools.answers[PACKET_TOOL] = packet_details()
++    assert send(raw) == sender.OUTCOME_SENT
++    assert [call["tool"] for call in tools.calls] == [PACKET_TOOL]
++
++
++def test_a_missing_state_is_sent_empty(events_on, tools):
++    address = {**F.UID_STATUS["address"], "state_name": None}
++    tools.answers[UID_TOOL] = uid_status(address=address)
++
++    assert send("U") == sender.OUTCOME_SENT
++    assert events_on.on(TOPIC)[0]["state"] == ""
++
++
++def test_the_tools_are_asked_by_the_packets_refid_and_the_event_carries_the_casebooks(
++        events_on, tools):
++    tools.answers[UID_TOOL] = uid_status()
++
++    send("U", refid="packet-ref")
++
++    assert tools.calls[0]["arguments"]["refid"] == "packet-ref"
++    event = events_on.on(TOPIC)[0]
++    assert (event["eventId"], event["txnId"], event["refId"]) == (REF, REF, REF)
++
++
++@pytest.mark.parametrize("value, number", [
++    ("9876543210", "9876543210"), ("+91 98765-43210", "9876543210"),
++    ("+919876543210", "9876543210"), ("919876543210", "9876543210"),
++    ("09876543210", "9876543210"), (" 6000000000 ", "6000000000"), (9876543210, "9876543210"),
++    ("5876543210", None), ("98765", None), ("98765432101", None), ("+1 9876543210", None),
++    ("98765x3210", None), ({"number": "9876543210"}, None), (True, None), (None, None),
++])
++def test_the_number_sent_is_ten_digits_from_6_to_9(value, number):
++    assert sender._mobile(value) == number
++
++
++@pytest.mark.parametrize("isd_code, sent", [
++    (None, True), ("", True), ("91", True), ("+91", True), ("0091", True), (91, True),
++    ("+1", False), ("44", False), ({"code": "91"}, False),
++])
++def test_an_isd_code_other_than_91_is_no_indian_mobile(events_on, tools, isd_code, sent):
++    tools.answers[UID_TOOL] = uid_status(isd_code=isd_code)
++
++    outcome = send("U")
++
++    if sent:
++        assert outcome == sender.OUTCOME_SENT
++    else:
++        assert outcome == sender.OUTCOME_DEAD_LETTERED
++        message = dead_letter(events_on)
++        assert (message["reason"], message["detail"]) == (sender.MOBILE_INVALID, ["isd_code"])
++
++
++# ======================================================================
++# What goes to the DLQ instead
++# ======================================================================
++
++def test_the_dlq_message_says_why_and_holds_no_resident_value(events_on, tools):
++    tools.answers[PACKET_TOOL] = packet_details(mobileVerified=False)
++
++    assert send("N") == sender.OUTCOME_DEAD_LETTERED
++
++    message = dead_letter(events_on)
++    assert list(message) == ["refId", "reason", "detail", "retryable", "enrolmentType",
++                             "failedAt"]
++    assert {name: value for name, value in message.items() if name != "failedAt"} == {
++        "refId": REF, "reason": sender.MOBILE_NOT_VERIFIED, "detail": [], "retryable": False,
++        "enrolmentType": "N"}
++    assert is_ist_now(message["failedAt"])
++    assert events_on.sent[0][1] == REF.encode()
++
++
++@pytest.mark.parametrize("enrolment_type, tool, answer, reason, detail", [
++    ("N", PACKET_TOOL, {"mobile": None}, sender.NO_MOBILE, []),
++    ("N", PACKET_TOOL, {"mobile": "  "}, sender.NO_MOBILE, []),
++    ("U", UID_TOOL, {"mobile_number": None}, sender.NO_MOBILE, []),
++    ("N", PACKET_TOOL, {"mobileVerified": None}, sender.MOBILE_NOT_VERIFIED, []),
++    ("N", PACKET_TOOL, {"mobileVerified": "false"}, sender.MOBILE_NOT_VERIFIED, []),
++    ("N", PACKET_TOOL, {"mobile": "12345"}, sender.MOBILE_INVALID, ["number"]),
++    # A shape the packet has not been seen with: never guessed into a number.
++    ("N", PACKET_TOOL, {"mobile": {"number": F.MOBILE}}, sender.MOBILE_INVALID, ["number"]),
++    ("N", PACKET_TOOL, {"name": {"resName": None, "langCode": "06"}}, sender.NAME_MISSING, []),
++    ("U", UID_TOOL, {"name": "   "}, sender.NAME_MISSING, []),
++    ("U", UID_TOOL, {"language_code": None}, sender.LANGUAGE_MISSING, []),
++    ("U", UID_TOOL, {"language_code": "07"}, sender.LANGUAGE_NOT_MAPPED, ["07"]),
++    # A value that is no code is never repeated: the path may point at a name.
++    ("U", UID_TOOL, {"language_code": F.NAME}, sender.LANGUAGE_NOT_MAPPED, ["unrecognised"]),
++    ("U", UID_TOOL, {"found": False}, sender.NO_RECORD, [UID_TOOL]),
++])
++def test_a_resident_whose_details_cannot_be_used_is_not_called(
++        events_on, tools, enrolment_type, tool, answer, reason, detail):
++    tools.answers[tool] = (packet_details if tool == PACKET_TOOL else uid_status)(**answer)
++
++    assert send(enrolment_type) == sender.OUTCOME_DEAD_LETTERED
++
++    message = dead_letter(events_on)
++    assert (message["reason"], message["detail"]) == (reason, detail)
++    assert message["retryable"] is (reason in sender.RETRYABLE)
++
++
++@pytest.mark.parametrize("resolution, reason, detail", [
++    ({"resident_action": "PENDING"}, sender.RESIDENT_ACTION_PENDING, []),
++    ({"how_to_fix": None}, sender.CASEBOOK_PART_MISSING, ["how_to_fix"]),
++    ({"request": " ", "why_rejected": None}, sender.CASEBOOK_PART_MISSING,
++     ["request", "why_rejected"]),
++    ({"how_to_fix": "Submit a new packet with the proof."}, sender.WORDING_FLAGGED,
++     ["how_to_fix:internal_term"]),
++    ({"how_to_fix": "No document is needed. Visit the centre."}, sender.WORDING_FLAGGED,
++     ["how_to_fix:not_needed"]),
++])
++def test_a_casebook_with_anything_wrong_for_a_call_is_not_sent(
++        events_on, tools, resolution, reason, detail):
++    assert send("U", book=casebook(**resolution)) == sender.OUTCOME_DEAD_LETTERED
++
++    message = dead_letter(events_on)
++    assert (message["reason"], message["detail"], message["retryable"]) == (reason, detail,
++                                                                            False)
++    # Nothing is read for a casebook that cannot be sent.
++    assert tools.calls == []
++
++
++@pytest.mark.parametrize("enrolment_type", ["Z", "X", None])
++def test_a_packet_type_with_no_source_is_not_sent(events_on, tools, enrolment_type):
++    assert send(enrolment_type) == sender.OUTCOME_DEAD_LETTERED
++
++    message = dead_letter(events_on)
++    assert (message["reason"], message["retryable"], message["enrolmentType"]) == (
++        sender.ENROLMENT_TYPE_NOT_SUPPORTED, True, enrolment_type)
++    assert tools.calls == []
++
++
++@pytest.mark.parametrize("attempt, failed", [
++    (("", mcp_client.OUTCOME_CALL_FAILED), "call_failed"),
++    (("", mcp_client.OUTCOME_UNAVAILABLE), "unavailable"),
++    (("The tool reported an error, so nothing was read.", mcp_client.OUTCOME_TOOL_ERROR),
++     "tool_error"),
++    (("The service is switched off, so nothing was read.", mcp_client.OUTCOME_OK),
++     "nothing_read"),
++])
++def test_a_read_that_keeps_failing_is_tried_three_times_then_dead_lettered(
++        events_on, tools, attempt, failed):
++    tools.answers[UID_TOOL] = [attempt] * 3
++
++    assert send("U") == sender.OUTCOME_DEAD_LETTERED
++
++    assert len(tools.calls) == 3
++    message = dead_letter(events_on)
++    assert (message["reason"], message["detail"], message["retryable"]) == (
++        sender.DETAILS_READ_FAILED, [UID_TOOL, failed], True)
++
++
++def test_a_read_that_fails_once_is_sent_on_the_next_try(events_on, tools):
++    tools.answers[UID_TOOL] = [("", mcp_client.OUTCOME_CALL_FAILED),
++                               (uid_status(), mcp_client.OUTCOME_OK)]
++
++    assert send("U") == sender.OUTCOME_SENT
++    assert len(tools.calls) == 2
++
++
++def test_an_event_kafka_refuses_goes_to_the_dlq(events_on, tools):
++    tools.answers[UID_TOOL] = uid_status()
++    events_on.refuse.add(TOPIC)
++
++    assert send("U") == sender.OUTCOME_DEAD_LETTERED
++
++    message = dead_letter(events_on)
++    assert (message["reason"], message["detail"], message["retryable"]) == (
++        sender.SEND_FAILED, ["KafkaTimeoutError"], True)
++
++
++def test_an_event_the_dlq_refuses_too_is_lost_and_logged_and_nothing_raises(
++        events_on, tools, caplog):
++    tools.answers[UID_TOOL] = uid_status()
++    events_on.refuse |= {TOPIC, DLQ}
++
++    with caplog.at_level(logging.ERROR):
++        assert send("U") == sender.OUTCOME_LOST
++
++    assert events_on.sent == []
++    assert "Resident call event lost" in caplog.text and REF in caplog.text
++
++
++def test_no_producer_is_lost_too(events_on, tools, monkeypatch):
++    tools.answers[UID_TOOL] = uid_status()
++    monkeypatch.setattr(kafka_producer, "get_call_event_producer", lambda: None)
++
++    assert send("U") == sender.OUTCOME_LOST
++
++
++def test_an_unexpected_failure_is_dead_lettered_by_its_type(events_on, tools, monkeypatch):
++    tools.answers[UID_TOOL] = uid_status()
++
++    def broken(answer, source):
++        raise KeyError(F.NAME)
++
++    monkeypatch.setattr(sender, "_contact", broken)
++
++    assert send("U") == sender.OUTCOME_DEAD_LETTERED
++    message = dead_letter(events_on)
++    assert (message["reason"], message["detail"]) == (sender.INTERNAL_ERROR, ["KeyError"])
++
++
++# ======================================================================
++# What sends nothing at all
++# ======================================================================
++
++@pytest.mark.parametrize("status", ["NEEDS_MANUAL_REVIEW", "FAILED_SYNTHESIS_PARSE",
++                                    "FAILED_TIMEOUT", "DLQ", "FAILED_SHUTDOWN", None])
++def test_a_casebook_not_rejected_sends_nothing_to_either_topic(events_on, tools, status):
++    assert send("U", book=casebook(status=status)) is None
++    assert events_on.sent == [] and tools.calls == []
++
++
++@pytest.mark.parametrize("pack", ["enu-biometric", "_default", None, "no-such-pack"])
++def test_a_pack_that_does_not_send_sends_nothing(events_on, tools, pack):
++    assert send("U", pack=pack) is None
++    assert events_on.sent == [] and tools.calls == []
++
++
++def test_with_the_topic_unset_nothing_is_read_or_sent(languages, producer, tools):
++    assert send("U") is None
++    assert producer.sent == [] and tools.calls == []
++
++
++def test_a_registry_that_cannot_be_read_sends_nothing_and_raises_nothing(
++        events_on, tools, monkeypatch):
++    def broken(name, registry=None):
++        raise RuntimeError("no registry")
++
++    monkeypatch.setattr(sr, "call_event_sources", broken)
++    assert send("U") is None
++    assert events_on.sent == []
++
++
++# ======================================================================
++# No resident value is logged; every packet is counted
++# ======================================================================
++
++def test_no_resident_value_reaches_a_log_line_or_the_dlq(events_on, tools, caplog):
++    tools.answers[UID_TOOL] = uid_status()
++    tools.answers[PACKET_TOOL] = packet_details(mobileVerified=False)
++
++    with caplog.at_level(logging.DEBUG):
++        assert send("U") == sender.OUTCOME_SENT
++        assert send("N") == sender.OUTCOME_DEAD_LETTERED
++        tools.answers[UID_TOOL] = uid_status(language_code=F.NAME)
++        assert send("U") == sender.OUTCOME_DEAD_LETTERED
++
++    assert "Resident call event sent" in caplog.text
++    assert "sent to the call-event DLQ" in caplog.text
++    kept = caplog.text + json.dumps(events_on.on(DLQ), ensure_ascii=False)
++    assert [value for value in F.PERSONAL if value in kept] == []
++
++
++def _increments(act) -> dict:
++    def samples():
++        return {tuple(sorted(sample.labels.items())): sample.value
++                for metric in metrics.CALL_EVENTS.collect() for sample in metric.samples
++                if sample.name.endswith("_total")}
++
++    before = samples()
++    act()
++    after = samples()
++    return {labels: value - before.get(labels, 0) for labels, value in after.items()
++            if value != before.get(labels, 0)}
++
++
++def test_each_packet_is_counted_by_outcome_and_reason(events_on, tools):
++    tools.answers[UID_TOOL] = uid_status()
++
++    def act():
++        send("U")
++        send("Z")
++        events_on.refuse |= {TOPIC, DLQ}
++        send("U")
++
++    assert _increments(act) == {
++        (("outcome", "sent"), ("reason", "none"), ("service", PACK)): 1,
++        (("outcome", "dead_lettered"), ("reason", sender.ENROLMENT_TYPE_NOT_SUPPORTED),
++         ("service", PACK)): 1,
++        (("outcome", "lost"), ("reason", sender.SEND_FAILED), ("service", PACK)): 1,
++    }
++
++
++# ======================================================================
++# The read itself (mcp_client)
++# ======================================================================
++
++def test_a_read_without_tokens_skips_the_packets_scope_and_the_result_line(monkeypatch):
++    scope = object()
++    seen = []
++
++    async def outcome(server, name, arguments, context=None, pii_scope=None, *,
++                      log_result=True):
++        seen.append((pii_scope, log_result))
++        return "{}", mcp_client.OUTCOME_OK
++
++    monkeypatch.setattr(mcp_client.pii, "current", lambda: scope)
++    monkeypatch.setattr(mcp_client, "_locate", lambda name: (
++        SimpleNamespace(server=None, name=name, description=""), {}))
++    monkeypatch.setattr(mcp_client, "_call_outcome", outcome)
++
++    mcp_client.call(UID_TOOL, {"refid": REF})
++    mcp_client.call(UID_TOOL, {"refid": REF}, tokenize=False, log_result=False)
++
++    assert seen == [(scope, True), (None, False)]
++
++
++def test_a_call_logged_without_its_result_still_says_it_was_made(caplog):
++    server = SimpleNamespace(name="samadhaan_db", kind="tools")
++
++    with caplog.at_level(logging.DEBUG):
++        mcp_client._log_call(server, UID_TOOL, {"refid": REF, "fields": ["mobile_number"]},
++                             {"role": "call_event"}, mcp_client.OUTCOME_OK, 0.0, F.MOBILE,
++                             log_result=False)
++
++    assert "Agent tool call" in caplog.text and "mobile_number" in caplog.text
++    assert "Agent tool call result" not in caplog.text and F.MOBILE not in caplog.text
++
++
++def _listed(name, fields) -> SimpleNamespace:
++    return SimpleNamespace(name=name, input_schema={
++        "properties": {"fields": {"type": "array", "items": {"enum": list(fields)}}}})
++
++
++def test_a_catalog_serving_every_source_field_is_not_remarked_on(caplog):
++    tools = [_listed(UID_TOOL, UID_FIELDS + ["dob"]), _listed(PACKET_TOOL, PACKET_FIELDS)]
++    with caplog.at_level(logging.WARNING):
++        mcp_client._check_call_event_fields(tools)
++    assert "call-event source" not in caplog.text
++
++
++def test_a_field_the_tool_server_does_not_take_yet_is_remarked_on(caplog):
++    """samadhaan-db-mcp deployed after this service: no mobileVerified yet."""
++    tools = [_listed(UID_TOOL, UID_FIELDS), _listed(PACKET_TOOL, ["name", "mobile", "address"])]
++    with caplog.at_level(logging.WARNING):
++        mcp_client._check_call_event_fields(tools)
++    assert "asks a tool for fields it does not take" in caplog.text
++    assert "mobileVerified" in caplog.text and PACKET_TOOL in caplog.text
++
++
++def test_a_source_tool_no_server_lists_is_remarked_on_unless_a_server_failed(caplog):
++    with caplog.at_level(logging.WARNING):
++        mcp_client._check_call_event_fields([_listed(UID_TOOL, UID_FIELDS)], failed=True)
++    assert "call-event source" not in caplog.text
++    with caplog.at_level(logging.WARNING):
++        mcp_client._check_call_event_fields([_listed(UID_TOOL, UID_FIELDS)])
++    assert "names a tool no server lists" in caplog.text and PACKET_TOOL in caplog.text
++
++
++# ======================================================================
++# Start-up and configuration
++# ======================================================================
++
++@pytest.fixture
++def configured(monkeypatch, languages):
++    monkeypatch.setenv("KAFKA_RESIDENT_CALL_TOPIC", TOPIC)
++    monkeypatch.setenv("KAFKA_RESIDENT_CALL_DLQ_TOPIC", DLQ)
++    monkeypatch.setenv("KAFKA_PRODUCER_BROKERS", "broker-1:9092, broker-2:9092")
++
++
++def test_off_by_default_and_then_nothing_else_is_required(monkeypatch):
++    assert not settings.enabled()
++    assert settings.validate() == []
++
++
++def test_a_full_configuration_is_valid(configured):
++    assert settings.validate() == []
++    assert kafka_producer.producer_brokers() == ["broker-1:9092", "broker-2:9092"]
++
++
++@pytest.mark.parametrize("changes, expected", [
++    ({"KAFKA_PRODUCER_BROKERS": None}, "KAFKA_PRODUCER_BROKERS must name at least one broker"),
++    ({"KAFKA_PRODUCER_BROKERS": " , "}, "KAFKA_PRODUCER_BROKERS must name at least one broker"),
++    ({"KAFKA_RESIDENT_CALL_DLQ_TOPIC": None}, "KAFKA_RESIDENT_CALL_DLQ_TOPIC must be set too"),
++    ({"KAFKA_RESIDENT_CALL_DLQ_TOPIC": TOPIC}, "which is also KAFKA_RESIDENT_CALL_TOPIC"),
++    ({"KAFKA_CONSUMER_TOPIC_NAME": "rejections", "KAFKA_RESIDENT_CALL_TOPIC": "rejections"},
++     "which is also KAFKA_CONSUMER_TOPIC_NAME"),
++    ({"KAFKA_DLQ_TOPIC": "packets-dlq", "KAFKA_RESIDENT_CALL_DLQ_TOPIC": "packets-dlq"},
++     "which is also KAFKA_DLQ_TOPIC"),
++    ({"DLT_CONSUMER_TOPIC_NAME": "a-dlt, b-dlt", "KAFKA_RESIDENT_CALL_TOPIC": "b-dlt"},
++     "which DLT_CONSUMER_TOPIC_NAME lists"),
++])
++def test_a_configuration_the_events_cannot_run_on_is_refused(configured, monkeypatch, changes,
++                                                             expected):
++    for name, value in changes.items():
++        if value is None:
++            monkeypatch.delenv(name, raising=False)
++        else:
++            monkeypatch.setenv(name, value)
++
++    errors = settings.validate()
++
++    assert any(expected in error for error in errors), errors
++
++
++def test_the_service_does_not_start_without_the_producer_brokers(configured, monkeypatch,
++                                                                 capsys):
++    from src.utils import config_validator
++
++    monkeypatch.delenv("KAFKA_PRODUCER_BROKERS")
++    with pytest.raises(SystemExit):
++        config_validator.validate_config()
++    assert "KAFKA_PRODUCER_BROKERS must name at least one broker" in capsys.readouterr().err
++
++
++def test_the_service_starts_with_the_events_configured(configured, monkeypatch):
++    from src.utils import config_validator
++
++    monkeypatch.setenv("CASEBOOK_STORAGE_BACKEND", "local")
++    monkeypatch.setenv("CHECKPOINT_BACKEND", "sqlite")
++    config_validator.validate_config()   # must not raise
++
++
++@pytest.mark.parametrize("text, expected", [
++    ('version = 1\n[languages]\n"06" = "Hindi"\n" TA " = " Tamil "\n',
++     {"06": "Hindi", "ta": "Tamil"}),
++    ("version = 1\n", {}),
++])
++def test_the_language_table_is_read_by_code(tmp_path, text, expected):
++    path = tmp_path / "languages.toml"
++    path.write_text(text, encoding="utf-8")
++    assert settings.read_languages(path) == expected
++
++
++@pytest.mark.parametrize("text, expected", [
++    ('[languages]\n"06" = "Hindi"\n', "must say version = 1"),
++    ('version = 2\n[languages]\n', "must say version = 1"),
++    ('version = 1\nlanguages = "Hindi"\n', "must be a table"),
++    ('version = 1\n[languages]\n"06" = ""\n', "must map to a language's name"),
++    ('version = 1\n[languages]\n"06" = 6\n', "must map to a language's name"),
++    ('version = 1\n[languages]\n"ta" = "Tamil"\n"TA" = "Tamil"\n', "listed twice"),
++    ("version = 1\n[languages\n", "cannot be read"),
++])
++def test_a_language_table_that_cannot_be_used_is_refused_at_start_up(
++        configured, tmp_path, monkeypatch, text, expected):
++    path = tmp_path / "broken.toml"
++    path.write_text(text, encoding="utf-8")
++    monkeypatch.setattr(settings, "LANGUAGES_FILE", path)
++    settings.reset()
++
++    assert any(expected in error for error in settings.validate())
++
++
++def test_the_shipped_language_table_parses():
++    table = settings.read_languages(settings.LANGUAGES_FILE)
++    assert all(isinstance(name, str) and name for name in table.values())
++
++
++# ======================================================================
++# The pack's `call_event` section
++# ======================================================================
++
++def test_enu_demographic_sends_new_enrolments_and_updates_only():
++    sources = sr.call_event_sources(PACK)
++    assert sorted(sources) == ["E", "U"]
++    assert (sources["E"]["tool"], sources["E"]["fields"]) == (PACKET_TOOL, PACKET_FIELDS)
++    assert (sources["U"]["tool"], sources["U"]["fields"]) == (UID_TOOL, UID_FIELDS)
++    for pack in ("enu-biometric", "_default"):
++        assert sr.call_event_sources(pack) == {}
++
++
++@pytest.mark.parametrize("raw, family", [
++    ("N", "E"), ("U", "U"), ("Z", "Z"), (" u ", "U"), ("E", "E"), ("ENROLMENT", "E"),
++    ("UPDATE", "U"), ("REACTIVATION", "Z"), ("X", None), ("", None), (None, None),
++])
++def test_a_packet_type_is_put_in_the_packs_family(raw, family):
++    assert sr.enrolment_family(PACK, raw) == family
++
++
++def _edit(pack_copy, pack, change) -> list:
++    """The registry's errors once `change` is made to the pack's service.json."""
++    path = pack_copy / pack / sr.SERVICE_FILE
++    document = json.loads(path.read_text(encoding="utf-8"))
++    change(document)
++    path.write_text(json.dumps(document), encoding="utf-8")
++    sr.reset()
++    return sr.load().errors
++
++
++def _source(document, family="U"):
++    return document["call_event"]["sources"][family]
++
++
++@pytest.mark.parametrize("change, expected", [
++    (lambda d: d["call_event"].update(when="always"), "has unknown key(s) ['when']"),
++    (lambda d: d["call_event"].update(send="yes"), "call_event.send must be true or false"),
++    (lambda d: d["call_event"].pop("sources"), "sources is required when send is true"),
++    (lambda d: d["call_event"].update(sources={}), "must map enrolment families to sources"),
++    (lambda d: d["call_event"]["sources"].update(Q=_source(d)),
++     "'Q' is not one of the pack's enrolment families"),
++    (lambda d: _source(d).pop("mobile"), "is missing ['mobile']"),
++    (lambda d: _source(d).update(state=""), "sources.U.state must be a non-empty string"),
++    (lambda d: _source(d).update(isd_code=91), "sources.U.isd_code must be a non-empty string"),
++    (lambda d: _source(d).update(fields=[]), "sources.U.fields must name at least one field"),
++    (lambda d: _source(d).update(fields="name"), "sources.U.fields must be a list"),
++    (lambda d: _source(d).update(phone="mobile_number"), "has unknown key(s) ['phone']"),
++])
++def test_a_call_event_section_that_cannot_be_used_is_reported(pack_copy, change, expected):
++    errors = _edit(pack_copy, PACK, change)
++    assert any(expected in error for error in errors), errors
++
++
++def test_the_default_pack_cannot_send(pack_copy):
++    errors = _edit(pack_copy, "_default", lambda d: d.update(call_event={"send": True}))
++    assert any("the default pack has no tools to read" in error for error in errors), errors
++
++
++def test_a_pack_not_sending_needs_no_sources(pack_copy):
++    assert not _edit(pack_copy, PACK, lambda d: d.update(call_event={"send": False}))
++    assert sr.call_event_sources(PACK) == {}
+diff --git a/tests/test_pii_end_to_end.py b/tests/test_pii_end_to_end.py
+index 62d8c5a..76dd9bc 100644
+--- a/tests/test_pii_end_to_end.py
++++ b/tests/test_pii_end_to_end.py
+@@ -223,6 +223,65 @@ def test_no_value_reaches_the_log_lines(tmp_path, monkeypatch, tool_server, capl
+     assert _plaintext(caplog.text) == []
+ 
+ 
++def test_the_call_event_carries_the_values_and_nothing_else_keeps_them(
++        tmp_path, monkeypatch, tool_server, caplog, vault_mode):
++    """With the call events on, the saved casebook's resident is read again
++    over MCP -- outside the packet's scope, so the event gets the values and
++    the vault nothing new -- and no log line holds a value."""
++    from src.call_events import sender, settings
++    from src.utils import kafka_producer
++
++    languages = tmp_path / "languages.toml"
++    languages.write_text('version = 1\n\n[languages]\n"06" = "Hindi"\n', encoding="utf-8")
++    monkeypatch.setattr(settings, "LANGUAGES_FILE", languages)
++    settings.reset()
++    monkeypatch.setenv("KAFKA_RESIDENT_CALL_TOPIC", "resident-calls")
++    monkeypatch.setenv("KAFKA_RESIDENT_CALL_DLQ_TOPIC", "resident-calls-dlq")
++    monkeypatch.setenv("KAFKA_PRODUCER_BROKERS", "localhost:9092")
++
++    sent = []
++
++    class Producer:
++        def send(self, topic, key=None, value=None):
++            sent.append((topic, key, json.loads(json.dumps(value))))
++            return type("Future", (), {"get": lambda self, timeout=None: None})()
++
++        def flush(self):
++            pass
++
++    monkeypatch.setattr(kafka_producer, "get_call_event_producer", Producer)
++
++    held = {}
++    after_save = sender.after_casebook_saved
++
++    def watched(event_id, *args):
++        held["before"] = pii.vault().entries(event_id)
++        held["outcome"] = after_save(event_id, *args)
++        held["after"] = pii.vault().entries(event_id)
++        return held["outcome"]
++
++    monkeypatch.setattr(sender, "after_casebook_saved", watched)
++
++    with caplog.at_level(logging.DEBUG), \
++            packet_run(tmp_path, monkeypatch, tool_server) as result:
++        assert result["response"]["status"] == "processed", result["response"]
++
++    assert held["outcome"] == sender.OUTCOME_SENT
++    assert held["after"] == held["before"]
++    [(topic, key, event)] = sent
++    assert (topic, key) == ("resident-calls", F.REF.encode())
++    assert {name: event[name] for name in ("eventId", "txnId", "refId", "userName",
++                                            "mobileNumber", "lang", "state")} == {
++        "eventId": F.REF, "txnId": F.REF, "refId": F.REF, "userName": F.NAME,
++        "mobileNumber": F.MOBILE, "lang": "Hindi", "state": "Karnataka"}
++    # The read was made, and logged without its result.
++    assert "Resident call event sent" in caplog.text
++    [read] = [line for line in caplog.text.splitlines()
++              if "Agent tool call" in line and "role=call_event" in line]
++    assert "tool=demo_get_uid_status" in read and "Agent tool call result" not in read
++    assert _plaintext(caplog.text) == []
++
++
+ def test_a_resumed_run_resolves_its_tokens_after_the_caches_are_cleared(run):
+     casebook = run["storage"].load(F.REF)
+     ledger.reset()
+diff --git a/tools/grafana/build_dashboard.py b/tools/grafana/build_dashboard.py
+index db35e2d..64abb77 100644
+--- a/tools/grafana/build_dashboard.py
++++ b/tools/grafana/build_dashboard.py
+@@ -329,6 +329,18 @@ ts("Investigator retries (avg / p90)",
+    [(f"sum(rate({P}investigator_retries_sum{{{INST}}}[{RI}])) / sum(rate({P}investigator_retries_count{{{INST}}}[{RI}]))", "avg"),
+     (q(0.9, "investigator_retries"), "p90")],
+    desc="Reviewer rejections before approval or escalation.")
++ts("Resident call events / min by outcome",
++   [(r("call_events_total", PS, "outcome", " * 60"), "{{outcome}}")], stack=True,
++   desc="REJECTED casebooks of a pack whose call_event.send is true (src/call_events). sent: the "
++        "calling service was told to phone the resident. dead_lettered: not sent, and why went to "
++        "the call-event DLQ. lost: not sent, and the DLQ refused it too.")
++ts("Resident call events not sent / min by reason",
++   [(r("call_events_total", PS + ', outcome!="sent"', "reason, outcome", " * 60"),
++     "{{reason}} {{outcome}}")], stack=True,
++   desc="The casebook (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED); the "
++        "resident's details (NO_RECORD, NO_MOBILE, MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, "
++        "LANGUAGE_MISSING); the configuration (ENROLMENT_TYPE_NOT_SUPPORTED, LANGUAGE_NOT_MAPPED); or "
++        "a failure (DETAILS_READ_FAILED, SEND_FAILED, INTERNAL_ERROR).")
+ 
+ 
+ row("Rejection lane: knowledge sources")
+diff --git a/tools/grafana/packet-crm-dashboard.json b/tools/grafana/packet-crm-dashboard.json
+index f502283..ab4c996 100644
+--- a/tools/grafana/packet-crm-dashboard.json
++++ b/tools/grafana/packet-crm-dashboard.json
+@@ -2734,23 +2734,143 @@
+         }
+       }
+     },
++    {
++      "type": "timeseries",
++      "title": "Resident call events / min by outcome",
++      "id": 44,
++      "datasource": {
++        "type": "prometheus",
++        "uid": "${datasource}"
++      },
++      "description": "REJECTED casebooks of a pack whose call_event.send is true (src/call_events). sent: the calling service was told to phone the resident. dead_lettered: not sent, and why went to the call-event DLQ. lost: not sent, and the DLQ refused it too.",
++      "gridPos": {
++        "h": 8,
++        "w": 12,
++        "x": 0,
++        "y": 83
++      },
++      "targets": [
++        {
++          "datasource": {
++            "type": "prometheus",
++            "uid": "${datasource}"
++          },
++          "expr": "sum by (outcome) (rate(agentic_resident_crm_call_events_total{namespace=~\"$namespace\", instance=~\"$instance\", service=~\"$service\"}[$__rate_interval])) * 60",
++          "legendFormat": "{{outcome}}",
++          "refId": "A"
++        }
++      ],
++      "fieldConfig": {
++        "defaults": {
++          "unit": "short",
++          "custom": {
++            "drawStyle": "line",
++            "lineWidth": 1,
++            "fillOpacity": 15,
++            "showPoints": "never",
++            "spanNulls": false,
++            "stacking": {
++              "mode": "normal",
++              "group": "A"
++            }
++          }
++        },
++        "overrides": []
++      },
++      "options": {
++        "legend": {
++          "displayMode": "table",
++          "placement": "right",
++          "calcs": [
++            "mean",
++            "max",
++            "lastNotNull"
++          ],
++          "showLegend": true
++        },
++        "tooltip": {
++          "mode": "multi",
++          "sort": "desc"
++        }
++      }
++    },
++    {
++      "type": "timeseries",
++      "title": "Resident call events not sent / min by reason",
++      "id": 45,
++      "datasource": {
++        "type": "prometheus",
++        "uid": "${datasource}"
++      },
++      "description": "The casebook (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED); the resident's details (NO_RECORD, NO_MOBILE, MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, LANGUAGE_MISSING); the configuration (ENROLMENT_TYPE_NOT_SUPPORTED, LANGUAGE_NOT_MAPPED); or a failure (DETAILS_READ_FAILED, SEND_FAILED, INTERNAL_ERROR).",
++      "gridPos": {
++        "h": 8,
++        "w": 12,
++        "x": 12,
++        "y": 83
++      },
++      "targets": [
++        {
++          "datasource": {
++            "type": "prometheus",
++            "uid": "${datasource}"
++          },
++          "expr": "sum by (reason, outcome) (rate(agentic_resident_crm_call_events_total{namespace=~\"$namespace\", instance=~\"$instance\", service=~\"$service\", outcome!=\"sent\"}[$__rate_interval])) * 60",
++          "legendFormat": "{{reason}} {{outcome}}",
++          "refId": "A"
++        }
++      ],
++      "fieldConfig": {
++        "defaults": {
++          "unit": "short",
++          "custom": {
++            "drawStyle": "line",
++            "lineWidth": 1,
++            "fillOpacity": 15,
++            "showPoints": "never",
++            "spanNulls": false,
++            "stacking": {
++              "mode": "normal",
++              "group": "A"
++            }
++          }
++        },
++        "overrides": []
++      },
++      "options": {
++        "legend": {
++          "displayMode": "table",
++          "placement": "right",
++          "calcs": [
++            "mean",
++            "max",
++            "lastNotNull"
++          ],
++          "showLegend": true
++        },
++        "tooltip": {
++          "mode": "multi",
++          "sort": "desc"
++        }
++      }
++    },
+     {
+       "type": "row",
+       "title": "Rejection lane: knowledge sources",
+-      "id": 44,
++      "id": 46,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 83
++        "y": 91
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "Runbook lookups / min by outcome",
+-      "id": 45,
++      "id": 47,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -2760,7 +2880,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 84
++        "y": 92
+       },
+       "targets": [
+         {
+@@ -2810,7 +2930,7 @@
+     {
+       "type": "timeseries",
+       "title": "Runbook hit rate by service",
+-      "id": 46,
++      "id": 48,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -2820,7 +2940,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 84
++        "y": 92
+       },
+       "targets": [
+         {
+@@ -2872,7 +2992,7 @@
+     {
+       "type": "timeseries",
+       "title": "Reason-code doc lookups / min",
+-      "id": 47,
++      "id": 49,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -2882,7 +3002,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 92
++        "y": 100
+       },
+       "targets": [
+         {
+@@ -2932,7 +3052,7 @@
+     {
+       "type": "timeseries",
+       "title": "Reason-code doc miss rate by service",
+-      "id": 48,
++      "id": 50,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -2942,7 +3062,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 92
++        "y": 100
+       },
+       "targets": [
+         {
+@@ -2994,7 +3114,7 @@
+     {
+       "type": "timeseries",
+       "title": "Prompt trims / min by node",
+-      "id": 49,
++      "id": 51,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3004,7 +3124,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 100
++        "y": 108
+       },
+       "targets": [
+         {
+@@ -3054,7 +3174,7 @@
+     {
+       "type": "timeseries",
+       "title": "Shadow runbook divergence / hour",
+-      "id": 50,
++      "id": 52,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3064,7 +3184,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 100
++        "y": 108
+       },
+       "targets": [
+         {
+@@ -3114,20 +3234,20 @@
+     {
+       "type": "row",
+       "title": "LLM",
+-      "id": 51,
++      "id": 53,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 108
++        "y": 116
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "LLM request latency (p50 / p95 / p99)",
+-      "id": 52,
++      "id": 54,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3137,7 +3257,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 109
++        "y": 117
+       },
+       "targets": [
+         {
+@@ -3205,7 +3325,7 @@
+     {
+       "type": "timeseries",
+       "title": "LLM request latency p95 by node",
+-      "id": 53,
++      "id": 55,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3215,7 +3335,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 109
++        "y": 117
+       },
+       "targets": [
+         {
+@@ -3265,7 +3385,7 @@
+     {
+       "type": "timeseries",
+       "title": "LLM requests / min by node and outcome",
+-      "id": 54,
++      "id": 56,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3275,7 +3395,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 117
++        "y": 125
+       },
+       "targets": [
+         {
+@@ -3325,7 +3445,7 @@
+     {
+       "type": "timeseries",
+       "title": "LLM requests in flight by node",
+-      "id": 55,
++      "id": 57,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3335,7 +3455,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 117
++        "y": 125
+       },
+       "targets": [
+         {
+@@ -3385,7 +3505,7 @@
+     {
+       "type": "timeseries",
+       "title": "Model-call slots: in use, waiting and the limit",
+-      "id": 56,
++      "id": 58,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3395,7 +3515,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 125
++        "y": 133
+       },
+       "targets": [
+         {
+@@ -3463,7 +3583,7 @@
+     {
+       "type": "timeseries",
+       "title": "Model-call slot wait (p50 / p95)",
+-      "id": 57,
++      "id": 59,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3473,7 +3593,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 125
++        "y": 133
+       },
+       "targets": [
+         {
+@@ -3532,7 +3652,7 @@
+     {
+       "type": "timeseries",
+       "title": "Tokens per request (p50 / p95) by direction",
+-      "id": 58,
++      "id": 60,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3542,7 +3662,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 133
++        "y": 141
+       },
+       "targets": [
+         {
+@@ -3601,7 +3721,7 @@
+     {
+       "type": "timeseries",
+       "title": "Output tokens / s by model",
+-      "id": 59,
++      "id": 61,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3611,7 +3731,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 133
++        "y": 141
+       },
+       "targets": [
+         {
+@@ -3661,7 +3781,7 @@
+     {
+       "type": "timeseries",
+       "title": "Tokens / min by node and direction",
+-      "id": 60,
++      "id": 62,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3671,7 +3791,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 141
++        "y": 149
+       },
+       "targets": [
+         {
+@@ -3721,7 +3841,7 @@
+     {
+       "type": "timeseries",
+       "title": "Agent runs / min by node and outcome",
+-      "id": 61,
++      "id": 63,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3731,7 +3851,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 141
++        "y": 149
+       },
+       "targets": [
+         {
+@@ -3781,7 +3901,7 @@
+     {
+       "type": "timeseries",
+       "title": "Agent run non-ok share by node",
+-      "id": 62,
++      "id": 64,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3791,7 +3911,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 149
++        "y": 157
+       },
+       "targets": [
+         {
+@@ -3842,7 +3962,7 @@
+     {
+       "type": "timeseries",
+       "title": "Synthesis wording flags / min by part and check",
+-      "id": 63,
++      "id": 65,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3852,7 +3972,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 149
++        "y": 157
+       },
+       "targets": [
+         {
+@@ -3902,7 +4022,7 @@
+     {
+       "type": "timeseries",
+       "title": "Avg tokens per packet (rejection lane)",
+-      "id": 64,
++      "id": 66,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3912,7 +4032,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 157
++        "y": 165
+       },
+       "targets": [
+         {
+@@ -3962,20 +4082,20 @@
+     {
+       "type": "row",
+       "title": "PII tokens (rejection lane, packs opted in)",
+-      "id": 65,
++      "id": 67,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 165
++        "y": 173
+       },
+       "panels": []
+     },
+     {
+       "type": "stat",
+       "title": "Casebook findings (should be 0)",
+-      "id": 66,
++      "id": 68,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -3985,7 +4105,7 @@
+         "h": 4,
+         "w": 4,
+         "x": 0,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4040,7 +4160,7 @@
+     {
+       "type": "stat",
+       "title": "Escalated for an unrecognised value",
+-      "id": 67,
++      "id": 69,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4050,7 +4170,7 @@
+         "h": 4,
+         "w": 4,
+         "x": 4,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4105,7 +4225,7 @@
+     {
+       "type": "stat",
+       "title": "Vault errors",
+-      "id": 68,
++      "id": 70,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4115,7 +4235,7 @@
+         "h": 4,
+         "w": 4,
+         "x": 8,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4170,7 +4290,7 @@
+     {
+       "type": "stat",
+       "title": "Unresolved tokens",
+-      "id": 69,
++      "id": 71,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4180,7 +4300,7 @@
+         "h": 4,
+         "w": 4,
+         "x": 12,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4235,7 +4355,7 @@
+     {
+       "type": "stat",
+       "title": "Unlisted tool fields",
+-      "id": 70,
++      "id": 72,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4245,7 +4365,7 @@
+         "h": 4,
+         "w": 4,
+         "x": 16,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4300,7 +4420,7 @@
+     {
+       "type": "stat",
+       "title": "Tokens",
+-      "id": 71,
++      "id": 73,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4310,7 +4430,7 @@
+         "h": 4,
+         "w": 4,
+         "x": 20,
+-        "y": 166
++        "y": 174
+       },
+       "targets": [
+         {
+@@ -4361,7 +4481,7 @@
+     {
+       "type": "timeseries",
+       "title": "Tokens / min by field and how",
+-      "id": 72,
++      "id": 74,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4371,7 +4491,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 170
++        "y": 178
+       },
+       "targets": [
+         {
+@@ -4421,7 +4541,7 @@
+     {
+       "type": "timeseries",
+       "title": "Vault latency p95 by operation",
+-      "id": 73,
++      "id": 75,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4431,7 +4551,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 170
++        "y": 178
+       },
+       "targets": [
+         {
+@@ -4481,7 +4601,7 @@
+     {
+       "type": "timeseries",
+       "title": "Vault errors / min by operation",
+-      "id": 74,
++      "id": 76,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4491,7 +4611,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 178
++        "y": 186
+       },
+       "targets": [
+         {
+@@ -4541,7 +4661,7 @@
+     {
+       "type": "timeseries",
+       "title": "Remote vault answers / min by status",
+-      "id": 75,
++      "id": 77,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4551,7 +4671,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 178
++        "y": 186
+       },
+       "targets": [
+         {
+@@ -4601,7 +4721,7 @@
+     {
+       "type": "timeseries",
+       "title": "Unresolved tokens / min by reason",
+-      "id": 76,
++      "id": 78,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4611,7 +4731,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 186
++        "y": 194
+       },
+       "targets": [
+         {
+@@ -4661,7 +4781,7 @@
+     {
+       "type": "timeseries",
+       "title": "Escalations / min by service",
+-      "id": 77,
++      "id": 79,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4671,7 +4791,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 186
++        "y": 194
+       },
+       "targets": [
+         {
+@@ -4721,7 +4841,7 @@
+     {
+       "type": "timeseries",
+       "title": "Casebook findings / min by field",
+-      "id": 78,
++      "id": 80,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4731,7 +4851,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 194
++        "y": 202
+       },
+       "targets": [
+         {
+@@ -4781,7 +4901,7 @@
+     {
+       "type": "bargauge",
+       "title": "Unlisted tool fields by tool (selected range)",
+-      "id": 79,
++      "id": 81,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4791,7 +4911,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 194
++        "y": 202
+       },
+       "targets": [
+         {
+@@ -4832,20 +4952,20 @@
+     {
+       "type": "row",
+       "title": "Log pipeline",
+-      "id": 80,
++      "id": 82,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 202
++        "y": 210
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "Packet log fetches / min by lane and outcome",
+-      "id": 81,
++      "id": 83,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4855,7 +4975,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 203
++        "y": 211
+       },
+       "targets": [
+         {
+@@ -4905,7 +5025,7 @@
+     {
+       "type": "timeseries",
+       "title": "Packet log fetch problems / min by service and outcome",
+-      "id": 82,
++      "id": 84,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4915,7 +5035,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 203
++        "y": 211
+       },
+       "targets": [
+         {
+@@ -4965,7 +5085,7 @@
+     {
+       "type": "timeseries",
+       "title": "Prefetch calls / min by tool, stage and outcome",
+-      "id": 83,
++      "id": 85,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -4975,7 +5095,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 211
++        "y": 219
+       },
+       "targets": [
+         {
+@@ -5025,7 +5145,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kubernetes pod log reads / min by outcome",
+-      "id": 84,
++      "id": 86,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5035,7 +5155,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 211
++        "y": 219
+       },
+       "targets": [
+         {
+@@ -5085,7 +5205,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetches / min by source and outcome",
+-      "id": 85,
++      "id": 87,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5095,7 +5215,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 219
++        "y": 227
+       },
+       "targets": [
+         {
+@@ -5145,7 +5265,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch failure share by source",
+-      "id": 86,
++      "id": 88,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5155,7 +5275,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 219
++        "y": 227
+       },
+       "targets": [
+         {
+@@ -5206,7 +5326,7 @@
+     {
+       "type": "timeseries",
+       "title": "Log fetch latency p95 by source",
+-      "id": 87,
++      "id": 89,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5216,7 +5336,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 227
++        "y": 235
+       },
+       "targets": [
+         {
+@@ -5266,7 +5386,7 @@
+     {
+       "type": "timeseries",
+       "title": "Records per fetch (p50 / p95) by source",
+-      "id": 88,
++      "id": 90,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5276,7 +5396,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 227
++        "y": 235
+       },
+       "targets": [
+         {
+@@ -5335,7 +5455,7 @@
+     {
+       "type": "timeseries",
+       "title": "Evidence gaps / hour by type",
+-      "id": 89,
++      "id": 91,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5345,7 +5465,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 235
++        "y": 243
+       },
+       "targets": [
+         {
+@@ -5395,7 +5515,7 @@
+     {
+       "type": "timeseries",
+       "title": "PII redactions / min by pattern",
+-      "id": 90,
++      "id": 92,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5405,7 +5525,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 235
++        "y": 243
+       },
+       "targets": [
+         {
+@@ -5455,20 +5575,20 @@
+     {
+       "type": "row",
+       "title": "External dependencies: S3",
+-      "id": 91,
++      "id": 93,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 243
++        "y": 251
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "S3 requests / min by operation and outcome",
+-      "id": 92,
++      "id": 94,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5478,7 +5598,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 244
++        "y": 252
+       },
+       "targets": [
+         {
+@@ -5528,7 +5648,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 error share by operation",
+-      "id": 93,
++      "id": 95,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5538,7 +5658,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 244
++        "y": 252
+       },
+       "targets": [
+         {
+@@ -5589,7 +5709,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 upload / download latency (p50 / p95 / p99)",
+-      "id": 94,
++      "id": 96,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5599,7 +5719,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 252
++        "y": 260
+       },
+       "targets": [
+         {
+@@ -5667,7 +5787,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 latency p95 by operation and outcome",
+-      "id": 95,
++      "id": 97,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5677,7 +5797,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 252
++        "y": 260
+       },
+       "targets": [
+         {
+@@ -5727,7 +5847,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 errors / min by operation and error",
+-      "id": 96,
++      "id": 98,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5737,7 +5857,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 260
++        "y": 268
+       },
+       "targets": [
+         {
+@@ -5787,7 +5907,7 @@
+     {
+       "type": "timeseries",
+       "title": "S3 throughput by operation",
+-      "id": 97,
++      "id": 99,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5797,7 +5917,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 260
++        "y": 268
+       },
+       "targets": [
+         {
+@@ -5847,20 +5967,20 @@
+     {
+       "type": "row",
+       "title": "External dependencies: Kafka",
+-      "id": 98,
++      "id": 100,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 268
++        "y": 276
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "Kafka requests / min by operation and outcome",
+-      "id": 99,
++      "id": 101,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5870,7 +5990,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 269
++        "y": 277
+       },
+       "targets": [
+         {
+@@ -5920,7 +6040,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka latency p95 by operation",
+-      "id": 100,
++      "id": 102,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5930,7 +6050,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 269
++        "y": 277
+       },
+       "targets": [
+         {
+@@ -5980,7 +6100,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka errors / min by operation and error",
+-      "id": 101,
++      "id": 103,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -5990,7 +6110,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 277
++        "y": 285
+       },
+       "targets": [
+         {
+@@ -6040,7 +6160,7 @@
+     {
+       "type": "timeseries",
+       "title": "Kafka bytes published by operation",
+-      "id": 102,
++      "id": 104,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6050,7 +6170,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 277
++        "y": 285
+       },
+       "targets": [
+         {
+@@ -6100,20 +6220,20 @@
+     {
+       "type": "row",
+       "title": "External dependencies: MySQL (checkpoints)",
+-      "id": 103,
++      "id": 105,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 285
++        "y": 293
+       },
+       "panels": []
+     },
+     {
+       "type": "timeseries",
+       "title": "MySQL requests / min by operation and outcome",
+-      "id": 104,
++      "id": 106,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6123,7 +6243,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 286
++        "y": 294
+       },
+       "targets": [
+         {
+@@ -6173,7 +6293,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL error share by operation",
+-      "id": 105,
++      "id": 107,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6183,7 +6303,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 286
++        "y": 294
+       },
+       "targets": [
+         {
+@@ -6234,7 +6354,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL checkpoint read / write latency (p50 / p95 / p99)",
+-      "id": 106,
++      "id": 108,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6244,7 +6364,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 294
++        "y": 302
+       },
+       "targets": [
+         {
+@@ -6312,7 +6432,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL latency p95 by operation and outcome",
+-      "id": 107,
++      "id": 109,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6322,7 +6442,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 294
++        "y": 302
+       },
+       "targets": [
+         {
+@@ -6372,7 +6492,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL errors / min by operation and error",
+-      "id": 108,
++      "id": 110,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6382,7 +6502,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 0,
+-        "y": 302
++        "y": 310
+       },
+       "targets": [
+         {
+@@ -6432,7 +6552,7 @@
+     {
+       "type": "timeseries",
+       "title": "MySQL connections opened / hour by outcome",
+-      "id": 109,
++      "id": 111,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6442,7 +6562,7 @@
+         "h": 8,
+         "w": 12,
+         "x": 12,
+-        "y": 302
++        "y": 310
+       },
+       "targets": [
+         {
+@@ -6492,20 +6612,20 @@
+     {
+       "type": "row",
+       "title": "Circuit breakers",
+-      "id": 110,
++      "id": 112,
+       "collapsed": false,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 310
++        "y": 318
+       },
+       "panels": []
+     },
+     {
+       "type": "state-timeline",
+       "title": "Breaker state",
+-      "id": 111,
++      "id": 113,
+       "datasource": {
+         "type": "prometheus",
+         "uid": "${datasource}"
+@@ -6515,7 +6635,7 @@
+         "h": 8,
+         "w": 24,
+         "x": 0,
+-        "y": 311
++        "y": 319
+       },
+       "targets": [
+         {
+@@ -6596,19 +6716,19 @@
+     {
+       "type": "row",
+       "title": "DLT lane",
+-      "id": 112,
++      "id": 114,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 319
++        "y": 327
+       },
+       "panels": [
+         {
+           "type": "timeseries",
+           "title": "DLT cases / min by failure class",
+-          "id": 113,
++          "id": 115,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6618,7 +6738,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 320
++            "y": 328
+           },
+           "targets": [
+             {
+@@ -6668,7 +6788,7 @@
+         {
+           "type": "piechart",
+           "title": "Reuse decisions (range)",
+-          "id": 114,
++          "id": 116,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6678,7 +6798,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 12,
+-            "y": 320
++            "y": 328
+           },
+           "targets": [
+             {
+@@ -6728,7 +6848,7 @@
+         {
+           "type": "piechart",
+           "title": "Code-check verdicts (range)",
+-          "id": 115,
++          "id": 117,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6738,7 +6858,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 18,
+-            "y": 320
++            "y": 328
+           },
+           "targets": [
+             {
+@@ -6788,7 +6908,7 @@
+         {
+           "type": "timeseries",
+           "title": "Corroboration verdicts / min",
+-          "id": 116,
++          "id": 118,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6798,7 +6918,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 328
++            "y": 336
+           },
+           "targets": [
+             {
+@@ -6848,7 +6968,7 @@
+         {
+           "type": "timeseries",
+           "title": "Single-flight outcomes / min",
+-          "id": 117,
++          "id": 119,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6858,7 +6978,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 328
++            "y": 336
+           },
+           "targets": [
+             {
+@@ -6908,7 +7028,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT claims / min",
+-          "id": 118,
++          "id": 120,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6918,7 +7038,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 336
++            "y": 344
+           },
+           "targets": [
+             {
+@@ -6968,7 +7088,7 @@
+         {
+           "type": "timeseries",
+           "title": "Group writes / min by operation and outcome",
+-          "id": 119,
++          "id": 121,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -6978,7 +7098,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 336
++            "y": 344
+           },
+           "targets": [
+             {
+@@ -7028,7 +7148,7 @@
+         {
+           "type": "timeseries",
+           "title": "Service resolutions / min by source",
+-          "id": 120,
++          "id": 122,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7038,7 +7158,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 344
++            "y": 352
+           },
+           "targets": [
+             {
+@@ -7088,7 +7208,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLT skipped / min (gate=enforce)",
+-          "id": 121,
++          "id": 123,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7098,7 +7218,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 344
++            "y": 352
+           },
+           "targets": [
+             {
+@@ -7148,7 +7268,7 @@
+         {
+           "type": "timeseries",
+           "title": "Auto-replay outcomes / min",
+-          "id": 122,
++          "id": 124,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7158,7 +7278,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 352
++            "y": 360
+           },
+           "targets": [
+             {
+@@ -7208,7 +7328,7 @@
+         {
+           "type": "timeseries",
+           "title": "Deployed-version reads / min",
+-          "id": 123,
++          "id": 125,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7218,7 +7338,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 352
++            "y": 360
+           },
+           "targets": [
+             {
+@@ -7268,7 +7388,7 @@
+         {
+           "type": "timeseries",
+           "title": "Log window age at fetch (p50 / p95)",
+-          "id": 124,
++          "id": 126,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7278,7 +7398,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 360
++            "y": 368
+           },
+           "targets": [
+             {
+@@ -7337,7 +7457,7 @@
+         {
+           "type": "timeseries",
+           "title": "Registry misses and per-code violations / hour",
+-          "id": 125,
++          "id": 127,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7347,7 +7467,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 360
++            "y": 368
+           },
+           "targets": [
+             {
+@@ -7408,19 +7528,19 @@
+     {
+       "type": "row",
+       "title": "DLQ redrive",
+-      "id": 126,
++      "id": 128,
+       "collapsed": true,
+       "gridPos": {
+         "h": 1,
+         "w": 24,
+         "x": 0,
+-        "y": 368
++        "y": 376
+       },
+       "panels": [
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by decision",
+-          "id": 127,
++          "id": 129,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7430,7 +7550,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 369
++            "y": 377
+           },
+           "targets": [
+             {
+@@ -7480,7 +7600,7 @@
+         {
+           "type": "timeseries",
+           "title": "DLQ records settled / hour by class",
+-          "id": 128,
++          "id": 130,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7490,7 +7610,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 12,
+-            "y": 369
++            "y": 377
+           },
+           "targets": [
+             {
+@@ -7540,7 +7660,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrive outcomes / hour",
+-          "id": 129,
++          "id": 131,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7550,7 +7670,7 @@
+             "h": 8,
+             "w": 12,
+             "x": 0,
+-            "y": 377
++            "y": 385
+           },
+           "targets": [
+             {
+@@ -7600,7 +7720,7 @@
+         {
+           "type": "timeseries",
+           "title": "Redrives in flight",
+-          "id": 130,
++          "id": 132,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7610,7 +7730,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 12,
+-            "y": 377
++            "y": 385
+           },
+           "targets": [
+             {
+@@ -7660,7 +7780,7 @@
+         {
+           "type": "timeseries",
+           "title": "Gates holding new redrives",
+-          "id": 131,
++          "id": 133,
+           "datasource": {
+             "type": "prometheus",
+             "uid": "${datasource}"
+@@ -7670,7 +7790,7 @@
+             "h": 8,
+             "w": 6,
+             "x": 18,
+-            "y": 377
++            "y": 385
+           },
+           "targets": [
+             {
