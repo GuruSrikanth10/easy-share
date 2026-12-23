@@ -1,0 +1,119 @@
+diff --git a/README.md b/README.md
+index b946d02..e986751 100644
+--- a/README.md
++++ b/README.md
+@@ -104,8 +104,9 @@ packet itself) -- and then asks RISA for:
+ `demo_get_packet_details` reads the packet instead: it asks the
+ packet-extractor API (readPacket, over HTTP) for the packet as it was
+ submitted, which is what enu-demographic validated -- the update bitmap and
+-the DGN flag, the new name, date of birth, gender, address, mobile, email
+-and head of family, and the proof and attached documents. It copies these
++the DGN flag, the new name, date of birth, gender, address, mobile (and its
++verified flag), email and head of family, and the proof and attached
++documents. It copies these
+ from an allowlist, so the biometrics, the photos, the document scans and the
+ operator's and the centre's data, which the API sends as well, never come
+ back. It takes the refId alone and needs no UID, so it answers for a new
+diff --git a/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py b/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py
+index eba56c0..5f00473 100644
+--- a/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py
++++ b/src/samadhaan_db_mcp/tools/enu_demographic/packet_details.py
+@@ -66,8 +66,9 @@ PROOFS = ("poi", "poa", "pob", "por", "pof", "pod", "other")
+ 
+ 
+ #: The packet's values a caller can ask for, by `fields`.
+-PacketField = Literal["name", "dob", "gender", "mobile", "email", "address", "headOfFamily",
+-                      "residency", "death", "proofDocuments", "attachedDocuments", "linkId"]
++PacketField = Literal["name", "dob", "gender", "mobile", "mobileVerified", "email", "address",
++                      "headOfFamily", "residency", "death", "proofDocuments",
++                      "attachedDocuments", "linkId"]
+ 
+ #: Every field, in the result's order.
+ FIELD_NAMES = names_of(PacketField)
+@@ -99,6 +100,9 @@ def demo_get_packet_details(refid: str, fields: list[PacketField]) -> str:
+     - name (resName, localResName, langCode); dob, gender, mobile, email,
+       each as the packet holds it. The proof of birth the DOB checks read
+       is dob.pob.documentId, not proofDocuments.pob.
++    - mobileVerified: the packet's own flag beside the mobile, as sent
++      (true or false), whether the mobile was verified when the packet was
++      made.
+     - address: state, district, subDistrict, vtc and pincode, the codes
+       with their ...Name, poName, country and countryName, line1, line2.
+     - headOfFamily: relation, parents, and proof (the head-of-family proof).
+@@ -176,6 +180,7 @@ BUILDERS = {
+     "dob": lambda profile, packet: _at(profile, "dob"),
+     "gender": lambda profile, packet: _at(profile, "gender"),
+     "mobile": lambda profile, packet: _at(profile, "mobile"),
++    "mobileVerified": lambda profile, packet: _at(profile, "mobileVerified"),
+     "email": lambda profile, packet: _at(profile, "email"),
+     "address": lambda profile, packet: {name: _at(profile, name) for name in ADDRESS},
+     "headOfFamily": lambda profile, packet: {
+diff --git a/tests/contract/tools_listing.json b/tests/contract/tools_listing.json
+index c03efe2..1c1d598 100644
+--- a/tests/contract/tools_listing.json
++++ b/tests/contract/tools_listing.json
+@@ -31,7 +31,7 @@
+     "annotations": {
+       "readOnlyHint": true
+     },
+-    "description": "The packet as it was submitted, unredacted: what it asked to change, and the values and documents it carried that `fields` asks for (packet-extractor API readPacket).\n\nThese are the facts enu-demographic validated that a failure's payload\nlacks. It is the packet, not the resident's master record, which\ndemo_get_uid_status reads. It takes the refId alone and needs no UID,\nso it answers for a new enrolment (N) too. found false: the API has no\npacket for the refId.\n\nAlways returned, with no resident values:\n- sid, serviceRequestDate and enrolmentDate; mode and linkIdType, raw\n  numbers not decoded here.\n- bitmapInd: the update bitmap, raw (as sent), not decoded here.\n- extendedAttributes: isException (the DGN flag), exceptionBitmap and\n  nameUpdateType, as sent (text); null when the packet has none.\n- changed: the enrolment client's own flags (nameChanged, dobChanged,\n  genderChanged, addressChanged, relNameChanged, photoChanged,\n  biometricsChanged, childUpdate). They can disagree with the bitmap,\n  and enu-demographic goes by the bitmap: a packet has been seen with\n  nameChanged false and the name's bit set.\n\nfields, the packet's values, each null where the packet sent none:\n- name (resName, localResName, langCode); dob, gender, mobile, email,\n  each as the packet holds it. The proof of birth the DOB checks read\n  is dob.pob.documentId, not proofDocuments.pob.\n- address: state, district, subDistrict, vtc and pincode, the codes\n  with their ...Name, poName, country and countryName, line1, line2.\n- headOfFamily: relation, parents, and proof (the head-of-family proof).\n- residency: isNRI, isResForeigner, nationalityCode.\n- death: dod, deceasedProfile, activationType.\n- proofDocuments: poi, poa, pob, por, pof, pod and other, each\n  {documentId, documentType}, or null when the packet names none.\n  documentType is the document's name as the enrolment client recorded\n  it.\n- attachedDocuments: the documents the packet carries, as\n  [{id, docType}]; the scans themselves are never returned.\n- linkId: the UID the packet is linked to.\n\nrefid: the packet's refId (packetMetaData.refId).",
++    "description": "The packet as it was submitted, unredacted: what it asked to change, and the values and documents it carried that `fields` asks for (packet-extractor API readPacket).\n\nThese are the facts enu-demographic validated that a failure's payload\nlacks. It is the packet, not the resident's master record, which\ndemo_get_uid_status reads. It takes the refId alone and needs no UID,\nso it answers for a new enrolment (N) too. found false: the API has no\npacket for the refId.\n\nAlways returned, with no resident values:\n- sid, serviceRequestDate and enrolmentDate; mode and linkIdType, raw\n  numbers not decoded here.\n- bitmapInd: the update bitmap, raw (as sent), not decoded here.\n- extendedAttributes: isException (the DGN flag), exceptionBitmap and\n  nameUpdateType, as sent (text); null when the packet has none.\n- changed: the enrolment client's own flags (nameChanged, dobChanged,\n  genderChanged, addressChanged, relNameChanged, photoChanged,\n  biometricsChanged, childUpdate). They can disagree with the bitmap,\n  and enu-demographic goes by the bitmap: a packet has been seen with\n  nameChanged false and the name's bit set.\n\nfields, the packet's values, each null where the packet sent none:\n- name (resName, localResName, langCode); dob, gender, mobile, email,\n  each as the packet holds it. The proof of birth the DOB checks read\n  is dob.pob.documentId, not proofDocuments.pob.\n- mobileVerified: the packet's own flag beside the mobile, as sent\n  (true or false), whether the mobile was verified when the packet was\n  made.\n- address: state, district, subDistrict, vtc and pincode, the codes\n  with their ...Name, poName, country and countryName, line1, line2.\n- headOfFamily: relation, parents, and proof (the head-of-family proof).\n- residency: isNRI, isResForeigner, nationalityCode.\n- death: dod, deceasedProfile, activationType.\n- proofDocuments: poi, poa, pob, por, pof, pod and other, each\n  {documentId, documentType}, or null when the packet names none.\n  documentType is the document's name as the enrolment client recorded\n  it.\n- attachedDocuments: the documents the packet carries, as\n  [{id, docType}]; the scans themselves are never returned.\n- linkId: the UID the packet is linked to.\n\nrefid: the packet's refId (packetMetaData.refId).",
+     "inputSchema": {
+       "properties": {
+         "fields": {
+@@ -41,6 +41,7 @@
+               "dob",
+               "gender",
+               "mobile",
++              "mobileVerified",
+               "email",
+               "address",
+               "headOfFamily",
+diff --git a/tests/test_packet_details_tool.py b/tests/test_packet_details_tool.py
+index 2d7f2bc..58597a1 100644
+--- a/tests/test_packet_details_tool.py
++++ b/tests/test_packet_details_tool.py
+@@ -117,6 +117,7 @@ EXPECTED = {
+     "dob": None,
+     "gender": None,
+     "mobile": None,
++    "mobileVerified": False,
+     "email": None,
+     "address": nulls("state", "stateName", "district", "districtName", "subDistrict",
+                      "subDistrictName", "vtc", "vtcName", "pincode", "poName", "country",
+@@ -181,6 +182,7 @@ def _filled() -> dict:
+                         "documentType": "Birth Certificate"}},
+         "gender": {"valid": True, "type": 2},
+         "mobile": {"valid": True, "number": "9876543210", "verified": False},
++        "mobileVerified": True,
+         "email": {"valid": True, "address": "asha@example.com"},
+         "relation": {"valid": True, "type": {"valid": True, "type": 3}, "name": "Ravi",
+                      "uid": "999955556666"},
+@@ -240,6 +242,18 @@ def test_the_objects_come_as_sent_without_their_valid_keys(fake_packet_extractor
+     assert "valid" not in keys(result)
+ 
+ 
++def test_the_mobile_verified_flag_comes_as_sent_beside_the_mobile(fake_packet_extractor):
++    # The sample's flag is false, beside a null mobile; the filled packet's is
++    # true. It is the packet's own flag, read from beside the mobile, not
++    # from inside it.
++    fake_packet_extractor.packets[REFID] = sample()
++    assert call(refid=REFID, fields=["mobileVerified"])["mobileVerified"] is False
++    fake_packet_extractor.packets[REFID] = _filled()
++    result = call(refid=REFID, fields=["mobile", "mobileVerified"])
++    assert result["mobileVerified"] is True
++    assert result["mobile"] == {"number": "9876543210", "verified": False}
++
++
+ def test_every_key_is_there_when_the_packet_holds_nothing_for_it(fake_packet_extractor):
+     fake_packet_extractor.packets[REFID] = {"packet": {"referenceId": REFID}}
+     result = call(refid=REFID)
+@@ -249,7 +263,7 @@ def test_every_key_is_there_when_the_packet_holds_nothing_for_it(fake_packet_ext
+         "bitmapInd": None,
+         "extendedAttributes": nulls("isException", "exceptionBitmap", "nameUpdateType"),
+         "changed": nulls(*EXPECTED["changed"]), "name": nulls(*EXPECTED["name"]),
+-        "dob": None, "gender": None, "mobile": None, "email": None,
++        "dob": None, "gender": None, "mobile": None, "mobileVerified": None, "email": None,
+         "address": EXPECTED["address"], "headOfFamily": EXPECTED["headOfFamily"],
+         "residency": nulls(*EXPECTED["residency"]), "death": EXPECTED["death"],
+         "proofDocuments": nulls(*EXPECTED["proofDocuments"]), "attachedDocuments": [],
