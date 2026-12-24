@@ -1,0 +1,699 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index d90c3e5..b84a927 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -3334,8 +3334,11 @@ status is REJECTED. It never fails the request.
+   enrolment family: enu-demographic reads the packet (`demo_get_packet_details`)
+   for a new enrolment and the UID master record (`demo_get_uid_status`) for
+   an update; a reactivation has no source. eventTimestamp is the time of
+-  sending in IST, and `lang` the code read, named in English by
+-  `src/call_events/languages.toml`.
++  sending in IST. `lang` is the language of the code read, by
++  `src/call_events/languages.toml`, when the calling service speaks it
++  (the table's `spoken`), and the table's `default` (Hindi) when it does
++  not, when the code is not listed (logged at WARNING) and when there is
++  none. A missing state is sent empty.
+ - **Kept nowhere but the event.** The read goes through `mcp_client.call`
+   with `tokenize=False` (the packet's PII scope read as closed, so nothing
+   reaches the vault) and `log_result=False` (no DEBUG result line). It runs
+@@ -3347,18 +3350,18 @@ status is REJECTED. It never fails the request.
+   or a "not needed" no source made (the wording check's `internal_term` and
+   `not_needed`; length alone is sent), a type with no source, a read
+   that failed (three tries), no record, no mobile, an unverified one (new
+-  enrolment), one that is not an Indian number, no name, or a language code
+-  the table does not list. A message with the refId, the reason and details
+-  that hold no resident value goes to `KAFKA_RESIDENT_CALL_DLQ_TOPIC`
+-  instead, and so does an event Kafka refused. Nothing reads that topic. When
+-  it refuses too, the ERROR line is all that is left.
++  enrolment), one that is not an Indian number, or no name. A message with
++  the refId, the reason and details that hold no resident value goes to
++  `KAFKA_RESIDENT_CALL_DLQ_TOPIC` instead, and so does an event Kafka
++  refused. Nothing reads that topic. When it refuses too, the ERROR line is
++  all that is left.
+ - **Once.** Sent right after the save and never again: a packet that comes
+   back after a crash is skipped as already final. The calling service drops
+   a repeated eventId only while its cache holds it, so nothing here resends.
+ - **Start-up.** With the topic set, the service refuses to start without
+   `KAFKA_PRODUCER_BROKERS` (a producer of its own, same settings as the
+   others) and the DLQ topic, with either topic one this system already uses,
+-  or with a language table that does not parse.
++  or with a language table that cannot be used.
+ 
+ Counted in `agentic_resident_crm_call_events_total{service, outcome, reason}`.
+ Tests: `tests/test_call_events.py`, and `test_pii_end_to_end.py` (the read
+diff --git a/src/call_events/__init__.py b/src/call_events/__init__.py
+index e91c3dd..17f5ed2 100644
+--- a/src/call_events/__init__.py
++++ b/src/call_events/__init__.py
+@@ -10,16 +10,21 @@ What is sent, and when (sender.py):
+ - Only for a pack whose service.json says `"call_event": {"send": true}`,
+   only for a casebook whose status is REJECTED (a finished investigation),
+   and only while KAFKA_RESIDENT_CALL_TOPIC is set.
+-- The resident's name, mobile, language and state are read for the event and
+-  kept nowhere but in it: not in the vault, the casebook, graph state, a log
+-  line or Langfuse. The tool that reads them, and the paths of the values in its
++- The resident's name, mobile and state are read for the event and kept
++  nowhere but in it: not in the vault, the casebook, graph state, a log line
++  or Langfuse. The language is read with them; the log line names it, and
++  its code. The tool that reads them, and the paths of the values in its
+   answer, are the pack's `call_event.sources`, by enrolment family: for
+   enu-demographic, the packet itself for a new enrolment, the UID master
+   record for an update. The calls' own "Agent tool call" log lines, with
+   the field names asked for, are what says they were read.
++- The language is the code's, by languages.toml, when the calling service
++  speaks it, and the table's default (Hindi) when it does not, when the code
++  is not listed and when there is none. It never keeps a call from being
++  made. A state that is missing is sent empty.
+ - A casebook with anything wrong -- a part of its resolution missing, a term
+   of the service's own or a "not needed" no source made in its wording, no
+-  resident action, no usable mobile, a value that cannot be read -- is not
++  resident action, no usable mobile, no name, a read that failed -- is not
+   sent. Length is not wrong here: the Synthesis node counts it. A message
+   saying why, with the refId and no resident value, goes to
+   KAFKA_RESIDENT_CALL_DLQ_TOPIC instead, and so does an event Kafka refused.
+diff --git a/src/call_events/languages.toml b/src/call_events/languages.toml
+index dc16adf..6c46eb6 100644
+--- a/src/call_events/languages.toml
++++ b/src/call_events/languages.toml
+@@ -1,16 +1,48 @@
+-# The language a resident is called in (src/call_events): the code the packet
+-# or the master record holds, on the left, and the language's name in English,
+-# exactly as the event's `lang` carries it to the calling service, on the
+-# right. Where the code is read from is the pack's `call_event.sources`:
+-# enu-demographic reads the packet's name.langCode for a new enrolment and the
+-# master record's language_code for an update.
++# The language a resident is called in (src/call_events).
+ #
+-#     "<code>" = "<language name in English>"
++# [languages]: the language code the packet or the master record holds, on
++# the left, and the language's name in English on the right. Where the code
++# is read from is the pack's `call_event.sources`: enu-demographic reads the
++# packet's name.langCode for a new enrolment and the master record's
++# language_code for an update.
+ #
+-# A code is matched as written, ignoring case and surrounding spaces. A code
+-# not listed is not guessed: the packet goes to the call-event DLQ as
+-# LANGUAGE_NOT_MAPPED, with the code, so a missing entry shows up there.
++# spoken: the languages the calling service speaks, by the names it accepts.
++# The event's `lang` is always one of them: the code's language when it is
++# spoken, and `default` when it is not, when the code is not listed, and when
++# there is no code. A code that is not listed is logged at WARNING, so a
++# missing entry shows up there.
++#
++# A code is matched ignoring case and surrounding spaces, and a code of
++# digits by its number: "6" is "06".
++
++version = 2
++
++default = "Hindi"
+ 
+-version = 1
++spoken = ["Assamese", "Bengali", "English", "Gujarati", "Hindi", "Kannada", "Malayalam",
++          "Marathi", "Odia", "Punjabi", "Sanskrit", "Tamil", "Telugu"]
+ 
+ [languages]
++"01" = "Assamese"
++"02" = "Bengali"
++"03" = "Bodo"
++"04" = "Dogri"
++"05" = "Gujarati"
++"06" = "Hindi"
++"07" = "Kannada"
++"08" = "Kashmiri"
++"09" = "Konkani"
++"10" = "Maithili"
++"11" = "Malayalam"
++"12" = "Manipuri"
++"13" = "Marathi"
++"14" = "Nepali"
++"15" = "Odia"        # listed as Oriya with its code; spelt as the calling service spells it
++"16" = "Punjabi"
++"17" = "Sanskrit"
++"18" = "Santhali"
++"19" = "Sindhi"
++"20" = "Tamil"
++"21" = "Telugu"      # listed as Telegu with its code; spelt as the calling service spells it
++"22" = "Urdu"
++"23" = "English"     # listed as "Other language (English)" with its code
+diff --git a/src/call_events/sender.py b/src/call_events/sender.py
+index 15255e9..06dd3cd 100644
+--- a/src/call_events/sender.py
++++ b/src/call_events/sender.py
+@@ -20,8 +20,14 @@ since a tool's error can carry a UID:
+      "retryable": false, "enrolmentType": "N", "failedAt": "2026-12-23T16:05:00"}
+ 
+ `retryable` says whether a later try could send it: a read or a send that
+-failed, or a code or type the configuration did not cover yet. Nothing
+-retries today.
++failed, or a type the configuration did not cover yet. Nothing retries
++today.
++
++The language never keeps a casebook from being sent: `lang` is the code's
++language by languages.toml when the calling service speaks it, and the
++table's default (Hindi) when it does not, when the code is not listed and
++when there is no code. The log line says which, with the code; a code that
++is not listed makes it a WARNING.
+ 
+ Everything is decided by fixed rules on the casebook and the source's
+ answer, in the order the REASONS below are listed. Each packet gets one log
+@@ -74,15 +80,12 @@ NO_MOBILE = "NO_MOBILE"
+ MOBILE_NOT_VERIFIED = "MOBILE_NOT_VERIFIED"
+ MOBILE_INVALID = "MOBILE_INVALID"                        # detail: isd_code, or number
+ NAME_MISSING = "NAME_MISSING"
+-LANGUAGE_MISSING = "LANGUAGE_MISSING"
+-LANGUAGE_NOT_MAPPED = "LANGUAGE_NOT_MAPPED"              # detail: the code (languages.toml)
+ SEND_FAILED = "SEND_FAILED"                              # detail: the error's type
+ INTERNAL_ERROR = "INTERNAL_ERROR"                        # detail: the error's type
+ 
+ REASONS = (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED,
+            ENROLMENT_TYPE_NOT_SUPPORTED, DETAILS_READ_FAILED, NO_RECORD, NO_MOBILE,
+-           MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, LANGUAGE_MISSING,
+-           LANGUAGE_NOT_MAPPED, SEND_FAILED, INTERNAL_ERROR)
++           MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, SEND_FAILED, INTERNAL_ERROR)
+ 
+ #: The wording checks (models/synthesis.wording_findings) that keep a casebook
+ #: from being sent, because they change what the resident is told: a "not
+@@ -94,14 +97,14 @@ BLOCKING_WORDING = ("not_needed", "internal_term")
+ 
+ #: Where a later try could send it: the failure was the system's or the
+ #: configuration's, not the casebook's or the resident's details'.
+-RETRYABLE = frozenset({ENROLMENT_TYPE_NOT_SUPPORTED, DETAILS_READ_FAILED,
+-                       LANGUAGE_NOT_MAPPED, SEND_FAILED, INTERNAL_ERROR})
++RETRYABLE = frozenset({ENROLMENT_TYPE_NOT_SUPPORTED, DETAILS_READ_FAILED, SEND_FAILED,
++                       INTERNAL_ERROR})
+ 
+ #: An Indian mobile number: ten digits, the first 6 to 9.
+ _MOBILE = re.compile(r"[6-9][0-9]{9}")
+ _SEPARATORS = re.compile(r"[\s\-()]")
+ #: What a language code looks like. Anything else read where the code should
+-#: be is never repeated in the DLQ message: it may be a misconfigured path's
++#: be is never repeated in the log line: it may be a misconfigured path's
+ #: resident value.
+ _CODE = re.compile(r"[A-Za-z0-9_-]{1,8}")
+ 
+@@ -143,7 +146,7 @@ def after_casebook_saved(event_id, payload, pack: Optional[str], casebook: dict)
+     refid = str(event_id).strip()
+     raw_type = _enrolment_type(payload)
+     try:
+-        event, tool = _event(refid, _packet_refid(payload) or refid, raw_type, pack, sources,
++        event, read = _event(refid, _packet_refid(payload) or refid, raw_type, pack, sources,
+                              casebook)
+     except Refusal as refusal:
+         return _dead_letter(refid, raw_type, pack, refusal)
+@@ -154,31 +157,36 @@ def after_casebook_saved(event_id, payload, pack: Optional[str], casebook: dict)
+         partition, offset = _produce(settings.topic(), refid, event)
+     except Exception as error:
+         return _dead_letter(refid, raw_type, pack, Refusal(SEND_FAILED, type(error).__name__))
+-    logger.info("Resident call event sent", event_id=refid, enrolment_type=raw_type,
+-                tool=tool, lang=event["lang"], state_present=bool(event["state"]),
+-                topic=settings.topic(), partition=partition, offset=offset)
++    # A code the table does not list is a gap in it: the resident is called
++    # in the default language, and the WARNING is where that shows up.
++    log = logger.warning if read["lang_default"] == settings.CODE_NOT_LISTED else logger.info
++    log("Resident call event sent", event_id=refid, enrolment_type=raw_type, **read,
++        lang=event["lang"], state_present=bool(event["state"]), topic=settings.topic(),
++        partition=partition, offset=offset)
+     metrics.record_call_event(pack, OUTCOME_SENT)
+     return OUTCOME_SENT
+ 
+ 
+ def _event(refid: str, packet_refid: str, raw_type, pack, sources: dict,
+            casebook: dict) -> tuple:
+-    """(the event, the tool its values were read with); raises Refusal."""
++    """(the event, what its log line says of the read: the tool, the
++    language code and why `lang` is the default); raises Refusal."""
+     _check_casebook(casebook)
+     family = service_registry.enrolment_family(pack, raw_type)
+     source = sources.get(family) if family else None
+     if source is None:
+         raise Refusal(ENROLMENT_TYPE_NOT_SUPPORTED)
+     answer = _read(source["tool"], packet_refid, source["fields"])
++    contact, language = _contact(answer, source)
+     return {
+         "eventId": refid,
+         "eventTimestamp": _now(),
+         "txnId": refid,
+         "eventType": EVENT_TYPE,
+-        **_contact(answer, source),
++        **contact,
+         "refId": refid,
+         "additionalInfo": {},
+-    }, source["tool"]
++    }, {"tool": source["tool"], **language}
+ 
+ 
+ def _check_casebook(casebook: dict) -> None:
+@@ -227,9 +235,10 @@ def _read(tool: str, refid: str, fields: list) -> dict:
+     raise Refusal(DETAILS_READ_FAILED, tool, failed)
+ 
+ 
+-def _contact(answer: dict, source: dict) -> dict:
+-    """userName, mobileNumber, lang and state from the answer, by the
+-    source's paths; raises Refusal."""
++def _contact(answer: dict, source: dict) -> tuple:
++    """(userName, mobileNumber, lang and state from the answer, by the
++    source's paths; the language code and why `lang` is the default, for
++    the log line); raises Refusal. A missing state is sent empty."""
+     raw_mobile = _at(answer, source["mobile"])
+     if raw_mobile is None or (isinstance(raw_mobile, str) and not raw_mobile.strip()):
+         raise Refusal(NO_MOBILE)
+@@ -244,13 +253,11 @@ def _contact(answer: dict, source: dict) -> dict:
+     if name is None:
+         raise Refusal(NAME_MISSING)
+     code = _text(_at(answer, source["language"]))
+-    if code is None:
+-        raise Refusal(LANGUAGE_MISSING)
+-    lang = settings.languages().get(code.lower())
+-    if lang is None:
+-        raise Refusal(LANGUAGE_NOT_MAPPED, code if _CODE.fullmatch(code) else "unrecognised")
+-    return {"userName": name, "mobileNumber": mobile, "lang": lang,
+-            "state": _text(_at(answer, source["state"])) or ""}
++    lang, default = settings.languages().lang(code)
++    shown = None if code is None else code if _CODE.fullmatch(code) else "unrecognised"
++    return ({"userName": name, "mobileNumber": mobile, "lang": lang,
++             "state": _text(_at(answer, source["state"])) or ""},
++            {"lang_code": shown, "lang_default": default})
+ 
+ 
+ def _dead_letter(refid: str, raw_type, pack, refusal: Refusal) -> str:
+diff --git a/src/call_events/settings.py b/src/call_events/settings.py
+index 5125462..c751dbf 100644
+--- a/src/call_events/settings.py
++++ b/src/call_events/settings.py
+@@ -8,20 +8,27 @@ both topics are on (src/utils/kafka_producer.py), and without
+ KAFKA_RESIDENT_CALL_DLQ_TOPIC, where each rejected casebook that is not sent
+ goes instead. It refuses too when either topic is one this system reads or
+ publishes to for another purpose, or the two are the same, or the language
+-table does not parse.
++table cannot be used.
+ """
+ import os
+ import threading
+ import tomllib
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Optional
+ 
+ ENV_TOPIC = "KAFKA_RESIDENT_CALL_TOPIC"
+ ENV_DLQ_TOPIC = "KAFKA_RESIDENT_CALL_DLQ_TOPIC"
+ 
+-#: {code: the language's name in English}, as the event's `lang` carries it.
++#: The language table: {code: the language's name in English}, the
++#: languages the calling service speaks, and the one it calls in otherwise.
+ LANGUAGES_FILE = Path(__file__).with_name("languages.toml")
+-LANGUAGES_VERSION = 1
++LANGUAGES_VERSION = 2
++
++# Why the event's `lang` is the table's default (Languages.lang).
++NO_CODE = "no_code"
++CODE_NOT_LISTED = "code_not_listed"
++NOT_SPOKEN = "not_spoken"
+ 
+ #: The topics this system reads, or publishes to for its own purposes, with
+ #: their defaults. A call-event topic that is one of them would feed the
+@@ -35,10 +42,37 @@ OWN_TOPICS = {
+     "KAFKA_DLQ_TOPIC": "rejected-packets-dlq",
+ }
+ 
+-_languages: Optional[dict] = None
+ _languages_lock = threading.Lock()
+ 
+ 
++@dataclass(frozen=True)
++class Languages:
++    """The language table read: `codes` {code_key(code): the language's
++    name}, `spoken` {name, lower-cased: the name as the calling service
++    accepts it}, and `default`, one of the spoken."""
++    codes: dict
++    spoken: dict
++    default: str
++
++    def lang(self, code: Optional[str]) -> tuple:
++        """(the event's `lang`, why it is the default or None) for the code
++        read: the code's language when the calling service speaks it, the
++        default when it does not, when the code is not listed and when
++        there is no code."""
++        if code is None or not code_key(code):
++            return self.default, NO_CODE
++        name = self.codes.get(code_key(code))
++        if name is None:
++            return self.default, CODE_NOT_LISTED
++        spoken = self.spoken.get(name.lower())
++        if spoken is None:
++            return self.default, NOT_SPOKEN
++        return spoken, None
++
++
++_languages: Optional[Languages] = None
++
++
+ def topic() -> str:
+     """KAFKA_RESIDENT_CALL_TOPIC: where the events go; "" when they are off."""
+     return os.environ.get(ENV_TOPIC, "").strip()
+@@ -54,9 +88,9 @@ def enabled() -> bool:
+     return bool(topic())
+ 
+ 
+-def languages() -> dict:
+-    """The language table, read once: {code, lower-cased: name}. Raises
+-    ValueError for a file that cannot be used."""
++def languages() -> Languages:
++    """The language table, read once. Raises ValueError for a file that
++    cannot be used."""
+     global _languages
+     if _languages is None:
+         with _languages_lock:
+@@ -72,27 +106,52 @@ def reset() -> None:
+         _languages = None
+ 
+ 
+-def read_languages(path: Path) -> dict:
+-    """{code, lower-cased: name} from `path`; ValueError, saying what is
+-    wrong, for a file that cannot be used."""
++def code_key(code) -> str:
++    """A code as the table is looked up by: stripped and lower-cased, and a
++    code of digits by its number, so "6" is "06"."""
++    key = str(code).strip().lower()
++    return (key.lstrip("0") or "0") if key.isascii() and key.isdigit() else key
++
++
++def read_languages(path: Path) -> Languages:
++    """The table in `path`; ValueError, saying what is wrong, for a file
++    that cannot be used."""
+     try:
+         document = tomllib.loads(path.read_text(encoding="utf-8"))
+     except (OSError, tomllib.TOMLDecodeError) as error:
+         raise ValueError(f"{path.name} cannot be read: {error}") from error
+     if document.get("version") != LANGUAGES_VERSION:
+         raise ValueError(f"{path.name} must say version = {LANGUAGES_VERSION}.")
++
++    listed = document.get("spoken")
++    if not isinstance(listed, list) or not listed or not all(map(_name, listed)):
++        raise ValueError(f"{path.name}: spoken must list the languages the calling service "
++                         f"speaks, by the names it accepts.")
++    spoken = {}
++    for name in listed:
++        if name.strip().lower() in spoken:
++            raise ValueError(f"{path.name}: spoken lists {name!r} twice.")
++        spoken[name.strip().lower()] = name.strip()
++    default = document.get("default")
++    if not _name(default) or default.strip().lower() not in spoken:
++        raise ValueError(f"{path.name}: default must be one of the languages spoken lists.")
++
+     table = document.get("languages", {})
+     if not isinstance(table, dict):
+         raise ValueError(f"{path.name}: [languages] must be a table of \"code\" = \"name\".")
+-    read = {}
++    codes = {}
+     for code, name in table.items():
+-        key = str(code).strip().lower()
+-        if not key or not isinstance(name, str) or not name.strip():
++        key = code_key(code)
++        if not key or not _name(name):
+             raise ValueError(f"{path.name}: the code {code!r} must map to a language's name.")
+-        if key in read:
++        if key in codes:
+             raise ValueError(f"{path.name}: the code {code!r} is listed twice.")
+-        read[key] = name.strip()
+-    return read
++        codes[key] = name.strip()
++    return Languages(codes=codes, spoken=spoken, default=spoken[default.strip().lower()])
++
++
++def _name(value) -> bool:
++    return isinstance(value, str) and bool(value.strip())
+ 
+ 
+ def validate() -> list:
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 3ebc08b..524956e 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -293,19 +293,22 @@ resident, right after the save (src/call_events). The resident's name,
+ mobile, language and state are read for it with the tool its enrolment
+ family's source names -- the call's own "Agent tool call" line, with the
+ field names, says they were read -- and kept nowhere but the event: not in
+-the vault, the casebook or a log line. The language is the code read there,
+-named by `src/call_events/languages.toml`.
++the vault, the casebook or a log line, which names the language alone. The
++language is the code's, by `src/call_events/languages.toml`, when the
++calling service speaks it, and the table's default (Hindi) when it does not,
++when the code is not listed and when there is none. A missing state is sent
++empty.
+ 
+ A casebook with anything wrong for a call is not sent: a resident action of
+ PENDING, a part of its resolution missing, a part the wording check finds a
+ term of the service's own or a "not needed" no source made in (length alone
+ is sent), an enrolment type whose family has no source, a read that failed,
+-no mobile, one not verified or not an Indian number, no name, or a language
+-code the table does not list. A message with the refId and the reason, and
+-no resident value, goes to `KAFKA_RESIDENT_CALL_DLQ_TOPIC` instead, and so
+-does an event Kafka refused. `enu-demographic` reads the packet for a new
+-enrolment (`E`) and the UID master record for an update (`U`); a
+-reactivation (`Z`) has no source, so it is not sent.
++no mobile, one not verified or not an Indian number, or no name. A message
++with the refId and the reason, and no resident value, goes to
++`KAFKA_RESIDENT_CALL_DLQ_TOPIC` instead, and so does an event Kafka refused.
++`enu-demographic` reads the packet for a new enrolment (`E`) and the UID
++master record for an update (`U`); a reactivation (`Z`) has no source, so it
++is not sent.
+ 
+ ## `_default`
+ 
+diff --git a/tests/test_call_events.py b/tests/test_call_events.py
+index e44fee5..f73b9ec 100644
+--- a/tests/test_call_events.py
++++ b/tests/test_call_events.py
+@@ -9,6 +9,7 @@ route and the tool server with tokens on, is in test_pii_end_to_end.py.
+ """
+ import json
+ import logging
++import re
+ from datetime import datetime
+ from types import SimpleNamespace
+ 
+@@ -77,11 +78,23 @@ def producer(monkeypatch):
+     return made
+ 
+ 
++#: A language table: 06 Hindi, the default; 20 Tamil, spoken too; 22 Urdu,
++#: listed but not spoken.
++LANGUAGES = '''version = 2
++default = "Hindi"
++spoken = ["Hindi", "Tamil"]
++
++[languages]
++"06" = "Hindi"
++"20" = "Tamil"
++"22" = "Urdu"
++'''
++
++
+ @pytest.fixture
+ def languages(tmp_path, monkeypatch):
+-    """A language table naming 06 alone."""
+     path = tmp_path / "languages.toml"
+-    path.write_text('version = 1\n\n[languages]\n"06" = "Hindi"\n', encoding="utf-8")
++    path.write_text(LANGUAGES, encoding="utf-8")
+     monkeypatch.setattr(settings, "LANGUAGES_FILE", path)
+     settings.reset()
+     return path
+@@ -279,10 +292,6 @@ def test_the_dlq_message_says_why_and_holds_no_resident_value(events_on, tools):
+     ("N", PACKET_TOOL, {"mobile": {"number": F.MOBILE}}, sender.MOBILE_INVALID, ["number"]),
+     ("N", PACKET_TOOL, {"name": {"resName": None, "langCode": "06"}}, sender.NAME_MISSING, []),
+     ("U", UID_TOOL, {"name": "   "}, sender.NAME_MISSING, []),
+-    ("U", UID_TOOL, {"language_code": None}, sender.LANGUAGE_MISSING, []),
+-    ("U", UID_TOOL, {"language_code": "07"}, sender.LANGUAGE_NOT_MAPPED, ["07"]),
+-    # A value that is no code is never repeated: the path may point at a name.
+-    ("U", UID_TOOL, {"language_code": F.NAME}, sender.LANGUAGE_NOT_MAPPED, ["unrecognised"]),
+     ("U", UID_TOOL, {"found": False}, sender.NO_RECORD, [UID_TOOL]),
+ ])
+ def test_a_resident_whose_details_cannot_be_used_is_not_called(
+@@ -296,6 +305,42 @@ def test_a_resident_whose_details_cannot_be_used_is_not_called(
+     assert message["retryable"] is (reason in sender.RETRYABLE)
+ 
+ 
++@pytest.mark.parametrize("enrolment_type, answer, lang, default, code", [
++    ("U", {"language_code": "20"}, "Tamil", None, "20"),
++    ("U", {"language_code": " 20 "}, "Tamil", None, "20"),
++    # A code of digits is matched by its number, as text or as a number.
++    ("U", {"language_code": "6"}, "Hindi", None, "6"),
++    ("U", {"language_code": 20}, "Tamil", None, "20"),
++    ("N", {"name": {"resName": F.NAME, "langCode": "20"}}, "Tamil", None, "20"),
++    # No code, a code the table does not list, a language not spoken: the default.
++    ("U", {"language_code": None}, "Hindi", "no_code", None),
++    ("U", {"language_code": "  "}, "Hindi", "no_code", None),
++    ("N", {"name": {"resName": F.NAME, "langCode": None}}, "Hindi", "no_code", None),
++    ("U", {"language_code": "07"}, "Hindi", "code_not_listed", "07"),
++    ("U", {"language_code": "22"}, "Hindi", "not_spoken", "22"),
++    # A value that is no code is never repeated: the path may point at a name.
++    ("U", {"language_code": F.NAME}, "Hindi", "code_not_listed", "unrecognised"),
++])
++def test_the_resident_is_called_in_their_language_or_else_the_default(
++        events_on, tools, caplog, enrolment_type, answer, lang, default, code):
++    if enrolment_type == "N":
++        tools.answers[PACKET_TOOL] = packet_details(**answer)
++    else:
++        tools.answers[UID_TOOL] = uid_status(**answer)
++
++    with caplog.at_level(logging.INFO):
++        assert send(enrolment_type) == sender.OUTCOME_SENT
++
++    [event] = events_on.on(TOPIC)
++    assert event["lang"] == lang
++    [record] = [r for r in caplog.records if "Resident call event sent" in r.getMessage()]
++    line = re.sub(r"\x1b\[[0-9;]*m", "", record.getMessage())
++    assert f"lang_default={default}" in line and f"lang_code={code}" in line
++    assert F.NAME not in line
++    # A code the table does not list is a gap in it, and says so.
++    assert record.levelno == (logging.WARNING if default == "code_not_listed" else logging.INFO)
++
++
+ @pytest.mark.parametrize("resolution, reason, detail", [
+     ({"resident_action": "PENDING"}, sender.RESIDENT_ACTION_PENDING, []),
+     ({"how_to_fix": None}, sender.CASEBOOK_PART_MISSING, ["how_to_fix"]),
+@@ -472,7 +517,7 @@ def test_no_resident_value_reaches_a_log_line_or_the_dlq(events_on, tools, caplo
+         assert send("U") == sender.OUTCOME_SENT
+         assert send("N") == sender.OUTCOME_DEAD_LETTERED
+         tools.answers[UID_TOOL] = uid_status(language_code=F.NAME)
+-        assert send("U") == sender.OUTCOME_DEAD_LETTERED
++        assert send("U") == sender.OUTCOME_SENT
+ 
+     assert "Resident call event sent" in caplog.text
+     assert "sent to the call-event DLQ" in caplog.text
+@@ -640,25 +685,49 @@ def test_the_service_starts_with_the_events_configured(configured, monkeypatch):
+     config_validator.validate_config()   # must not raise
+ 
+ 
+-@pytest.mark.parametrize("text, expected", [
+-    ('version = 1\n[languages]\n"06" = "Hindi"\n" TA " = " Tamil "\n',
+-     {"06": "Hindi", "ta": "Tamil"}),
+-    ("version = 1\n", {}),
+-])
+-def test_the_language_table_is_read_by_code(tmp_path, text, expected):
++HEAD = 'version = 2\ndefault = "Hindi"\nspoken = ["Hindi", "Tamil"]\n'
++
++
++def test_the_language_table_is_read_by_code(tmp_path):
+     path = tmp_path / "languages.toml"
+-    path.write_text(text, encoding="utf-8")
+-    assert settings.read_languages(path) == expected
++    path.write_text(HEAD + '[languages]\n"06" = "Hindi"\n" TA " = " tamil "\n"22" = "Urdu"\n',
++                    encoding="utf-8")
++
++    table = settings.read_languages(path)
++
++    assert table.codes == {"6": "Hindi", "ta": "tamil", "22": "Urdu"}
++    assert table.default == "Hindi"
++    assert [table.lang(code) for code in ("06", "6", " 006 ", "Ta", "22", "07", None, "")] == [
++        ("Hindi", None), ("Hindi", None), ("Hindi", None),
++        # Spelt as the calling service spells it, whatever the case in the table.
++        ("Tamil", None),
++        ("Hindi", "not_spoken"), ("Hindi", "code_not_listed"),
++        ("Hindi", "no_code"), ("Hindi", "no_code")]
++
++
++def test_a_language_table_may_list_no_code(tmp_path):
++    path = tmp_path / "languages.toml"
++    path.write_text(HEAD, encoding="utf-8")
++    assert settings.read_languages(path).lang("06") == ("Hindi", "code_not_listed")
+ 
+ 
+ @pytest.mark.parametrize("text, expected", [
+-    ('[languages]\n"06" = "Hindi"\n', "must say version = 1"),
+-    ('version = 2\n[languages]\n', "must say version = 1"),
+-    ('version = 1\nlanguages = "Hindi"\n', "must be a table"),
+-    ('version = 1\n[languages]\n"06" = ""\n', "must map to a language's name"),
+-    ('version = 1\n[languages]\n"06" = 6\n', "must map to a language's name"),
+-    ('version = 1\n[languages]\n"ta" = "Tamil"\n"TA" = "Tamil"\n', "listed twice"),
+-    ("version = 1\n[languages\n", "cannot be read"),
++    ('default = "Hindi"\nspoken = ["Hindi"]\n', "must say version = 2"),
++    ('version = 1\n[languages]\n"06" = "Hindi"\n', "must say version = 2"),
++    ('version = 2\ndefault = "Hindi"\n', "spoken must list"),
++    ('version = 2\ndefault = "Hindi"\nspoken = []\n', "spoken must list"),
++    ('version = 2\ndefault = "Hindi"\nspoken = ["Hindi", ""]\n', "spoken must list"),
++    ('version = 2\ndefault = "Hindi"\nspoken = "Hindi"\n', "spoken must list"),
++    ('version = 2\ndefault = "Hindi"\nspoken = ["Hindi", "hindi "]\n', "lists 'hindi ' twice"),
++    ('version = 2\nspoken = ["Hindi"]\n', "default must be one of"),
++    ('version = 2\ndefault = "Urdu"\nspoken = ["Hindi"]\n', "default must be one of"),
++    (HEAD + 'languages = "Hindi"\n', "must be a table"),
++    (HEAD + '[languages]\n"06" = ""\n', "must map to a language's name"),
++    (HEAD + '[languages]\n"06" = 6\n', "must map to a language's name"),
++    (HEAD + '[languages]\n" " = "Hindi"\n', "must map to a language's name"),
++    (HEAD + '[languages]\n"ta" = "Tamil"\n"TA" = "Tamil"\n', "listed twice"),
++    (HEAD + '[languages]\n"06" = "Hindi"\n"6" = "Hindi"\n', "listed twice"),
++    ("version = 2\n[languages\n", "cannot be read"),
+ ])
+ def test_a_language_table_that_cannot_be_used_is_refused_at_start_up(
+         configured, tmp_path, monkeypatch, text, expected):
+@@ -670,9 +739,24 @@ def test_a_language_table_that_cannot_be_used_is_refused_at_start_up(
+     assert any(expected in error for error in settings.validate())
+ 
+ 
+-def test_the_shipped_language_table_parses():
++def test_the_shipped_language_table_calls_in_the_calling_services_languages():
+     table = settings.read_languages(settings.LANGUAGES_FILE)
+-    assert all(isinstance(name, str) and name for name in table.values())
++
++    assert sorted(table.codes) == [str(number) for number in sorted(range(1, 24), key=str)]
++    assert table.default == "Hindi"
++    called_in = {f"{number:02d}": table.lang(f"{number:02d}") for number in range(1, 24)}
++    # Every language the calling service speaks has a code that reaches it:
++    # a name spelt otherwise in the table would leave it out.
++    assert {lang for lang, default in called_in.values() if default is None} == set(
++        table.spoken.values())
++    assert {code: lang for code, (lang, default) in called_in.items() if default is None} == {
++        "01": "Assamese", "02": "Bengali", "05": "Gujarati", "06": "Hindi", "07": "Kannada",
++        "11": "Malayalam", "13": "Marathi", "15": "Odia", "16": "Punjabi", "17": "Sanskrit",
++        "20": "Tamil", "21": "Telugu", "23": "English"}
++    # Bodo, Dogri, Kashmiri, Konkani, Maithili, Manipuri, Nepali, Santhali,
++    # Sindhi and Urdu: not spoken, so the default.
++    assert {code for code, (_lang, default) in called_in.items() if default == "not_spoken"} == {
++        "03", "04", "08", "09", "10", "12", "14", "18", "19", "22"}
+ 
+ 
+ # ======================================================================
+diff --git a/tests/test_pii_end_to_end.py b/tests/test_pii_end_to_end.py
+index 76dd9bc..6d0117a 100644
+--- a/tests/test_pii_end_to_end.py
++++ b/tests/test_pii_end_to_end.py
+@@ -232,7 +232,8 @@ def test_the_call_event_carries_the_values_and_nothing_else_keeps_them(
+     from src.utils import kafka_producer
+ 
+     languages = tmp_path / "languages.toml"
+-    languages.write_text('version = 1\n\n[languages]\n"06" = "Hindi"\n', encoding="utf-8")
++    languages.write_text('version = 2\ndefault = "Hindi"\nspoken = ["Hindi"]\n\n'
++                         '[languages]\n"06" = "Hindi"\n', encoding="utf-8")
+     monkeypatch.setattr(settings, "LANGUAGES_FILE", languages)
+     settings.reset()
+     monkeypatch.setenv("KAFKA_RESIDENT_CALL_TOPIC", "resident-calls")
+diff --git a/tools/grafana/build_dashboard.py b/tools/grafana/build_dashboard.py
+index 64abb77..8e927b0 100644
+--- a/tools/grafana/build_dashboard.py
++++ b/tools/grafana/build_dashboard.py
+@@ -338,9 +338,9 @@ ts("Resident call events not sent / min by reason",
+    [(r("call_events_total", PS + ', outcome!="sent"', "reason, outcome", " * 60"),
+      "{{reason}} {{outcome}}")], stack=True,
+    desc="The casebook (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED); the "
+-        "resident's details (NO_RECORD, NO_MOBILE, MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, "
+-        "LANGUAGE_MISSING); the configuration (ENROLMENT_TYPE_NOT_SUPPORTED, LANGUAGE_NOT_MAPPED); or "
+-        "a failure (DETAILS_READ_FAILED, SEND_FAILED, INTERNAL_ERROR).")
++        "resident's details (NO_RECORD, NO_MOBILE, MOBILE_NOT_VERIFIED, MOBILE_INVALID, "
++        "NAME_MISSING); the configuration (ENROLMENT_TYPE_NOT_SUPPORTED); or a failure "
++        "(DETAILS_READ_FAILED, SEND_FAILED, INTERNAL_ERROR).")
+ 
+ 
+ row("Rejection lane: knowledge sources")
+diff --git a/tools/grafana/packet-crm-dashboard.json b/tools/grafana/packet-crm-dashboard.json
+index ab4c996..60fe3ae 100644
+--- a/tools/grafana/packet-crm-dashboard.json
++++ b/tools/grafana/packet-crm-dashboard.json
+@@ -2802,7 +2802,7 @@
+         "type": "prometheus",
+         "uid": "${datasource}"
+       },
+-      "description": "The casebook (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED); the resident's details (NO_RECORD, NO_MOBILE, MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, LANGUAGE_MISSING); the configuration (ENROLMENT_TYPE_NOT_SUPPORTED, LANGUAGE_NOT_MAPPED); or a failure (DETAILS_READ_FAILED, SEND_FAILED, INTERNAL_ERROR).",
++      "description": "The casebook (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED); the resident's details (NO_RECORD, NO_MOBILE, MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING); the configuration (ENROLMENT_TYPE_NOT_SUPPORTED); or a failure (DETAILS_READ_FAILED, SEND_FAILED, INTERNAL_ERROR).",
+       "gridPos": {
+         "h": 8,
+         "w": 12,
