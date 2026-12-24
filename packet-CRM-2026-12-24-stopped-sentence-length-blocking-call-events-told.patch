@@ -1,0 +1,313 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 302804a..d90c3e5 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -3343,7 +3343,9 @@ status is REJECTED. It never fails the request.
+   outside a Langfuse trace. Its "Agent tool call" line, with the field names
+   asked for, and samadhaan-db-mcp's audit line say it was read.
+ - **What is not sent.** A casebook with a resident action of PENDING, a
+-  missing or flagged part of its resolution, a type with no source, a read
++  missing part of its resolution, a part with a term of the service's own
++  or a "not needed" no source made (the wording check's `internal_term` and
++  `not_needed`; length alone is sent), a type with no source, a read
+   that failed (three tries), no record, no mobile, an unverified one (new
+   enrolment), one that is not an Indian number, no name, or a language code
+   the table does not list. A message with the refId, the reason and details
+diff --git a/src/call_events/__init__.py b/src/call_events/__init__.py
+index cfe1fd1..e91c3dd 100644
+--- a/src/call_events/__init__.py
++++ b/src/call_events/__init__.py
+@@ -17,12 +17,14 @@ What is sent, and when (sender.py):
+   enu-demographic, the packet itself for a new enrolment, the UID master
+   record for an update. The calls' own "Agent tool call" log lines, with
+   the field names asked for, are what says they were read.
+-- A casebook with anything wrong -- a part of its resolution missing, its
+-  wording flagged, no resident action, no usable mobile, a value that cannot
+-  be read -- is not sent. A message saying why, with the refId and no
+-  resident value, goes to KAFKA_RESIDENT_CALL_DLQ_TOPIC instead, and so does
+-  an event Kafka refused. Nothing reads that topic: it is there to be looked
+-  at. When Kafka refuses that too, the ERROR log line is all that is left.
++- A casebook with anything wrong -- a part of its resolution missing, a term
++  of the service's own or a "not needed" no source made in its wording, no
++  resident action, no usable mobile, a value that cannot be read -- is not
++  sent. Length is not wrong here: the Synthesis node counts it. A message
++  saying why, with the refId and no resident value, goes to
++  KAFKA_RESIDENT_CALL_DLQ_TOPIC instead, and so does an event Kafka refused.
++  Nothing reads that topic: it is there to be looked at. When Kafka refuses
++  that too, the ERROR log line is all that is left.
+ - Sent once, right after the save. A packet that comes back after a crash
+   is skipped as already final and sends nothing: the calling service drops
+   an eventId it has seen only while its cache holds it.
+diff --git a/src/call_events/sender.py b/src/call_events/sender.py
+index 638c25c..15255e9 100644
+--- a/src/call_events/sender.py
++++ b/src/call_events/sender.py
+@@ -66,7 +66,7 @@ OUTCOME_LOST = "lost"
+ # Why a casebook was not sent, in the order the rules are applied.
+ RESIDENT_ACTION_PENDING = "RESIDENT_ACTION_PENDING"      # nothing for the resident to do yet
+ CASEBOOK_PART_MISSING = "CASEBOOK_PART_MISSING"          # detail: the parts missing
+-WORDING_FLAGGED = "WORDING_FLAGGED"                      # detail: "part:check" (wording_findings)
++WORDING_FLAGGED = "WORDING_FLAGGED"                      # detail: "part:check" (BLOCKING_WORDING)
+ ENROLMENT_TYPE_NOT_SUPPORTED = "ENROLMENT_TYPE_NOT_SUPPORTED"  # no source for its family
+ DETAILS_READ_FAILED = "DETAILS_READ_FAILED"              # detail: the tool, how the last try went
+ NO_RECORD = "NO_RECORD"                                  # detail: the tool, which found nothing
+@@ -84,6 +84,14 @@ REASONS = (RESIDENT_ACTION_PENDING, CASEBOOK_PART_MISSING, WORDING_FLAGGED,
+            MOBILE_NOT_VERIFIED, MOBILE_INVALID, NAME_MISSING, LANGUAGE_MISSING,
+            LANGUAGE_NOT_MAPPED, SEND_FAILED, INTERNAL_ERROR)
+ 
++#: The wording checks (models/synthesis.wording_findings) that keep a casebook
++#: from being sent, because they change what the resident is told: a "not
++#: needed" no source made, and a term of the service's own. Length is sent:
++#: one sentence over a part's budget, or a sentence over the word limit. The
++#: calling service speaks in the resident's language, not in these English
++#: sentences, and the Synthesis node counts length already.
++BLOCKING_WORDING = ("not_needed", "internal_term")
++
+ #: Where a later try could send it: the failure was the system's or the
+ #: configuration's, not the casebook's or the resident's details'.
+ RETRYABLE = frozenset({ENROLMENT_TYPE_NOT_SUPPORTED, DETAILS_READ_FAILED,
+@@ -175,8 +183,8 @@ def _event(refid: str, packet_refid: str, raw_type, pack, sources: dict,
+ 
+ def _check_casebook(casebook: dict) -> None:
+     """Raise Refusal for a casebook with anything wrong for a call: no action
+-    for the resident, a part of its resolution missing, or wording the
+-    check flags (models/synthesis.wording_findings)."""
++    for the resident, a part of its resolution missing, or wording that
++    changes what the resident is told (BLOCKING_WORDING)."""
+     resolution = casebook.get("resolution") or {}
+     if resolution.get("resident_action") == "PENDING":
+         raise Refusal(RESIDENT_ACTION_PENDING)
+@@ -185,7 +193,8 @@ def _check_casebook(casebook: dict) -> None:
+                if not isinstance(text, str) or not text.strip()]
+     if missing:
+         raise Refusal(CASEBOOK_PART_MISSING, *missing)
+-    flagged = wording_findings(*parts)
++    flagged = [(part, check) for part, check in wording_findings(*parts)
++               if check in BLOCKING_WORDING]
+     if flagged:
+         raise Refusal(WORDING_FLAGGED, *(f"{part}:{check}" for part, check in flagged))
+ 
+diff --git a/src/models/synthesis.py b/src/models/synthesis.py
+index 705b87c..3662d7c 100644
+--- a/src/models/synthesis.py
++++ b/src/models/synthesis.py
+@@ -18,6 +18,8 @@ from typing import Literal, Optional
+ 
+ from pydantic import BaseModel, Field, ValidationError, model_validator
+ 
++from src.pii.tokens import TOKEN_RE
++
+ #: The three parts of the case, in this order: what the resident intended to
+ #: do, why the packet was rejected, and what the resident must do now to fix
+ #: it. Since casebook schema 2.1 each is a field of its own, so a reader can
+@@ -204,7 +206,8 @@ SENTENCE_BUDGET = {"request": 1, "why_rejected": 2, "how_to_fix": 3}
+ 
+ #: A sentence of more words than this is counted as long. The prompt asks for
+ #: about 20; the margin keeps an ordinary sentence from being counted. A list
+-#: after a colon, such as the documents a fix names, is not counted.
++#: after a colon, such as the documents a fix names, is not counted, and a PII
++#: token is one word.
+ LONG_SENTENCE_WORDS = 30
+ 
+ #: Abbreviations whose full stop does not end a sentence. Case matters: "no."
+@@ -244,8 +247,9 @@ def _sentences(text: str) -> list:
+ 
+ 
+ def _words_before_a_list(sentence: str) -> int:
+-    """The words of `sentence`, less a list after a colon."""
+-    return len(sentence.split(":", 1)[0].split())
++    """The words of `sentence`, less a list after a colon. A PII token is one
++    word: the colons inside it start no list."""
++    return len(TOKEN_RE.sub("value", sentence).split(":", 1)[0].split())
+ 
+ 
+ def wording_findings(request: Optional[str], why_rejected: Optional[str],
+@@ -255,14 +259,16 @@ def wording_findings(request: Optional[str], why_rejected: Optional[str],
+ 
+     sentences      more sentences than the part's SENTENCE_BUDGET.
+     long_sentence  a sentence of more than LONG_SENTENCE_WORDS words, not
+-                   counting a list after a colon.
++                   counting a list after a colon, a PII token one word.
+     not_needed     `how_to_fix` says a document, an approval or a visit is not
+                    needed, which only the SERVICE POLICY or the SOP may say.
+     internal_term  a word a resident would not know: packet, bitmap,
+                    validator, MDA, or a reason code or bit name.
+ 
+-    A reader of the counts, not a verdict: the reply is kept whatever this
+-    finds. A part that is not there is not checked.
++    The Synthesis node keeps the reply whatever this finds, and counts it.
++    The call-event sender does not send a casebook with a not_needed or an
++    internal_term finding (call_events/sender.BLOCKING_WORDING). A part that
++    is not there is not checked.
+     """
+     findings = []
+     for name, text in zip(SYNTHESIS_PARTS, (request, why_rejected, how_to_fix)):
+diff --git a/src/service_packs/README.md b/src/service_packs/README.md
+index 3d95de7..3ebc08b 100644
+--- a/src/service_packs/README.md
++++ b/src/service_packs/README.md
+@@ -297,12 +297,13 @@ the vault, the casebook or a log line. The language is the code read there,
+ named by `src/call_events/languages.toml`.
+ 
+ A casebook with anything wrong for a call is not sent: a resident action of
+-PENDING, a part of its resolution missing or flagged by the wording check,
+-an enrolment type whose family has no source, a read that failed, no mobile,
+-one not verified or not an Indian number, no name, or a language code the
+-table does not list. A message with the refId and the reason, and no
+-resident value, goes to `KAFKA_RESIDENT_CALL_DLQ_TOPIC` instead, and so does
+-an event Kafka refused. `enu-demographic` reads the packet for a new
++PENDING, a part of its resolution missing, a part the wording check finds a
++term of the service's own or a "not needed" no source made in (length alone
++is sent), an enrolment type whose family has no source, a read that failed,
++no mobile, one not verified or not an Indian number, no name, or a language
++code the table does not list. A message with the refId and the reason, and
++no resident value, goes to `KAFKA_RESIDENT_CALL_DLQ_TOPIC` instead, and so
++does an event Kafka refused. `enu-demographic` reads the packet for a new
+ enrolment (`E`) and the UID master record for an update (`U`); a
+ reactivation (`Z`) has no source, so it is not sent.
+ 
+diff --git a/src/service_packs/enu-demographic/synthesis.md b/src/service_packs/enu-demographic/synthesis.md
+index d2a6145..7725d6b 100644
+--- a/src/service_packs/enu-demographic/synthesis.md
++++ b/src/service_packs/enu-demographic/synthesis.md
+@@ -17,3 +17,4 @@
+ - For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
++- The Resolution Strategy's "new packet" is, for the resident, a new request: in `request`, `why_rejected` and `how_to_fix` write "a new enrolment request", "a new update request" or "a new reactivation request", never "packet".
+diff --git a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+index 0ebb1b2..fdf746b 100644
+--- a/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
++++ b/tests/fixtures/composed_prompts/enu-demographic/synthesis.md
+@@ -168,6 +168,7 @@ admitted uncertainty.
+ - For an update limit, say the resident has already used the allowed updates of that field, that a further change needs an approved exception through the regional office, and which documents the SOP requires for that change.
+ - For an update-client date-of-birth code, say whether the resident must first complete a biometric update or take the case to the regional office, as the code states.
+ - Translate raw codes and conditions with the SERVICE POLICY's "How to Interpret Rejections" and "Resolution Strategy" sections, and choose `action` and `resident_action` from that strategy unless the approved investigation shows the packet does not fit it.
++- The Resolution Strategy's "new packet" is, for the resident, a new request: in `request`, `why_rejected` and `how_to_fix` write "a new enrolment request", "a new update request" or "a new reactivation request", never "packet".
+ 
+ ### SERVICE POLICY -- ENU Demographic (DEMOGRAPHIC stage, DEMOVAL) [enu-demographic]
+ # Agent Policy Context & Success Criteria
+diff --git a/tests/test_call_events.py b/tests/test_call_events.py
+index 374e101..e44fee5 100644
+--- a/tests/test_call_events.py
++++ b/tests/test_call_events.py
+@@ -15,6 +15,7 @@ from types import SimpleNamespace
+ import pytest
+ 
+ from src.call_events import sender, settings
++from src.models.synthesis import SYNTHESIS_PARTS, wording_findings
+ from src.tools import mcp_client
+ from src.utils import kafka_producer, metrics
+ from src.utils import service_registry as sr
+@@ -137,6 +138,12 @@ def casebook(status="REJECTED", **resolution) -> dict:
+                            **resolution}}
+ 
+ 
++#: A why_rejected the wording check counts as long: one sentence of 38 words.
++LONG_WHY_REJECTED = ("The name change was sent as a correction of an operator's data-entry "
++                     "error, and for that kind of correction the identity proof must show the "
++                     "new name exactly as it was entered in the request at the centre.")
++
++
+ def send(enrolment_type="U", book=None, pack=PACK, **kwargs) -> str:
+     return sender.after_casebook_saved(REF, payload(enrolment_type, **kwargs), pack,
+                                        book or casebook())
+@@ -310,6 +317,36 @@ def test_a_casebook_with_anything_wrong_for_a_call_is_not_sent(
+     assert tools.calls == []
+ 
+ 
++@pytest.mark.parametrize("resolution, check", [
++    ({"why_rejected": LONG_WHY_REJECTED}, "long_sentence"),
++    ({"why_rejected": "The proof was a photocopy. It did not show the new name. "
++                      "It was not signed."}, "sentences"),
++])
++def test_a_casebook_longer_than_asked_is_still_sent(events_on, tools, resolution, check):
++    """Length is counted where the casebook is made and never stops a call."""
++    tools.answers[UID_TOOL] = uid_status()
++    book = casebook(**resolution)
++    assert wording_findings(*(book["resolution"][name] for name in SYNTHESIS_PARTS)) == [
++        ("why_rejected", check)]
++
++    assert send("U", book=book) == sender.OUTCOME_SENT
++
++    assert events_on.on(DLQ) == []
++    assert len(events_on.on(TOPIC)) == 1
++
++
++def test_only_the_wording_that_stops_a_call_is_given_as_the_reason(events_on, tools):
++    book = casebook(why_rejected=LONG_WHY_REJECTED,
++                    how_to_fix="Submit a new packet with the proof.")
++
++    assert send("U", book=book) == sender.OUTCOME_DEAD_LETTERED
++
++    message = dead_letter(events_on)
++    assert (message["reason"], message["detail"]) == (sender.WORDING_FLAGGED,
++                                                      ["how_to_fix:internal_term"])
++    assert tools.calls == []
++
++
+ @pytest.mark.parametrize("enrolment_type", ["Z", "X", None])
+ def test_a_packet_type_with_no_source_is_not_sent(events_on, tools, enrolment_type):
+     assert send(enrolment_type) == sender.OUTCOME_DEAD_LETTERED
+diff --git a/tests/test_service_pack_enu_demographic.py b/tests/test_service_pack_enu_demographic.py
+index 146d380..cbc6a32 100644
+--- a/tests/test_service_pack_enu_demographic.py
++++ b/tests/test_service_pack_enu_demographic.py
+@@ -333,6 +333,16 @@ def test_each_role_is_given_the_services_context_and_policy(role):
+         assert biometric_text not in prompt
+ 
+ 
++def test_the_synthesis_prompt_asks_for_a_request_where_the_policy_says_packet():
++    """The policy's Resolution Strategy words its fixes "a new packet"; the
++    resident's parts must say request, or the wording check stops the call."""
++    prompt = " ".join(prompt_composer.compose_system_prompt("synthesis", DEMO).split())
++
++    assert "a new packet" in prompt
++    assert ('write "a new enrolment request", "a new update request" or '
++            '"a new reactivation request", never "packet"') in prompt
++
++
+ def test_the_dlt_agents_are_given_the_services_dlt_context():
+     section = prompt_composer.dlt_service_context(DEMO)
+ 
+diff --git a/tests/test_synthesis_parts.py b/tests/test_synthesis_parts.py
+index a4221c3..2d385c2 100644
+--- a/tests/test_synthesis_parts.py
++++ b/tests/test_synthesis_parts.py
+@@ -35,6 +35,7 @@ from src.models.synthesis import (
+     synthesis_has_parts,
+     wording_findings,
+ )
++from src.pii import tokens
+ from src.utils import metrics, service_registry as sr
+ 
+ REQUEST = "The resident asked to correct their date of birth."
+@@ -370,6 +371,28 @@ def test_a_long_sentence_is_flagged_but_not_a_list_after_a_colon():
+     assert wording_findings(None, None, listed) == []
+ 
+ 
++def test_a_pii_token_is_one_word_and_starts_no_list():
++    """The colons inside a token are not a list's: a sentence with a name in
++    it is counted to its end, the name as one word."""
++    name = tokens.render("name", tokens.new_uuid())
++    at_the_limit = f'The name "{name}" ' + " ".join(["word"] * (LONG_SENTENCE_WORDS - 3)) + "."
++    assert len(at_the_limit.split()) == LONG_SENTENCE_WORDS
++    assert wording_findings(None, at_the_limit, None) == []
++
++    one_over = at_the_limit.replace(" word.", " word word.")
++    assert wording_findings(None, one_over, None) == [("why_rejected", "long_sentence")]
++
++    long_with_a_name = (f'The name was changed from "{name}" and the change was sent as a '
++                        "correction of an operator's data-entry error, and for that kind of "
++                        "correction the identity proof must show the new name exactly.")
++    assert wording_findings(None, long_with_a_name, None) == [("why_rejected", "long_sentence")]
++
++    # A list after a colon that follows a token is still not counted.
++    listed = (f'Bring a proof that shows the name "{name}", one of these: '
++              + ", ".join(f"document {n}" for n in range(1, 20)) + ".")
++    assert wording_findings(None, None, listed) == []
++
++
+ @pytest.mark.parametrize("how_to_fix", [
+     "No documents, no approval and no office visit are needed for this correction.",
+     "A visit to the office is not needed.",
